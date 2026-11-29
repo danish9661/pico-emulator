@@ -162,16 +162,38 @@ static uint32_t rv_sio_read(rv_membus_state_t *bus, uint32_t offset) {
 }
 
 static int rv_sio_write(rv_membus_state_t *bus, uint32_t offset, uint32_t val) {
+    /* RP2350 INTERLEAVES the SIO GPIO map: 0x30/0x38/0x40/0x48 are
+     * OE/OE_SET/OE_CLR/OE_XOR for GPIO0-31; the HI GPIO OE registers
+     * sit at 0x34/0x3C/0x44/0x4C. The legacy switch below uses RP2040
+     * HI offsets (0x30-0x4C), so in RP2350 mode every OE_SET from an
+     * RV32 guest was swallowed as HI_OUT_CLR — OUT latched but OE
+     * never moved and the guest could not drive a pin. Route the
+     * low-GPIO OE aliases through gpio_write32 (which maps RP2350
+     * offsets into the engine's RP2040 slots) in RP2350 mode. */
+    if (membus_rp2350_mode) {
+        switch (offset) {
+        case 0x30: gpio_write32(SIO_BASE + 0x30, val); return 1; /* OE       */
+        case 0x38: gpio_write32(SIO_BASE + 0x38, val); return 1; /* OE_SET   */
+        case 0x40: gpio_write32(SIO_BASE + 0x40, val); return 1; /* OE_CLR   */
+        case 0x48: gpio_write32(SIO_BASE + 0x48, val); return 1; /* OE_XOR   */
+        case 0x34: bus->gpio_hi_oe = val & 0xFFFF; return 1;     /* HI_OE    */
+        case 0x3C: bus->gpio_hi_oe |= (val & 0xFFFF); return 1;  /* HI_OE_SET*/
+        case 0x44: bus->gpio_hi_oe &= ~(val & 0xFFFF); return 1; /* HI_OE_CLR*/
+        case 0x4C: bus->gpio_hi_oe ^= (val & 0xFFFF); return 1;  /* HI_OE_XOR*/
+        default: break;
+        }
+    }
+
     switch (offset) {
-    /* GPIO high (pins 32-47) */
-    case 0x30: bus->gpio_hi_out = val & 0xFFFF; return 1;  /* GPIO_HI_OUT */
-    case 0x34: bus->gpio_hi_out |= (val & 0xFFFF); return 1; /* GPIO_HI_OUT_SET */
-    case 0x38: bus->gpio_hi_out &= ~(val & 0xFFFF); return 1; /* GPIO_HI_OUT_CLR */
-    case 0x3C: bus->gpio_hi_out ^= (val & 0xFFFF); return 1; /* GPIO_HI_OUT_XOR */
-    case 0x40: bus->gpio_hi_oe = val & 0xFFFF; return 1;    /* GPIO_HI_OE */
-    case 0x44: bus->gpio_hi_oe |= (val & 0xFFFF); return 1; /* GPIO_HI_OE_SET */
-    case 0x48: bus->gpio_hi_oe &= ~(val & 0xFFFF); return 1; /* GPIO_HI_OE_CLR */
-    case 0x4C: bus->gpio_hi_oe ^= (val & 0xFFFF); return 1; /* GPIO_HI_OE_XOR */
+    /* GPIO high (pins 32-47), RP2040 map only */
+    case 0x30: if (!membus_rp2350_mode) { bus->gpio_hi_out = val & 0xFFFF; return 1; } break;
+    case 0x34: if (!membus_rp2350_mode) { bus->gpio_hi_out |= (val & 0xFFFF); return 1; } break;
+    case 0x38: if (!membus_rp2350_mode) { bus->gpio_hi_out &= ~(val & 0xFFFF); return 1; } break;
+    case 0x3C: if (!membus_rp2350_mode) { bus->gpio_hi_out ^= (val & 0xFFFF); return 1; } break;
+    case 0x40: if (!membus_rp2350_mode) { bus->gpio_hi_oe = val & 0xFFFF; return 1; } break;
+    case 0x44: if (!membus_rp2350_mode) { bus->gpio_hi_oe |= (val & 0xFFFF); return 1; } break;
+    case 0x48: if (!membus_rp2350_mode) { bus->gpio_hi_oe &= ~(val & 0xFFFF); return 1; } break;
+    case 0x4C: if (!membus_rp2350_mode) { bus->gpio_hi_oe ^= (val & 0xFFFF); return 1; } break;
 
     /* Hart 1 launch mailbox */
     case RV_SIO_HART1_BOOT_ENTRY: bus->hart1_entry = val; return 1;
@@ -442,7 +464,8 @@ void rv_mem_write32(rv_membus_state_t *bus, uint32_t addr, uint32_t val) {
              * moves and CS stays idle-high forever. CS additionally
              * reaches the PL022 device callback (the board's SPI frame
              * state machine has no GPIO line of its own). */
-            if ((offset == 0x14 || offset == 0x18 || offset == 0x24) &&
+            /* RP2350 SIO map: OUT_SET=0x18, OUT_CLR=0x20, OE_SET=0x38. */
+            if ((offset == 0x18 || offset == 0x20 || offset == 0x38) &&
                 w5500_board_enabled()) {
                 uint32_t eff = gpio_effective_pins();
                 uint32_t cs = (eff >> 17) & 1u;
@@ -450,7 +473,7 @@ void rv_mem_write32(rv_membus_state_t *bus, uint32_t addr, uint32_t val) {
                 w5500_board_gpio_write(20, (eff >> 20) & 1u);
                 spi_device_cs(0, cs ? 0 : 1);
             }
-            if ((offset == 0x14 || offset == 0x18 || offset == 0x24) &&
+            if ((offset == 0x18 || offset == 0x20 || offset == 0x38) &&
                 w6300_board_enabled()) {
                 uint32_t eff = gpio_effective_pins();
                 uint32_t cs = (eff >> 16) & 1u;
@@ -471,7 +494,8 @@ void rv_mem_write32(rv_membus_state_t *bus, uint32_t addr, uint32_t val) {
         uint32_t offset = addr - RP2350_SIO_BASE;
         mem_write32(addr, val);
         /* Same CSn/RSTn watch for the shared-path SIO writes. */
-        if ((offset == 0x14 || offset == 0x18 || offset == 0x24) &&
+        /* RP2350 SIO map: OUT_SET=0x18, OUT_CLR=0x20, OE_SET=0x38. */
+        if ((offset == 0x18 || offset == 0x20 || offset == 0x38) &&
             w5500_board_enabled()) {
             uint32_t eff = gpio_effective_pins();
             uint32_t cs = (eff >> 17) & 1u;
@@ -479,7 +503,7 @@ void rv_mem_write32(rv_membus_state_t *bus, uint32_t addr, uint32_t val) {
             w5500_board_gpio_write(20, (eff >> 20) & 1u);
             spi_device_cs(0, cs ? 0 : 1);
         }
-        if ((offset == 0x14 || offset == 0x18 || offset == 0x24) &&
+        if ((offset == 0x18 || offset == 0x20 || offset == 0x38) &&
             w6300_board_enabled()) {
             uint32_t eff = gpio_effective_pins();
             uint32_t cs = (eff >> 16) & 1u;

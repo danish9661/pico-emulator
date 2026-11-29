@@ -3762,7 +3762,7 @@ TEST(test_pio_set_x) {
     pio_sm_t *s = &p->sm[0];
 
     /* SET X, 15 (opcode=7, dest=5 for X, data=15) */
-    uint16_t instr = pio_enc(PIO_OP_SET, 0, (5 << 5) | 15);
+    uint16_t instr = pio_enc(PIO_OP_SET, 0, (1 << 5) | 15);
     pio_sm_exec(0, 0, instr);
     ASSERT_EQ(15, s->x, "SET X, 15");
     PASS();
@@ -3772,7 +3772,7 @@ TEST(test_pio_set_y) {
     reset_cpu();
     pio_sm_t *s = &pio_state[0].sm[0];
 
-    uint16_t instr = pio_enc(PIO_OP_SET, 0, (6 << 5) | 23);
+    uint16_t instr = pio_enc(PIO_OP_SET, 0, (2 << 5) | 23);
     pio_sm_exec(0, 0, instr);
     ASSERT_EQ(23, s->y, "SET Y, 23");
     PASS();
@@ -3847,11 +3847,12 @@ TEST(test_pio_jmp_x_dec) {
     ASSERT_EQ(10, s->pc, "JMP X-- (X=3) should jump");
     ASSERT_EQ(2, s->x, "X should be decremented to 2");
 
-    /* X=0: should not jump, X wraps to 0xFFFFFFFF */
+    /* X=0: should not jump, X stays 0 (decrement only on take) */
     s->pc = 0;
     s->x = 0;
     pio_sm_exec(0, 0, instr);
     ASSERT_EQ(1, s->pc, "JMP X-- (X=0) should not jump");
+    ASSERT_EQ(0, s->x, "JMP X-- (X=0) must not wrap X to 0xFFFFFFFF");
     PASS();
 }
 
@@ -3912,7 +3913,7 @@ TEST(test_pio_sideset_plain) {
     memset(s, 0, sizeof(*s));
     s->pinctrl = (1u << 29) | (25u << 10) | (1u << 26) | (25u << 5);
     s->execctrl = 0;
-    pio_sm_exec(0, 0, pio_enc(PIO_OP_SET, 0, (1 << 5) | 1)); /* SET PINDIRS,1 */
+    pio_sm_exec(0, 0, pio_enc(PIO_OP_SET, 0, (4 << 5) | 1)); /* SET PINDIRS,1 */
     pio_sm_exec(0, 0, pio_enc(PIO_OP_SET, 0, (0 << 5) | 0)); /* SET PINS,0 */
     ASSERT_EQ(0, gpio_get_pin(25), "baseline pin low");
     pio_sm_exec(0, 0, pio_enc(PIO_OP_SET, 0x13, (0 << 5) | 1));
@@ -3928,7 +3929,7 @@ TEST(test_pio_sideset_opt) {
     memset(s, 0, sizeof(*s));
     s->pinctrl = (1u << 29) | (25u << 10) | (1u << 26) | (25u << 5);
     s->execctrl = (1u << 30);
-    pio_sm_exec(0, 0, pio_enc(PIO_OP_SET, 0, (1 << 5) | 1)); /* OE */
+    pio_sm_exec(0, 0, pio_enc(PIO_OP_SET, 0, (4 << 5) | 1)); /* OE */
     pio_sm_exec(0, 0, pio_enc(PIO_OP_SET, 0, (0 << 5) | 0)); /* OUT 0 */
     /* NOP (mov y,y) with enable+data+delay */
     pio_sm_exec(0, 0, pio_enc(PIO_OP_MOV, 0x1D, (2 << 5) | (0 << 3) | 2));
@@ -3951,7 +3952,7 @@ TEST(test_pio_delay_burn) {
     s->clkdiv = (1u << 16);
     s->execctrl = 0; /* wrap 0..0 */
     p->ctrl = 1u;
-    p->instr_mem[0] = pio_enc(PIO_OP_SET, 3, (5 << 5) | 7); /* SET X,7 dly3 */
+    p->instr_mem[0] = pio_enc(PIO_OP_SET, 3, (1 << 5) | 7); /* SET X,7 dly3 */
     pio_step();
     ASSERT_EQ(7u, s->x, "executes on first step");
     ASSERT_EQ(3, s->delay_count, "delay latched");
@@ -4034,7 +4035,7 @@ TEST(test_pio_wrap) {
     s->pc = 5;
 
     /* Execute NOP (SET X, 0) to trigger PC advance with wrap */
-    uint16_t nop = pio_enc(PIO_OP_SET, 0, (5 << 5) | 0);
+    uint16_t nop = pio_enc(PIO_OP_SET, 0, (1 << 5) | 0);
     pio_sm_exec(0, 0, nop);
     ASSERT_EQ(2, s->pc, "PC should wrap from 5 back to 2");
     PASS();
@@ -4095,9 +4096,9 @@ TEST(test_pio_sm_enable_step) {
     pio_sm_t *s = &p->sm[0];
 
     /* Load a simple program: SET X, 7 at addr 0 */
-    p->instr_mem[0] = pio_enc(PIO_OP_SET, 0, (5 << 5) | 7);
+    p->instr_mem[0] = pio_enc(PIO_OP_SET, 0, (1 << 5) | 7);
     /* SET Y, 3 at addr 1 */
-    p->instr_mem[1] = pio_enc(PIO_OP_SET, 0, (6 << 5) | 3);
+    p->instr_mem[1] = pio_enc(PIO_OP_SET, 0, (2 << 5) | 3);
 
     s->pc = 0;
     s->execctrl = (31u << 12);  /* wrap_top=31 */
@@ -4161,9 +4162,9 @@ TEST(test_pio_clkdiv_default_runs_every_cycle) {
     /* Default clkdiv should be 1.0 (INT=1, FRAC=0) — execute every cycle */
     ASSERT_EQ(1u << 16, s->clkdiv, "Default CLKDIV should be 1.0");
 
-    /* SET X, N: opcode=7, dest=5(X), data=N => pio_enc(7, 0, (5<<5)|N) */
-    uint16_t set_x_5 = pio_enc(PIO_OP_SET, 0, (5 << 5) | 5);
-    uint16_t set_x_6 = pio_enc(PIO_OP_SET, 0, (5 << 5) | 6);
+    /* SET X, N: opcode=7, dest=1(X), data=N => pio_enc(7, 0, (1<<5)|N) */
+    uint16_t set_x_5 = pio_enc(PIO_OP_SET, 0, (1 << 5) | 5);
+    uint16_t set_x_6 = pio_enc(PIO_OP_SET, 0, (1 << 5) | 6);
     p->instr_mem[0] = set_x_5;
     p->instr_mem[1] = set_x_6;
     s->pc = 0;
@@ -4191,8 +4192,8 @@ TEST(test_pio_clkdiv_divide_by_2) {
     s->clkdiv = 2u << 16;
     s->clk_frac_acc = 0;
 
-    uint16_t set_x_5 = pio_enc(PIO_OP_SET, 0, (5 << 5) | 5);
-    uint16_t set_x_6 = pio_enc(PIO_OP_SET, 0, (5 << 5) | 6);
+    uint16_t set_x_5 = pio_enc(PIO_OP_SET, 0, (1 << 5) | 5);
+    uint16_t set_x_6 = pio_enc(PIO_OP_SET, 0, (1 << 5) | 6);
     p->instr_mem[0] = set_x_5;
     p->instr_mem[1] = set_x_6;
     s->pc = 0;
@@ -4229,9 +4230,9 @@ TEST(test_pio_clkdiv_fractional) {
     s->clkdiv = (1u << 16) | (128u << 8);
     s->clk_frac_acc = 0;
 
-    uint16_t set_x_5 = pio_enc(PIO_OP_SET, 0, (5 << 5) | 5);
-    uint16_t set_x_6 = pio_enc(PIO_OP_SET, 0, (5 << 5) | 6);
-    uint16_t set_x_7 = pio_enc(PIO_OP_SET, 0, (5 << 5) | 7);
+    uint16_t set_x_5 = pio_enc(PIO_OP_SET, 0, (1 << 5) | 5);
+    uint16_t set_x_6 = pio_enc(PIO_OP_SET, 0, (1 << 5) | 6);
+    uint16_t set_x_7 = pio_enc(PIO_OP_SET, 0, (1 << 5) | 7);
     p->instr_mem[0] = set_x_5;
     p->instr_mem[1] = set_x_6;
     p->instr_mem[2] = set_x_7;
@@ -4305,7 +4306,7 @@ TEST(test_pio_force_exec_bypasses_clkdiv) {
     p->ctrl = 1;
 
     /* Force-exec SET X, 9 via SM_INSTR write */
-    uint16_t set_x_9 = pio_enc(PIO_OP_SET, 0, (5 << 5) | 9);
+    uint16_t set_x_9 = pio_enc(PIO_OP_SET, 0, (1 << 5) | 9);
     pio_write32(0, PIO_SM0_CLKDIV + 0x10, set_x_9);
 
     /* One step should execute the forced instruction despite slow clock */
@@ -8267,8 +8268,9 @@ TEST(test_spi_rp2350_base_routes_spi0_w6300) {
     mem_write32(0x40080000 + 0x000, 0x07);
     mem_write32(0x40080000 + 0x010, 0x02);
     mem_write32(0x40080000 + 0x004, 0x02);
-    mem_write32(SIO_BASE_GPIO + 0x24, (1u << 16));
-    mem_write32(SIO_BASE_GPIO + 0x18, (1u << 16));
+    /* RP2350 SIO map (interleaved): OE_SET=0x38, OUT_CLR=0x20. */
+    mem_write32(SIO_BASE_GPIO + 0x38, (1u << 16));
+    mem_write32(SIO_BASE_GPIO + 0x20, (1u << 16));
     mem_write32(0x40080000 + 0x008, W6300_OPCODE(0, 0));
     (void)mem_read32(0x40080000 + 0x008);
     mem_write32(0x40080000 + 0x008, (W6300_CIDR2 >> 8) & 0xFF);
@@ -8279,10 +8281,10 @@ TEST(test_spi_rp2350_base_routes_spi0_w6300) {
     (void)mem_read32(0x40080000 + 0x008);
     mem_write32(0x40080000 + 0x008, 0xFF);
     uint8_t cidr2 = (uint8_t)mem_read32(0x40080000 + 0x008);
-    mem_write32(SIO_BASE_GPIO + 0x14, (1u << 16));
-    ASSERT_EQ(0x11, (int)cidr2, "CIDR2 should read 0x11 over RP2350 SPI0 base");
+    mem_write32(SIO_BASE_GPIO + 0x18, (1u << 16)); /* OUT_SET: release CS */
     membus_rp2350_mode = 0;
     w6300_board_detach();
+    ASSERT_EQ(0x11, (int)cidr2, "CIDR2 should read 0x11 over RP2350 SPI0 base");
     PASS();
 }
 
@@ -8420,8 +8422,9 @@ TEST(test_spi_rp2350_base_routes_spi0) {
     mem_write32(0x40080000 + 0x000, 0x07);
     mem_write32(0x40080000 + 0x010, 0x02);
     mem_write32(0x40080000 + 0x004, 0x02);          /* CR1: SSE */
-    mem_write32(SIO_BASE_GPIO + 0x24, (1u << 17));  /* OE: CSn is output */
-    mem_write32(SIO_BASE_GPIO + 0x18, (1u << 17));  /* CS low: assert */
+    /* RP2350 SIO map (interleaved): OE_SET=0x38, OUT_CLR=0x20. */
+    mem_write32(SIO_BASE_GPIO + 0x38, (1u << 17));  /* OE: CSn is output */
+    mem_write32(SIO_BASE_GPIO + 0x20, (1u << 17));  /* CS low: assert */
     mem_write32(0x40080000 + 0x008, 0x00);
     (void)mem_read32(0x40080000 + 0x008);
     mem_write32(0x40080000 + 0x008, 0x39);
@@ -8430,10 +8433,10 @@ TEST(test_spi_rp2350_base_routes_spi0) {
     (void)mem_read32(0x40080000 + 0x008);
     mem_write32(0x40080000 + 0x008, 0xFF);
     uint32_t ver = mem_read32(0x40080000 + 0x008);
-    mem_write32(SIO_BASE_GPIO + 0x14, (1u << 17));  /* CS high: release */
-    ASSERT_EQ(0x04, ver, "VERSIONR via RP2350 SPI0 base should be 0x04");
+    mem_write32(SIO_BASE_GPIO + 0x18, (1u << 17));  /* OUT_SET: release CS */
     w5500_board_detach();
     membus_rp2350_mode = 0;
+    ASSERT_EQ(0x04, ver, "VERSIONR via RP2350 SPI0 base should be 0x04");
     PASS();
 }
 
@@ -8890,6 +8893,59 @@ TEST(test_pio_taps) {
         ASSERT_EQ(-1, picoemu_pio_rx_pop(0, 0, &w), "rx empty");
         ASSERT_EQ(-1, picoemu_pio_rx_pop(0, 0, NULL), "rx null");
     }
+    PASS();
+}
+
+TEST(test_pio_counted_loop_strand_geometry) {
+    /* Field geometry (pico-pio e2e): Y-counted streaming loop 24-28 with a
+     * JMP-self park at slot 29, default wrap, Y preset 1, 3 words pushed.
+     * Exactly 2 iterations run, then the SM parks at 29: TX holds the 3rd
+     * word, RX holds [R,G]. Locks correct counted-loop + park semantics
+     * (and documents how a stale Y=1 + stale park word produce the report
+     * when reset fails to clear PIO state). */
+    reset_cpu();
+    pio_block_t *p = &pio_state[0];
+    pio_sm_t *s = &p->sm[0];
+    uint16_t prog[6] = {0x80A0, 0x6020, 0x4020, 0x8020, 0x0098, 0x001D};
+    for (int i = 0; i < 6; i++) p->instr_mem[24 + i] = prog[i];
+    s->shiftctrl = (1u << 18) | (1u << 19);
+    s->y = 1;
+    s->pc = 24;
+    pio_write32(0, PIO_CTRL, 0x01);
+    pio_write32(0, PIO_TXF0, 0x00FF0000u);
+    pio_write32(0, PIO_TXF0, 0x0000FF00u);
+    pio_write32(0, PIO_TXF0, 0x000000FFu);
+    for (int i = 0; i < 200; i++) pio_step();
+    ASSERT_EQ(1u, (uint32_t)s->tx_fifo.count, "3rd word stranded in TX");
+    ASSERT_EQ(2u, (uint32_t)s->rx_fifo.count, "RX holds exactly [R,G]");
+    ASSERT_EQ(29, s->pc, "SM parked at slot-29 park");
+    ASSERT_EQ(0x00FF0000u, pio_read32(0, PIO_RXF0), "RX[0] == R");
+    ASSERT_EQ(0x0000FF00u, pio_read32(0, PIO_RXF0), "RX[1] == G");
+    PASS();
+}
+
+TEST(test_pio_reset_clears_state) {
+    /* Cross-test isolation contract (what the pico-pio e2e Phase B locks
+     * on WASM): reset_cpu() must return PIO to quiescence — program words,
+     * FIFOs, scratch X/Y, PC and enables. Otherwise a Y-counted scenario
+     * inherits Y=1 + a stale slot-29 park and strands its 3rd TX word. */
+    reset_cpu();
+    pio_block_t *p = &pio_state[0];
+    pio_sm_t *s = &p->sm[0];
+    p->instr_mem[29] = 0x001D;
+    pio_write32(0, PIO_TXF0, 0xDEADBEEFu);
+    s->x = 42; s->y = 1; s->pc = 29;
+    pio_write32(0, PIO_CTRL, 0x01);
+    reset_cpu();
+    p = &pio_state[0];
+    s = &p->sm[0];
+    ASSERT_EQ(0u, pio_read32(0, PIO_FLEVEL), "FLEVEL quiescent");
+    ASSERT_EQ(0u, pio_read32(0, PIO_CTRL), "CTRL enables cleared");
+    ASSERT_EQ(0u, pio_read32(0, PIO_SM0_CLKDIV + 0 * PIO_SM_STRIDE + 0x0C), "ADDR quiescent");
+    ASSERT_EQ(0u, p->instr_mem[29], "program slot 29 cleared");
+    ASSERT_EQ(0u, s->x, "X cleared");
+    ASSERT_EQ(0u, s->y, "Y cleared");
+    ASSERT_EQ(0, s->pc, "PC cleared");
     PASS();
 }
 
@@ -10591,6 +10647,8 @@ int main(void) {
     RUN_TEST(test_m33_dsp_gap_loud);
     RUN_TEST(test_m33_dsp_coproc_gap_loud);
     RUN_TEST(test_pio_taps);
+    RUN_TEST(test_pio_counted_loop_strand_geometry);
+    RUN_TEST(test_pio_reset_clears_state);
     RUN_TEST(test_rv_meicontext_reset);
     RUN_TEST(test_m33_thumb2_tbb_tbh);
     RUN_TEST(test_m33_thumb2_ldrex_strex);

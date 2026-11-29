@@ -1107,7 +1107,15 @@ decode:
         } else if (funct7 == 0x04) { /* Zbkb: PACK / PACKH / ZEXT.H */
             if (funct3 == 4) {
                 result = (a & 0x0000FFFFu) | ((b & 0x0000FFFFu) << 16); /* PACK / ZEXT.H */
-            } else if (funct3 == 5) {
+            } else if (funct3 == 5 || funct3 == 7) {
+                /* The arduino-pico 6.0.0 Hazard3 toolchain encodes
+                 * PACKH as funct3=7 (0000100 010000 rs2 rs1 111 rd
+                 * 0110011), while older Zbkb drafts used funct3=5.
+                 * pico-sdk's __mulsf3 float-helpers use PACKH on the
+                 * RV32 path, so without funct3=7 every analogWrite()
+                 * that touches float divider math traps with an illegal
+                 * instruction at PC 0x20000686 (__halt_on_unhandled_
+                 * exception). Both encodings have PACKH semantics. */
                 result = (a & 0x000000FFu) | ((b & 0x000000FFu) << 8);  /* PACKH */
             } else {
                 goto illegal;
@@ -1192,21 +1200,27 @@ decode:
      * Xh3bextm: h3.bextm / h3.bextmi
      * ================================================================ */
     case OP_CUSTOM0: {
-        if (funct3 != 4) goto illegal;
-
-        uint32_t result;
-        uint32_t nbits;
-        uint32_t shamt;
-
-        if ((funct7 & ~0x0E) == 0) {
-            /* R-format h3.bextm: funct7 encodes (nbits - 1) in bits [3:1]. */
+        /* Hazard3 Xh3bextm: the SDK encodes BOTH forms under opcode 0x0B:
+         *   h3.bextm  .insn r 0x0b, funct3=0, funct7=(nbits-1)<<1
+         *   h3.bextmi .insn i 0x0b, funct3=4, imm[8:6]=(nbits-1), imm[4:0]=shamt
+         * The old decoder tested `funct3 != 4` then used funct7 to pick
+         * R vs I. For bextmi with shamt=23/nbits=8, funct7 is ALSO 0x0E,
+         * so it took the R-format branch and read the shift from register
+         * rs2 (x23) instead of the immediate. Every pico-sdk float helper
+         * (e.g. __mulsf3's exponent unpack `h3.bextmi a2,a0,23,8`) then
+         * extracted garbage, making float multiply return 0 — the RV32
+         * analogWrite() divider ended up DIV=0/TOP=0xFEFF. Decode by
+         * funct3, which is the encoding's actual R/I discriminator. */
+        uint32_t result, nbits, shamt;
+        if (funct3 == 0) {
             nbits = ((funct7 >> 1) & 0x7) + 1;
             shamt = cpu->x[rs2] & 0x1F;
-        } else {
-            /* I-format h3.bextmi: imm[8:6] encodes (nbits - 1), imm[4:0] is shamt. */
+        } else if (funct3 == 4) {
             uint32_t imm = instr >> 20;
             nbits = ((imm >> 6) & 0x7) + 1;
             shamt = imm & 0x1F;
+        } else {
+            goto illegal;
         }
 
         result = (cpu->x[rs1] >> shamt) & ((1u << nbits) - 1u);

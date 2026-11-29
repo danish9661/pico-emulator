@@ -7,6 +7,7 @@
 #include "devtools.h"
 #include "i2c.h"
 #include "i2c_bitbang.h"
+#include "timer.h"
 
 /* pico-eth (W5500-EVB-Pico) GPIO hook. w5500.c is always linked into
  * every target (native, tests, WASM), so declare the real functions
@@ -31,6 +32,78 @@ static inline void gpio_trace_changes(uint32_t old_val, uint32_t new_val) {
 
 /* GPIO state */
 gpio_state_t gpio_state;
+
+/* ── Guest output edge ring ──────────────────────────────────────────────
+ * A runner tick executes millions of instructions before it gets control
+ * back, so any protocol carried by pin edges shorter than a tick (HC-SR04
+ * TRIG 10 us, 1-Wire reset, bit-banged I2C/SPI, DHT slots, IR) collapses to
+ * a single sampled level and is invisible to the host component models.
+ * Record every transition of the guest-driven pad level
+ * (gpio_out & gpio_oe) with the exact engine cycle stamp, so the runner can
+ * replay them in order after each step slice. Only guest outputs are
+ * recorded: host-injected input levels (setGpioInput/rails) must not echo
+ * back as component edges. Ring entries are FIFO; on overflow the oldest
+ * entry is dropped and counted so a pathological burst cannot deadlock. */
+#define GPIO_EDGE_RING 8192
+static uint32_t gpio_edge_mask[GPIO_EDGE_RING];
+static uint32_t gpio_edge_high[GPIO_EDGE_RING];
+static double   gpio_edge_cycle[GPIO_EDGE_RING];
+static uint32_t gpio_edge_head;   /* next write */
+static uint32_t gpio_edge_tail;   /* next read */
+static uint32_t gpio_edge_drops;
+/* Last popped entry (pop returns 1 and publishes it through these). */
+static uint32_t gpio_edge_last_mask;
+static uint32_t gpio_edge_last_high;
+static double   gpio_edge_last_cycle;
+
+static inline double gpio_now_cycles(void) {
+    uint32_t cpus = timing_config.cycles_per_us ? timing_config.cycles_per_us : 1;
+    return (double)timer_state.time_us * (double)cpus
+         + (double)timing_config.cycle_accumulator;
+}
+
+static inline void gpio_edge_record(uint32_t changed, uint32_t new_driven) {
+    if (!changed) return;
+    uint32_t next = (gpio_edge_head + 1u) % GPIO_EDGE_RING;
+    if (next == gpio_edge_tail) {
+        /* Full: drop the oldest, keep the newest frame intact. */
+        gpio_edge_tail = (gpio_edge_tail + 1u) % GPIO_EDGE_RING;
+        gpio_edge_drops++;
+    }
+    gpio_edge_mask[gpio_edge_head] = changed;
+    gpio_edge_high[gpio_edge_head] = new_driven;
+    gpio_edge_cycle[gpio_edge_head] = gpio_now_cycles();
+    gpio_edge_head = next;
+}
+
+void gpio_edges_reset(void) {
+    gpio_edge_head = 0;
+    gpio_edge_tail = 0;
+    gpio_edge_drops = 0;
+    gpio_edge_last_mask = 0;
+    gpio_edge_last_high = 0;
+    gpio_edge_last_cycle = 0;
+}
+
+int picoemu_gpio_edge_pending(void) {
+    return (int)((gpio_edge_head + GPIO_EDGE_RING - gpio_edge_tail) % GPIO_EDGE_RING);
+}
+
+/* Pop the oldest edge. Returns 0 when the ring is empty; on 1, read the
+ * entry with picoemu_gpio_edge_mask/high/cycle. */
+int picoemu_gpio_edge_pop(void) {
+    if (gpio_edge_tail == gpio_edge_head) return 0;
+    gpio_edge_last_mask = gpio_edge_mask[gpio_edge_tail];
+    gpio_edge_last_high = gpio_edge_high[gpio_edge_tail];
+    gpio_edge_last_cycle = gpio_edge_cycle[gpio_edge_tail];
+    gpio_edge_tail = (gpio_edge_tail + 1u) % GPIO_EDGE_RING;
+    return 1;
+}
+
+uint32_t picoemu_gpio_edge_mask(void) { return gpio_edge_last_mask; }
+uint32_t picoemu_gpio_edge_high(void) { return gpio_edge_last_high; }
+double picoemu_gpio_edge_cycle(void) { return gpio_edge_last_cycle; }
+uint32_t picoemu_gpio_edge_drops(void) { return gpio_edge_drops; }
 
 /* Pins the emulator itself drives as inputs (W5500 INTn GPIO21,
  * CYW43 HOST_WAKE GPIO24, ...): guest OE/OUT writes must never be
@@ -93,6 +166,7 @@ void gpio_init(void) {
 void gpio_reset(void) {
     memset(&gpio_state, 0, sizeof(gpio_state_t));
     gpio_driven_mask = 0;
+    gpio_edges_reset();
 
     /* Default: all pins as inputs with SIO function */
     for (int i = 0; i < NUM_GPIO_PINS; i++) {
@@ -199,10 +273,63 @@ uint32_t gpio_effective_pins(void) {
            (gpio_state.gpio_in & ~(gpio_state.gpio_oe & ~gpio_driven_mask));
 }
 
+/* ------------------------------------------------------------------
+ * RP2350 SIO GPIO register map (rebased on owner tree 2026-11-28).
+ *
+ * RP2350 INTERLEAVES the SIO GPIO registers; the RP2040 map is
+ * sequential. The engine implements the RP2040 map for BOTH chips
+ * (include/gpio.h:30-39), so an RP2350 guest's SIO_GPIO_OUT_SET
+ * (silicon 0x18) lands on the engine's SIO_GPIO_OUT_CLR (0x18) -> the
+ * bit is CLEARED instead of set, SIO_GPIO_OUT_CLR (0x20) lands on the
+ * engine's SIO_GPIO_OE (0x20), and SIO_GPIO_OE_SET (0x38) is dropped.
+ *
+ * The M33 never sees it: on RP2350 the pico-sdk drives the ARM GPIO
+ * coprocessor (MCR p0, src/thumb32.c); the RISC-V core has NO
+ * coprocessor, so an RV32 guest falls back to the SIO registers and
+ * every GPIO write lands on the wrong register.
+ *
+ * RP2350 offset -> engine's internal RP2040 offset:
+ *   0x18 OUT_SET -> 0x14, 0x20 OUT_CLR -> 0x18, 0x28 OUT_XOR -> 0x1C,
+ *   0x30 OE      -> 0x20, 0x38 OE_SET  -> 0x24, 0x40 OE_CLR  -> 0x28,
+ *   0x48 OE_XOR  -> 0x2C; HI_* slots 0x14/0x1C/0x24/0x2C and
+ *   0x34/0x3C/0x44/0x4C map to 0x30/0x34/0x38/0x3C and
+ *   0x40/0x44/0x48/0x4C.
+ * ------------------------------------------------------------------ */
+static uint32_t sio_gpio_addr(uint32_t addr) {
+    if (!membus_rp2350_mode) return addr;
+    if (addr < SIO_BASE_GPIO || addr >= SIO_BASE_GPIO + 0x100) return addr;
+    uint32_t off = addr - SIO_BASE_GPIO;
+    uint32_t mapped;
+    switch (off) {
+    case 0x04: mapped = 0x04; break; /* GPIO_IN           */
+    case 0x08: mapped = 0x08; break; /* GPIO_HI_IN        */
+    case 0x10: mapped = 0x10; break; /* GPIO_OUT          */
+    case 0x14: mapped = 0x30; break; /* GPIO_HI_OUT       */
+    case 0x18: mapped = 0x14; break; /* GPIO_OUT_SET      */
+    case 0x1C: mapped = 0x34; break; /* GPIO_HI_OUT_SET   */
+    case 0x20: mapped = 0x18; break; /* GPIO_OUT_CLR      */
+    case 0x24: mapped = 0x38; break; /* GPIO_HI_OUT_CLR   */
+    case 0x28: mapped = 0x1C; break; /* GPIO_OUT_XOR      */
+    case 0x2C: mapped = 0x3C; break; /* GPIO_HI_OUT_XOR   */
+    case 0x30: mapped = 0x20; break; /* GPIO_OE           */
+    case 0x34: mapped = 0x40; break; /* GPIO_HI_OE        */
+    case 0x38: mapped = 0x24; break; /* GPIO_OE_SET       */
+    case 0x3C: mapped = 0x44; break; /* GPIO_HI_OE_SET    */
+    case 0x40: mapped = 0x28; break; /* GPIO_OE_CLR       */
+    case 0x44: mapped = 0x48; break; /* GPIO_HI_OE_CLR    */
+    case 0x48: mapped = 0x2C; break; /* GPIO_OE_XOR       */
+    case 0x4C: mapped = 0x4C; break; /* GPIO_HI_OE_XOR    */
+    default: return addr;
+    }
+    return SIO_BASE_GPIO + mapped;
+}
+
 /* Read from GPIO register space */
 uint32_t gpio_read32(uint32_t addr) {
     /* SIO GPIO registers (fast access) */
     if (addr >= SIO_BASE_GPIO && addr < SIO_BASE_GPIO + 0x100) {
+        /* RP2350 interleaves the SIO map: translate to RP2040 slots. */
+        addr = sio_gpio_addr(addr);
         switch (addr) {
             case SIO_GPIO_IN:
                 /* Return RAW input values (gpio_in latch), NOT the
@@ -359,8 +486,11 @@ uint32_t gpio_read32(uint32_t addr) {
 void gpio_write32(uint32_t addr, uint32_t val) {
     /* SIO GPIO registers (fast access with atomic operations) */
     if (addr >= SIO_BASE_GPIO && addr < SIO_BASE_GPIO + 0x100) {
+        /* RP2350 interleaves the SIO map: translate to RP2040 slots. */
+        addr = sio_gpio_addr(addr);
         uint32_t old_pins = gpio_effective_pins();
         uint32_t old_oe = gpio_state.gpio_oe;
+        uint32_t old_driven = gpio_state.gpio_out & gpio_state.gpio_oe;
         uint32_t old_hi = (gpio_state.gpio_out_hi & gpio_state.gpio_oe_hi) |
                           (gpio_state.gpio_in_hi & ~gpio_state.gpio_oe_hi);
         switch (addr) {
@@ -480,6 +610,16 @@ void gpio_write32(uint32_t addr, uint32_t val) {
                     }
                 }
                 break;
+        }
+        /* Record effective-pad transitions (sub-tick protocols). Uses the
+         * effective pad so OE transitions also register: a pin that becomes
+         * an output with OUT=0 must drive LOW immediately, and components
+         * watching the pad (e-paper DC, HD44780 RS) otherwise never saw the
+         * very first driven LOW (OUT stayed 0 through the OE write, so the
+         * old (OUT & OE) delta never changed). */
+        {
+            uint32_t new_driven = gpio_effective_pins();
+            gpio_edge_record(old_pins ^ new_driven, new_driven);
         }
         /* Open-drain release restore + bit-bang I2C slave bridge.
          * Real silicon with pulls-up returns a released line HIGH;
@@ -682,6 +822,10 @@ void gpio_set_pin(uint8_t pin, uint8_t value) {
             gpio_state.gpio_out |= mask;
         } else {
             gpio_state.gpio_out &= ~mask;
+        }
+        {
+            uint32_t new_driven = gpio_effective_pins();
+            gpio_edge_record(old_pins ^ new_driven, new_driven);
         }
         gpio_detect_events(old_pins, gpio_effective_pins());
         /* pico-eth CSn/RSTn watch (PIO writes land here). */

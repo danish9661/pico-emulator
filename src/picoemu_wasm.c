@@ -200,6 +200,20 @@ int picoemu_load_elf(const uint8_t *data, int len) {
 }
 
 void picoemu_reset(void) {
+    /* PIO block state (program words, FIFOs, scratch X/Y, PC, enables) is
+     * synchronous machine state and must return to quiescence on reboot —
+     * otherwise a prior PIO scenario leaks its program words and X/Y into
+     * the next one (a Y-counted loop inheriting Y=1 strands its 3rd TX word
+     * with FLEVEL=0x21, pc parked at the stale slot-29 park: the pico-pio
+     * e2e). Deliberately PIO-only, not the full native-reboot peripheral
+     * reset: rom_init() would undo the RP2350 patch that M33 boots need,
+     * and i2c/spi/adc_init() would drop pre-reset SDD attachments
+     * (jsmirror/spimirror taps) that the runner and harnesses attach
+     * before reset. Only flash/boards/devices persist, as on silicon. */
+    pio_init();
+    /* Output-edge ring is synchronous state too: a reboot must not replay
+     * the previous boot's pending pin edges into component models. */
+    gpio_edges_reset();
     /* Observation rings are synchronous state: a reset clears pending
      * events without detaching devices (cross-cutting lockstep rule). */
     jsmirror_reset();
@@ -362,6 +376,14 @@ uint32_t picoemu_get_gpio_oe(void) {
 
 void picoemu_set_gpio(int pin, int val) {
     gpio_set_pin((uint8_t)pin, (uint8_t)val);
+}
+
+/* Guest-visible IN-latch injection (board lines + component-driven pins,
+ * e.g. 1-Wire presence pulses). Native counterpart of the devtools script
+ * path ("<ms>ms: gpio<pin> <level>" -> script_poll -> gpio_set_input_pin),
+ * synchronous and without the 1024-instruction poll latency. */
+void picoemu_set_gpio_input(int pin, int val) {
+    gpio_set_input_pin((uint8_t)pin, (uint8_t)(val ? 1u : 0u));
 }
 
 uint32_t picoemu_mem_read32(uint32_t addr) {
@@ -694,12 +716,30 @@ void picoemu_get_core_state(int core, uint32_t *pc, uint32_t *sp) {
 
 /* Sim-time stamp for the runner (multi-board lockstep edge stamps +
  * skew/pace accounting): total retired cycles on core 0. Exact as a
- * double below 2^53. Synchronous with picoemu_step. */
+ * double below 2^53. Synchronous with picoemu_step.
+ *
+ * The ARM value is derived from the guest timer (time_us) plus the
+ * sub-microsecond cycle remainder, NOT global_cycle_count: the fast ARM
+ * step path advances timer/cycle accounting without incrementing that
+ * devtools counter, so the two drifted ~22% apart (measured: a 9 ms
+ * scheduled component pulse read 10.97 ms from micros()). Deriving from
+ * timer_state makes micros() and this counter the same clock by
+ * construction, which is what sub-tick component edge scheduling needs. */
+/* Guest µs clock (TIMER0) as a double, for host diagnostics that must
+ * compare the schedule domain (cycles) against the clock the guest reads. */
+double picoemu_time_us(void) {
+    return (double)timer_state.time_us
+         + (double)timing_config.cycle_accumulator
+           / (double)(timing_config.cycles_per_us ? timing_config.cycles_per_us : 1);
+}
+
 double picoemu_cycle_count(void) {
     extern uint64_t global_cycle_count;
     if (current_arch == ARCH_RV32)
         return (double)rv_cores[0].cycle_count;
-    return (double)global_cycle_count;
+    return (double)timer_state.time_us
+             * (double)(timing_config.cycles_per_us ? timing_config.cycles_per_us : 1)
+         + (double)timing_config.cycle_accumulator;
 }
 
 uint8_t *picoemu_get_flash_ptr(void) {
@@ -860,20 +900,44 @@ int picoemu_net_enable6300(int live) {
 void picoemu_w6300_gw_enable(int on) {
     w6300_gw_enable_set(on);
 }
-int picoemu_sdd_add(const char *arg) {
-    if (!arg) return -1;
-    sdd_init();
-    int rc = sdd_create_from_arg((char*)arg);
-    /* Boards are direct SPI attaches, not registry members: the
-     * clean-slate detach wiped them. Put enabled boards back onto
-     * empty slots only, so an explicit spimirror that claimed the
-     * bus keeps it (same rule as the native CLI path). */
+/* Boards are direct SPI attaches, not registry members: a clean-slate
+ * detach wipes them, so put enabled boards back onto empty slots only.
+ * An explicit spimirror that claimed the bus keeps it. */
+static void sdd_reattach_boards(void) {
     if (w5500_board_enabled() &&
         spi_state[w5500_board_spi()].device.xfer == NULL)
         w5500_board_reattach();
     if (w6300_board_enabled() &&
         spi_state[w6300_board_spi()].device.xfer == NULL)
         w6300_board_reattach();
+}
+
+/* Explicit clean slate: detaches every device (I2C + SPI) and the mirrors.
+ * The JS host calls this once per boot, then adds all of its mirrors with
+ * `picoemu_sdd_add_keep` so they coexist. */
+void picoemu_sdd_reset(void) {
+    sdd_init();
+    sdd_reattach_boards();
+}
+
+/* Additive attach: register one more SDD without resetting the registry.
+ * The old single-call API below resets on every call, so attaching an I2C
+ * mirror and then an SPI mirror detached the I2C one (observed: FT6206 at
+ * 0x38 stopped ACKing whenever the same circuit also had an SPI model). */
+int picoemu_sdd_add_keep(const char *arg) {
+    if (!arg) return -1;
+    int rc = sdd_create_from_arg((char*)arg);
+    sdd_reattach_boards();
+    return rc;
+}
+
+/* Legacy single-shot attach: reset + add (kept for callers that expect the
+ * clean slate). The runner uses _reset + _add_keep. */
+int picoemu_sdd_add(const char *arg) {
+    if (!arg) return -1;
+    picoemu_sdd_reset();
+    int rc = sdd_create_from_arg((char*)arg);
+    sdd_reattach_boards();
     return rc;
 }
 /* ETH mesh RX from BroadcastChannel/WebSocket proxy -> vnet */
@@ -944,6 +1008,18 @@ int picoemu_eth_pop_tx(uint8_t *out, int maxlen) {
     memcpy(out, ws_up_buf[ws_up_tail], (size_t)len);
     ws_up_tail = (ws_up_tail + 1) % WS_UPLINK_N;
     return len;
+}
+
+/* Per-instance CYW43 MAC (browser parity with native -mac). Without this,
+ * every board in a shared room uses DE:AD:BE:EF:CA:FE, so a BLE ADV from
+ * one peer is filtered by another peer's `memcmp(frame+14, own_mac, 6)`
+ * in cyw43_vnet_rx. Set before _wifi_enable / first step. */
+int picoemu_set_mac(const uint8_t *mac) {
+    if (!mac) return -1;
+    cyw43_set_mac(mac);
+    memcpy(cyw43.mac_addr, mac, 6);
+    memcpy(cyw43.bt_local_addr, mac, 6);
+    return 0;
 }
 
 /* BLE HCI uplink for browsers (mirrors --bt-hci without sockets):
