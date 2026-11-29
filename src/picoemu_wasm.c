@@ -941,13 +941,23 @@ int picoemu_sdd_add(const char *arg) {
     return rc;
 }
 /* ETH mesh RX from BroadcastChannel/WebSocket proxy -> vnet */
-static int eth_from_gateway = 0;  /* guard: don't mirror gateway frames back */
+/* Guard: don't mirror the injected gateway frame back to the gateway.
+ * Pointer identity — NOT a boolean around the whole delivery — matters:
+ * the CYW43 room GATT responder (cyw43_vnet_rx, ethertype 0x88B6) builds
+ * its ATT reply synchronously INSIDE this delivery. A boolean guard would
+ * silently drop that reply (BLE ADV beacons are emitted from the poll loop,
+ * so they escaped the bug); the pointer check suppresses only the original
+ * injected buffer and lets the newly-allocated reply reach the WS uplink. */
+static const uint8_t *eth_from_gateway_ptr = 0;
+static int eth_from_gateway_len = 0;
 int picoemu_eth_push_rx(const uint8_t *data, int len) {
     if (!data || len < 14 || len > 1522) return -1;
     if (!wasm_vnet_on) { vnet_init(); wasm_vnet_on = 1; }
-    eth_from_gateway = 1;
+    eth_from_gateway_ptr = data;
+    eth_from_gateway_len = len;
     vnet_tx_frame(-1, data, len);
-    eth_from_gateway = 0;
+    eth_from_gateway_ptr = 0;
+    eth_from_gateway_len = 0;
     return 0;
 }
 
@@ -960,7 +970,8 @@ static int ws_up_len[WS_UPLINK_N];
 static int ws_up_head = 0, ws_up_tail = 0, ws_up_on = 0;
 
 static void ws_uplink_mirror(const uint8_t *frame, int len) {
-    if (!ws_up_on || eth_from_gateway) return;
+    if (!ws_up_on) return;
+    if (frame && frame == eth_from_gateway_ptr && len == eth_from_gateway_len) return;
     if (!frame || len < 14 || len > WS_UPLINK_MTU) return;
     int n = (ws_up_head + 1) % WS_UPLINK_N;
     if (n == ws_up_tail) return;  /* full: drop oldest? no, drop newest */
@@ -1036,6 +1047,16 @@ int picoemu_bt_hci_push_rx(const uint8_t *data, int len) {
     if (!data || len < 2 || len > 1088) return -1;
     cyw43_bt_hci_js_push(data, len);
     return 0;
+}
+/* Guest-DB bridge: host registers one guest GATT attribute (handle/UUID/
+ * props/value) with the HCI ATT responder before a central connects. Guest
+ * rows survive bt_gatt_db_reset(), so Bumble reads the guest table, not the
+ * engine's static DB. The same table can be registered by the guest itself
+ * with vendor HCI command 0xFCD2. */
+int picoemu_gatt_register_attr(uint16_t handle, uint16_t uuid, uint8_t props,
+                               const uint8_t *val, int vlen) {
+    if (vlen > 0 && !val) return 0;
+    return bt_gatt_register_attr(handle, uuid, props, val, vlen);
 }
 /* W5500 proxy RX into live device(s). The pico-eth board owns its own
  * instance; when it is on, the proxy targets it (same 8-socket model). */

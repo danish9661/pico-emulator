@@ -6366,6 +6366,46 @@ TEST(test_gatt_att_new_opcodes) {
     PASS();
 }
 
+TEST(test_gatt_guest_db_bridge) {
+    /* Guest-registered characteristic (handle 0x0015 / UUID 0x2A58) is
+     * served from the SAME ATT path as the static DB, survives the reset
+     * that LE Connect performs, and accepts a write + read-back. This is
+     * the native proof behind the external Bumble guest-DB cell. */
+    cyw43_init();
+    gpio_init();
+    uint8_t mac[6] = {0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE};
+    cyw43_set_mac(mac);
+    ASSERT_EQ(1, bt_gatt_register_attr(0x0015, 0x2A58, 0x02 | 0x08,
+                                       (const uint8_t *)"GUESTDB!", 8),
+              "guest char registered");
+    bt_gatt_link_up(test_gatt_peer);  /* must preserve the guest row */
+    uint8_t out[80];
+    extern int bt_gatt_test_att(const uint8_t *pdu, int len);
+    /* Drain the LE Connection Complete event raised by link_up. */
+    int n = 0;
+    do { n = bt_gatt_test_b2h_pop(out, sizeof(out)); } while (n > 0 && out[0] != 0x42);
+    uint8_t rd[3] = { 0x0A, 0x15, 0x00 };
+    ASSERT_EQ(1, bt_gatt_test_att(rd, 3), "guest read dispatched");
+    n = bt_gatt_test_b2h_pop(out, sizeof(out));
+    ASSERT_EQ(17, n, "read response length (8 ACL hdr + 1 opcode + 8 value)");
+    ASSERT_EQ(0x0B, out[8], "ATT read response opcode");
+    ASSERT_EQ(0, memcmp(out + 9, "GUESTDB!", 8), "guest-defined value exact");
+
+    uint8_t wr[11] = { 0x12, 0x15, 0x00, 'B', 'U', 'M', 'B', 'L', 'E', '!', '!' };
+    ASSERT_EQ(1, bt_gatt_test_att(wr, 11), "guest write dispatched");
+    n = bt_gatt_test_b2h_pop(out, sizeof(out));
+    ASSERT_EQ(9, n, "write response length (8 ACL hdr + 1 opcode)");
+    ASSERT_EQ(0x13, out[8], "ATT write response opcode");
+
+    ASSERT_EQ(1, bt_gatt_test_att(rd, 3), "guest read-after-write dispatched");
+    n = bt_gatt_test_b2h_pop(out, sizeof(out));
+    ASSERT_EQ(17, n, "read-after-write response length");
+    ASSERT_EQ(0x0B, out[8], "ATT read response opcode");
+    ASSERT_EQ(0, memcmp(out + 9, "BUMBLE!!", 8), "guest value write landed");
+    bt_gatt_link_down();
+    PASS();
+}
+
 TEST(test_gatt_hci_init_path) {
     /* MP btstack init sequence through the responder: Reset -> version ->
      * supported-commands (legacy-only: byte36/41 clear) -> BD_ADDR ->
@@ -10545,6 +10585,7 @@ int main(void) {
     RUN_TEST(test_gatt_indicate_needs_confirm);
     RUN_TEST(test_gatt_multi_link_isolation);
     RUN_TEST(test_gatt_att_new_opcodes);
+    RUN_TEST(test_gatt_guest_db_bridge);
     RUN_TEST(test_gatt_hci_init_path);
     RUN_TEST(test_gatt_fc01_bdaddr_sync);
     END_CATEGORY("BT GATT Responder");

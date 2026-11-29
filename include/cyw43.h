@@ -399,6 +399,10 @@ void cyw43_bt_hci_poll(void);
  * next cyw43_bt_hci_poll(). Returns 1 if queued, 0 if dropped (no link,
  * CCCD not armed, indication outstanding, or slot busy). */
 int bt_gatt_notify(uint16_t h, const uint8_t *v, int vn, int indicate);
+/* Guest-DB bridge: register one guest-defined GATT attribute. Guest rows
+ * are preserved by the static-DB reset on LE connect. */
+int bt_gatt_register_attr(uint16_t handle, uint16_t uuid, uint8_t props,
+                          const uint8_t *val, int vlen);
 /* GATT link lifecycle (also raised from the vnet 0x88B6 room path). */
 void bt_gatt_link_up(const uint8_t *peer);
 void bt_gatt_link_down(void);

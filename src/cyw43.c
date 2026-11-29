@@ -1899,14 +1899,19 @@ static struct {
     uint8_t peer[6];
 } bt_gatt_link;
 /* ATT attribute row. CCCD rows (uuid 0x2902) gate server-initiated
- * Handle-Value Notifications/Indications per bonded central. */
-static struct {
+ * Handle-Value Notifications/Indications per bonded central. `guest` marks
+ * a row registered through the guest-DB bridge (WASM export or the guest's
+ * vendor HCI command) — bt_gatt_db_reset() preserves those rows so a LE
+ * (re)connect never silently drops the guest's table. */
+typedef struct {
     uint16_t handle;
     uint16_t uuid;
     uint8_t props;
     uint8_t value[32];
     uint8_t vlen;
-} bt_gatt_attrs[16];
+    uint8_t guest;
+} bt_gatt_attr_t;
+static bt_gatt_attr_t bt_gatt_attrs[16];
 static int bt_gatt_nattrs;
 static uint16_t bt_gatt_next_handle;
 /* Multi-link: up to 4 concurrent virtual LE-U links. Link 0 is the
@@ -1984,7 +1989,38 @@ static uint8_t bt_gatt_prep_buf[32];
 static uint16_t bt_gatt_prep_handle;
 static int bt_gatt_prep_len;
 
+/* Guest-DB bridge: register/replace one GATT attribute. The host bridge
+ * calls this through the WASM export; a real guest can emit vendor HCI
+ * command 0xFCD2 with the same payload. Guest rows survive the static-DB
+ * reset on LE connect so the characteristic is still there when an
+ * external central (Bumble) actually reads it. Returns 1 on success. */
+int bt_gatt_register_attr(uint16_t handle, uint16_t uuid, uint8_t props,
+                          const uint8_t *val, int vlen) {
+    if (vlen < 0 || vlen > 32 || handle == 0) return 0;
+    int idx = -1;
+    for (int i = 0; i < bt_gatt_nattrs; i++)
+        if (bt_gatt_attrs[i].handle == handle) { idx = i; break; }
+    if (idx < 0) {
+        if (bt_gatt_nattrs >= (int)(sizeof(bt_gatt_attrs) / sizeof(bt_gatt_attrs[0]))) return 0;
+        idx = bt_gatt_nattrs++;
+    }
+    if (handle >= bt_gatt_next_handle) bt_gatt_next_handle = handle + 1;
+    memset(&bt_gatt_attrs[idx], 0, sizeof(bt_gatt_attrs[idx]));
+    bt_gatt_attrs[idx].handle = handle;
+    bt_gatt_attrs[idx].uuid = uuid;
+    bt_gatt_attrs[idx].props = props;
+    bt_gatt_attrs[idx].guest = 1;
+    if (vlen > 0 && val) memcpy(bt_gatt_attrs[idx].value, val, (size_t)vlen);
+    bt_gatt_attrs[idx].vlen = (uint8_t)vlen;
+    return 1;
+}
+
 static void bt_gatt_db_reset(void) {
+    /* Preserve guest-registered rows across the static rebuild. */
+    bt_gatt_attr_t guest[(sizeof(bt_gatt_attrs) / sizeof(bt_gatt_attrs[0]))];
+    int ng = 0;
+    for (int i = 0; i < bt_gatt_nattrs; i++)
+        if (bt_gatt_attrs[i].guest) guest[ng++] = bt_gatt_attrs[i];
     /* Attribute layout (handles 0x0010-0x0014):
      *   0x0010  GAP primary service 0x2800 = 0x1800
      *   0x0011  device-name char 0x2A00 "Pico-emu" (read 0x02)
@@ -2022,6 +2058,16 @@ static void bt_gatt_db_reset(void) {
     memcpy(bt_gatt_attrs[4].value, "??", 2);
     bt_gatt_attrs[4].vlen = 2;
     bt_gatt_nattrs = 5;
+    /* Re-append the guest table (replace a static row on handle collision). */
+    for (int i = 0; i < ng; i++) {
+        int j = -1;
+        for (int k = 0; k < bt_gatt_nattrs; k++)
+            if (bt_gatt_attrs[k].handle == guest[i].handle) { j = k; break; }
+        if (j < 0) j = bt_gatt_nattrs++;
+        bt_gatt_attrs[j] = guest[i];
+        if (guest[i].handle >= bt_gatt_next_handle)
+            bt_gatt_next_handle = guest[i].handle + 1;
+    }
     bt_gatt_ntf_queued = 0;
     bt_gatt_ind_pending = 0;
     bt_gatt_prep_handle = 0; bt_gatt_prep_len = 0;
@@ -2950,6 +2996,26 @@ static void cyw43_bt_hci_cmd(const uint8_t *p, uint32_t len) {
         cyw43_bt_cmd_complete(op, NULL, 0);
         break;
     }
+    case 0xFCD2: { /* Vendor: guest registers one GATT attribute with the
+                     * host bridge. Params: [handle lo/hi][uuid lo/hi]
+                     * [props][vlen][value...]. Command Complete status
+                     * 0x00 = registered, 0x0C = table full / bad args.
+                     * This is the guest-side half of the guest-DB ABI; the
+                     * runner uses the WASM export when the guest is a
+                     * bare-metal image that cannot emit vendor HCI. */
+        uint8_t st = 0x0C;
+        if (len >= 3 + 6) {
+            uint16_t h = (uint16_t)(p[3] | ((uint16_t)p[4] << 8));
+            uint16_t u = (uint16_t)(p[5] | ((uint16_t)p[6] << 8));
+            uint8_t props = p[7];
+            int vl = p[8];
+            if (vl > 32) vl = 32;
+            if (3 + 6 + vl <= (int)len && vl >= 0)
+                st = bt_gatt_register_attr(h, u, props, p + 9, vl) ? 0 : 0x0C;
+        }
+        cyw43_bt_cmd_complete(op, &st, 1);
+        break;
+    }
     case 0x200D: { /* LE_Create_Connection: [scan_int, scan_win,
                     * init_filter, peer_type, peerMAC 6, own_type,
                     * conn_int_min/max, latency, timeout, ce_min/max].
@@ -3164,6 +3230,15 @@ void cyw43_bt_hci_poll(void) {
          * virtual link has nowhere to go and is dropped. */
         {
             uint32_t cplen = hlen > 264 ? 264 : hlen;
+            /* Guest-DB ABI: vendor HCI 0xFCD2 is answered by the internal
+             * bridge even when the JS H4 uplink is active (a real external
+             * controller does not know this opcode). Everything else still
+             * goes to the controller. */
+            if (bt_hci_js_mode && type == 0x01 && hlen >= 3 &&
+                ((uint16_t)payload[0] | ((uint16_t)payload[1] << 8)) == 0xFCD2) {
+                cyw43_bt_hci_cmd(payload, hlen);
+                continue;
+            }
             if (bt_hci_js_mode) {
                 /* Browser/WASM uplink: ring for the embedder to drain. */
                 uint32_t total = 1 + cplen;
