@@ -1543,9 +1543,44 @@ int cyw43_bt_hci_js_pop(uint8_t *out, int maxlen) {
     return len;
 }
 
+/* External-central GATT bridge (browser JS H4 uplink). A real controller
+ * (Bumble/RootCanal) drives the ATT client: its LE Connection Complete and
+ * ACL/ATT packets are served by our proven host-side GATT DB, with the H4
+ * ACL replies sent straight back to the JS TX ring. This is the same DB the
+ * guest reads via the internal GATT loopback cell. */
+static int bt_gatt_external_mode = 0;
+
 /* Inject one inbound H4 packet ([type]+payload) into the B2H ring. */
 void cyw43_bt_hci_js_push(const uint8_t *h4, int h4len) {
     if (!h4 || h4len < 2 || h4len > 1084) return;
+    if (bt_hci_js_mode) {
+        /* H4 type 4 = event. LE Meta (0x3E) subevent 0x01 is LE Connection
+         * Complete: [3E][len][01][status][handle lo/hi][role][addr type][MAC]. */
+        if (h4[0] == 0x04 && h4len >= 15 && h4[1] == 0x3E &&
+            h4[3] == 0x01 && h4[4] == 0x00) {
+            uint16_t handle = (uint16_t)(h4[5] | (h4[6] << 8));
+            const uint8_t *peer = h4 + 9;
+            bt_gatt_link_up(peer);
+            int li = bt_gatt_link_by_peer(peer);
+            if (li >= 0) {
+                bt_gatt_links[li].handle = handle & 0x0FFF;
+                bt_gatt_external_mode = 1;
+            }
+        }
+        /* H4 type 2 = ACL from the controller: [handle lo/hi][acl len][l2 len]
+         * [CID lo/hi][ATT...]. Serve CID 4 ATT requests from the GATT DB;
+         * bt_gatt_send_acl() routes the reply back to the JS ring in
+         * external mode. */
+        if (h4[0] == 0x02 && bt_gatt_external_mode && h4len >= 10) {
+            uint16_t handle = (uint16_t)(h4[1] | ((h4[2] & 0x0F) << 8));
+            int li = bt_gatt_link_by_handle(handle);
+            int cid = h4[7] | (h4[8] << 8);
+            if (li >= 0 && cid == 4 && h4[9] >= 0x02) {
+                bt_gatt_handle_room_att_on(li, h4 + 9, h4len - 9, NULL);
+                return;  /* consumed: reply went to the JS H4 TX ring */
+            }
+        }
+    }
     cyw43_bt_queue_hci(h4[0], h4 + 1, h4len - 1);
 }
 
@@ -2200,6 +2235,19 @@ static void bt_gatt_send_acl(uint16_t conn, const uint8_t *att, int att_len) {
     acl[4] = att_len & 0xFF; acl[5] = (att_len >> 8) & 0xFF;
     acl[6] = 0x04; acl[7] = 0x00;                              /* CID 4 = ATT */
     if (att_len > 0) memcpy(acl + 8, att, (size_t)att_len);
+    if (bt_gatt_external_mode && bt_hci_js_mode) {
+        /* Real external central: answer on the H4 uplink, not the guest's
+         * B2H ring (the guest is only the advertiser in this path). */
+        int total = 1 + 8 + att_len;
+        int n = (bt_hci_js_tx_head + 1) % 8;
+        if (n != bt_hci_js_tx_tail && total <= 1088) {
+            bt_hci_js_tx[bt_hci_js_tx_head][0] = 0x02;
+            memcpy(bt_hci_js_tx[bt_hci_js_tx_head] + 1, acl, (size_t)(8 + att_len));
+            bt_hci_js_tx_len[bt_hci_js_tx_head] = (uint16_t)total;
+            bt_hci_js_tx_head = n;
+        }
+        return;
+    }
     cyw43_bt_queue_hci(0x02, acl, 8 + att_len);
 }
 
