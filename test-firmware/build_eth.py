@@ -260,12 +260,14 @@ def main():
                     help="regenerate eth_http.S + eth_http_rv32.S first")
     ap.add_argument("--gen-ble", action="store_true",
                     help="regenerate ble_adv.S first")
+    ap.add_argument("--gen-ble-guest", action="store_true",
+                    help="regenerate ble_gatt_guest.S (guest-created GATT DB) first")
     ap.add_argument("--gen-6300", action="store_true",
                     help="regenerate eth_dhcp6300.S + eth_dhcp6300_rv32.S first")
     ap.add_argument("--gen-http-6300", action="store_true",
                     help="regenerate eth_http6300.S + eth_http6300_rv32.S first")
     ap.add_argument("which", nargs="*", default=["all"],
-                    help="m0, m33, rv32, all, w6300-m0, w6300-m33, w6300-rv32, w6300-all, http-6300-m0, http-6300-m33, http-6300-rv32, http-6300-all, http-m0, http-m33, http-rv32, http-all, ble-m0, ble-m33, ble-all")
+                    help="m0, m33, rv32, all, w6300-m0, w6300-m33, w6300-rv32, w6300-all, http-6300-m0, http-6300-m33, http-6300-rv32, http-6300-all, http-m0, http-m33, http-rv32, http-all, ble-m0, ble-m33, ble-all, ble-guest-m0, ble-guest-m33, ble-guest-all")
     args = ap.parse_args()
     if args.gen:
         sys.path.insert(0, D)
@@ -287,6 +289,10 @@ def main():
         sys.path.insert(0, D)
         import gen_ble_arm
         gen_ble_arm.main()
+    if args.gen_ble_guest:
+        sys.path.insert(0, D)
+        import gen_ble_gatt_guest
+        gen_ble_gatt_guest.main()
     want = set(args.which)
     if "all" in want:
         want = {"m0", "m33", "rv32"}
@@ -294,6 +300,8 @@ def main():
         want |= {"http-m0", "http-m33", "http-rv32"}
     if "ble-all" in want:
         want |= {"ble-m0", "ble-m33"}
+    if "ble-guest-all" in want:
+        want |= {"ble-guest-m0", "ble-guest-m33"}
     if "m0" in want:
         arm_build(os.path.join(D, "eth_dhcp.S"), 0xE48BFF56,
                   os.path.join(ROOT, "web", "eth_dhcp.uf2"))
@@ -350,6 +358,12 @@ def main():
     if "ble-m33" in want:
         arm_build(os.path.join(D, "ble_adv.S"), 0xE48BFF59,
                   os.path.join(ROOT, "web", "ble_adv_pico2.uf2"))
+    if "ble-guest-m0" in want:
+        arm_build(os.path.join(D, "ble_gatt_guest.S"), 0xE48BFF56,
+                  os.path.join(ROOT, "web", "ble_gatt_guest.uf2"))
+    if "ble-guest-m33" in want:
+        arm_build(os.path.join(D, "ble_gatt_guest.S"), 0xE48BFF59,
+                  os.path.join(ROOT, "web", "ble_gatt_guest_pico2.uf2"))
 
 
 if __name__ == "__main__":

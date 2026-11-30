@@ -6406,6 +6406,50 @@ TEST(test_gatt_guest_db_bridge) {
     PASS();
 }
 
+TEST(test_gatt_guest_hci_register) {
+    /* GUEST-SIDE half of the GATT-DB ABI: a real guest firmware emits vendor
+     * HCI 0xFCD2 on the H2B ring (ble_gatt_guest.S does exactly this), the
+     * engine's H2B poll intercepts it and registers the row, and an external
+     * central's ATT read/write sees that GUEST-CREATED characteristic. No
+     * host/runner registration is involved. Handle 0x0015 / UUID 0x2A58 are
+     * absent from the static 0x0010-0x0014 DB. */
+    cyw43_init();
+    gpio_init();
+    /* [opcode D2 FC][plen 14][h 15 00][uuid 58 2A][props 0A][vlen 08]
+     * ["GUESTDB!"] — byte-for-byte the guest's blob_gatt_attr HCI frame. */
+    uint8_t cmd[17] = { 0xD2, 0xFC, 14, 0x15, 0x00, 0x58, 0x2A,
+                        0x0A, 0x08, 'G', 'U', 'E', 'S', 'T', 'D', 'B', '!' };
+    ASSERT_EQ(17, bt_gatt_test_hci_cmd(cmd, 17), "guest FCD2 queued");
+    uint8_t out[80];
+    int n = bt_gatt_test_b2h_pop(out, sizeof(out));
+    ASSERT_TRUE(n >= 6 && out[0] == 0x0E && out[3] == 0xD2 &&
+                out[4] == 0xFC && out[5] == 0x00,
+                "guest FCD2 command-complete status 0");
+    bt_gatt_link_up(test_gatt_peer);  /* static reset must preserve guest row */
+    do { n = bt_gatt_test_b2h_pop(out, sizeof(out)); } while (n > 0 && out[0] != 0x42);
+
+    uint8_t rd[3] = { 0x0A, 0x15, 0x00 };
+    ASSERT_EQ(1, bt_gatt_test_att(rd, 3), "guest-created char read dispatched");
+    n = bt_gatt_test_b2h_pop(out, sizeof(out));
+    ASSERT_EQ(17, n, "guest-created char read response length");
+    ASSERT_EQ(0x0B, out[8], "ATT read response opcode");
+    ASSERT_EQ(0, memcmp(out + 9, "GUESTDB!", 8), "guest-created value exact");
+
+    uint8_t wr[11] = { 0x12, 0x15, 0x00, 'B', 'U', 'M', 'B', 'L', 'E', '!', '!' };
+    ASSERT_EQ(1, bt_gatt_test_att(wr, 11), "guest-created char write dispatched");
+    n = bt_gatt_test_b2h_pop(out, sizeof(out));
+    ASSERT_EQ(9, n, "guest-created char write response length");
+    ASSERT_EQ(0x13, out[8], "ATT write response opcode");
+
+    ASSERT_EQ(1, bt_gatt_test_att(rd, 3), "guest-created char read-after-write");
+    n = bt_gatt_test_b2h_pop(out, sizeof(out));
+    ASSERT_EQ(17, n, "guest-created char read-after-write length");
+    ASSERT_EQ(0x0B, out[8], "ATT read response opcode");
+    ASSERT_EQ(0, memcmp(out + 9, "BUMBLE!!", 8), "guest-created value write landed");
+    bt_gatt_link_down();
+    PASS();
+}
+
 TEST(test_gatt_hci_init_path) {
     /* MP btstack init sequence through the responder: Reset -> version ->
      * supported-commands (legacy-only: byte36/41 clear) -> BD_ADDR ->
@@ -10586,6 +10630,7 @@ int main(void) {
     RUN_TEST(test_gatt_multi_link_isolation);
     RUN_TEST(test_gatt_att_new_opcodes);
     RUN_TEST(test_gatt_guest_db_bridge);
+    RUN_TEST(test_gatt_guest_hci_register);
     RUN_TEST(test_gatt_hci_init_path);
     RUN_TEST(test_gatt_fc01_bdaddr_sync);
     END_CATEGORY("BT GATT Responder");
