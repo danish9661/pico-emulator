@@ -134,6 +134,12 @@ typedef struct {
     /* Attached devices */
     i2c_device_entry_t devices[I2C_MAX_DEVICES];
     int device_count;
+
+    /* Transfer state for implicit START/STOP signalling. The DW controller
+     * does not set DATA_CMD_RESTART on a write-only transfer, so slaves
+     * would otherwise never see a START for register-pointer writes.
+     * Cleared by STOP (and reset). */
+    int transfer_active;
 } i2c_state_t;
 
 extern i2c_state_t i2c_state[2];

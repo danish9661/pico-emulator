@@ -2,6 +2,33 @@
 
 ## [Unreleased]
 
+### Fixed - PIO 3rd-word strand (SET dest map + JMP-dec preserve + reset leak)
+
+Pushing [R,G,B] through a WS2812-style PIO loop stopped after 2 pushes:
+FLEVEL `0x21` (TX stranded full, firmware wedged in `pio_sm_put_blocking`),
+SM spinning its bit loop with `stalled=0`, RXF0 draining exactly [R,G] —
+positionally (any 3rd word), deterministically, on first boot. Two
+stacked stepper bugs, proven against the pico-sdk `pio_src_dest` enum
+and a live Arduino-cell repro: (1) SET destinations were decoded as
+0=PINS/1=PINDIRS/5=X/6=Y, but the silicon map is 0=PINS/1=X/2=Y/4=PINDIRS
+— every real `SET X/Y` (e.g. the cell's `SET Y,23`, word `0xF057`) was
+silently dropped, so the 24-bit loop counter never initialized; (2) `JMP
+X--/Y--` decremented even when the jump was not taken (wrapping 0 to
+`0xFFFFFFFF`), but silicon decrements only on take (SDK: "if scratch X
+non-zero (and post-decrement X)") — the wrapped counter re-armed the
+loop forever instead of falling through to the next pixel. A third,
+independent leak amplified the same symptom across boots: WASM
+`picoemu_reset()` reset only CPU cores while native `reset_cpu()`/reboot
+runs `pio_init()`. Fix: correct SET map, take-gated decrement (all
+in-tree SET users — tests, `ws2812_test.S`, `gen_rv32.py` ws2812 progdata
+— moved from dest 5/6 to 1/2), `pio_init()` in `picoemu_reset()`
+(PIO-only: full peripheral reset would undo the RP2350 ROM patch and drop
+pre-reset SDD taps). Live proof: the cell now streams R,G,B continuously
+(348 RX words, correct PULL-stall on empty TX). Locks:
+`tests/e2e/pico-pio.spec.js` (+fixture), native
+`test_pio_counted_loop_strand_geometry` + `test_pio_reset_clears_state`
+(509/509, all WASM harnesses green).
+
 ### Fixed - M33 DSP multiply family complete (SMUL/SMLA/SMLAD/SD/W, SMMUL/A/S, USAD8)
 
 The `0x3E380000` HardFault was one instance of a class: the decoder

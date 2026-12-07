@@ -338,7 +338,7 @@ d.emit("lui t0, 0xD0000")
 d.emit("sw t1, 0x24(t0)")
 d.emit("sw t1, 0x14(t0)")
 d.pstr("WS2812 Test Complete!\n")
-d.rodata.append(".align 2\n.Lprogdata: .word 0x80A0, 0xE0D7, 0x6121, 0x1125, 0x1206, 0xA142, 0x1182, 0x1007")
+d.rodata.append(".align 2\n.Lprogdata: .word 0x80A0, 0xE057, 0x6121, 0x1125, 0x1206, 0xA142, 0x1182, 0x1007")
 DEMOS.append(d)
 
 # --- rtc (RP2350 RTC readout) ---

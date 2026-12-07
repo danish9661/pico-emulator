@@ -21,3 +21,7 @@ picoemu_tests
 python/
 mpy.bin
 cpy.bin
+.token
+full_log.txt
+vm_log.txt
+vm_log2.txt

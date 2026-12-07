@@ -246,9 +246,9 @@ void pio_sm_exec(int pio_num, int sm_num, uint16_t instr) {
         switch (cond) {
         case 0: take = 1; break;                    /* always */
         case 1: take = (s->x == 0); break;          /* !X (X is zero) */
-        case 2: take = (s->x != 0); s->x--; break;  /* X-- (post-decrement, jump if nonzero before) */
+        case 2: take = (s->x != 0); if (take) s->x--; break;  /* X--: jump iff X nonzero, decrement only on take (SDK: "if scratch X non-zero (and post-decrement X)") */
         case 3: take = (s->y == 0); break;          /* !Y */
-        case 4: take = (s->y != 0); s->y--; break;  /* Y-- */
+        case 4: take = (s->y != 0); if (take) s->y--; break;  /* Y--: same take-gated decrement (a 24-bit Y loop falls through to its exit check with Y==0, not 0xFFFFFFFF) */
         case 5: take = (s->x != s->y); break;       /* X!=Y */
         case 6: {
             /* PIN: jump on input pin */
@@ -533,11 +533,15 @@ void pio_sm_exec(int pio_num, int sm_num, uint16_t instr) {
         uint8_t dest = (arg >> 5) & 0x07;
         uint32_t data = arg & 0x1F;
 
+        /* SET destinations follow the shared pio_src_dest enum
+         * (pico-sdk hardware/pio_instructions.h): 0=PINS, 1=X, 2=Y,
+         * 4=PINDIRS. (3/5/6/7 carry _PIO_INVALID_SET_DEST and are
+         * UNPREDICTABLE on silicon — ignored here, never aliased.) */
         switch (dest) {
         case 0: write_pins(sm_set_base(s), sm_set_count(s), data); break;    /* PINS */
-        case 1: write_pindirs(sm_set_base(s), sm_set_count(s), data); break; /* PINDIRS */
-        case 5: s->x = data; break;
-        case 6: s->y = data; break;
+        case 1: s->x = data; break;                                          /* X */
+        case 2: s->y = data; break;                                          /* Y */
+        case 4: write_pindirs(sm_set_base(s), sm_set_count(s), data); break; /* PINDIRS */
         default: break;
         }
         break;

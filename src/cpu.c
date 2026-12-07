@@ -1381,16 +1381,7 @@ static void __attribute__((hot)) timing_tick(uint32_t cycles) {
 
 __attribute__((hot)) void cpu_step(void) {
     uint32_t pc = cpu.r[15];
-    /* IT-block predication (rare path: single predictable branch).
-     * Capture block membership BEFORE it_check_skip consumes a slot:
-     * the last follower clears it_len, but still executes predicated. */
-    int in_it_block = (cpu.it_len != 0);
-    if (__builtin_expect(in_it_block, 0) && it_check_skip(pc)) {
-        uint16_t iw = cpu_fetch16_fast(pc);
-        cpu.r[15] = pc + (((iw >> 11) >= 0x1D) ? 4 : 2);
-        timing_tick(1);
-        return;
-    }
+    int in_it_block = 0;
 
     /* Fast path: most PCs are in flash (0x10000000-0x101FFFFF) */
     if (__builtin_expect(pc - FLASH_BASE < FLASH_SIZE, 1)) {
@@ -1492,6 +1483,23 @@ pc_valid:
                 }
             }
         }
+    }
+
+    /* IT-block predication. MUST run AFTER the pending-interrupt check:
+     * it_check_skip consumes one IT slot, and an exception taken after the
+     * slot was consumed but before the follower executed would save the
+     * already-advanced IT position and restore it on return, so the
+     * follower would be re-evaluated as the NEXT slot (or skipped while
+     * the following one ran unpredicated). Reproduced on HC-SR04:
+     * `ite ne` + movne/moveq returned 0 while the SIO load had bit16 set.
+     * Capture block membership BEFORE it_check_skip consumes a slot: the
+     * last follower clears it_len but still executes predicated. */
+    in_it_block = (cpu.it_len != 0);
+    if (__builtin_expect(in_it_block, 0) && it_check_skip(pc)) {
+        uint16_t iw = cpu_fetch16_fast(pc);
+        cpu.r[15] = pc + (((iw >> 11) >= 0x1D) ? 4 : 2);
+        timing_tick(1);
+        return;
     }
 
     /* JIT block execution: if no interrupts are pending, try executing a

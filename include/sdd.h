@@ -117,6 +117,10 @@ int  sdd_create_jsmirror(int i2c_bus, const int *addrs, int naddrs);
 int  picoemu_jsmirror_pending(void);
 int  picoemu_jsmirror_drops(void);
 int  picoemu_jsmirror_pop(uint16_t *out, int max);
+/* Push a model's register image for one 7-bit address (max 256 bytes; the
+ * tail reads 0xFF). Reads then auto-increment from the register pointer,
+ * exactly like a real slave. Cleared by jsmirror_reset. */
+void picoemu_jsmirror_set_map(int addr7, const uint8_t *data, int len);
 /* Clear ring + drop counter without detaching devices (reset paths). */
 void jsmirror_reset(void);
 

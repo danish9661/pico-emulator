@@ -121,6 +121,17 @@ void gpio_unmark_driven(uint8_t pin);
  * a slave can never fight W5500 INTn / CYW43 HOST_WAKE. */
 void gpio_inject_level(uint8_t pin, uint8_t value);
 
+/* Guest output edge ring (wasm surface): every transition of
+ * (gpio_out & gpio_oe) with its engine cycle stamp, so sub-tick pulse
+ * protocols survive the host's coarse step budget. */
+void gpio_edges_reset(void);
+int  picoemu_gpio_edge_pending(void);
+int  picoemu_gpio_edge_pop(void);
+uint32_t picoemu_gpio_edge_mask(void);
+uint32_t picoemu_gpio_edge_high(void);
+double   picoemu_gpio_edge_cycle(void);
+uint32_t picoemu_gpio_edge_drops(void);
+
 /* External state */
 extern gpio_state_t gpio_state;
 

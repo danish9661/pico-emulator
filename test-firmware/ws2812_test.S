@@ -193,9 +193,11 @@ print_done:
 .section .rodata
 .align 2
 
-/* PIO program words (see header comment) */
+/* PIO program words (see header comment).
+ * NOTE: `set y, 23` is 0xE057 (SET dest 2=Y per the shared pio_src_dest
+ * enum), NOT 0xE0D7 (dest 6 is SET-invalid/UNPREDICTABLE on silicon). */
 prog:
-    .hword 0x80A0, 0xE0D7, 0x6121, 0x1125
+    .hword 0x80A0, 0xE057, 0x6121, 0x1125
     .hword 0x1206, 0xA142, 0x1182, 0x1007
 
 msg_start:

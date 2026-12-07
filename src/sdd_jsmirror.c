@@ -12,7 +12,14 @@
  *   0x100 | addr7   START (incl. RESTART) targeting addr7
  *   0x200           STOP
  *   0x00..0xFF      data byte (direction: master→slave write path)
- * Reads return 0xFF (open-bus behavior, identical to unattached today).
+ *
+ * Reads are served from a per-address 256-byte register image that the JS
+ * host fills with `picoemu_jsmirror_set_map` (each sensor's
+ * onI2CReadRequest image). The mirror tracks the register pointer exactly
+ * like a real slave: the first write byte after START sets the pointer,
+ * later write bytes store into the image and auto-increment, and every
+ * read returns image[pointer++] (0xFF when no image was pushed, which is
+ * the old open-bus behavior).
  *
  * Multiple addresses share one ring (one sdd_add call attaches all of
  * them — sdd_add resets the registry per call, so batching here is what
@@ -38,14 +45,23 @@
 #define JSMIRROR_EVT_START  0x0100u
 #define JSMIRROR_EVT_STOP   0x0200u
 
+#define JSMIRROR_MAP_ADDRS 128
+#define JSMIRROR_MAP_SIZE  256
+
 typedef struct {
     int i2c_addr;
+    uint8_t reg_ptr;      /* current register pointer (auto-increments) */
+    uint8_t phase;        /* 0: next write sets reg_ptr; 1: data writes */
 } sdd_jsmirror_devctx_t;
 
 static uint16_t jsmirror_ring[JSMIRROR_RING_SIZE];
 static uint32_t jsmirror_head = 0;
 static uint32_t jsmirror_tail = 0;
 static uint32_t jsmirror_drops = 0;
+
+/* Per-address register images pushed by the JS host (one per sensor). */
+static uint8_t jsmirror_map[JSMIRROR_MAP_ADDRS][JSMIRROR_MAP_SIZE];
+static uint8_t jsmirror_map_valid[JSMIRROR_MAP_ADDRS];
 
 static void jsmirror_push(uint16_t entry) {
     jsmirror_ring[jsmirror_head & JSMIRROR_RING_MASK] = entry;
@@ -61,23 +77,44 @@ static void jsmirror_push(uint16_t entry) {
 static void jsmirror_i2c_start(void *ctx) {
     sdd_jsmirror_devctx_t *d = (sdd_jsmirror_devctx_t *)ctx;
     if (!d) return;
+    /* New transfer: the next write byte is the register pointer. The
+     * pointer itself survives across transfers (real-slave behavior). */
+    d->phase = 0;
     jsmirror_push(JSMIRROR_EVT_START | ((uint16_t)(d->i2c_addr & 0x7F)));
 }
 
 static void jsmirror_i2c_stop(void *ctx) {
-    (void)ctx;
+    sdd_jsmirror_devctx_t *d = (sdd_jsmirror_devctx_t *)ctx;
+    /* A STOP ends the transfer: the next write byte is a fresh register
+     * pointer (otherwise a read transfer's phase would leak into the next
+     * transaction and its pointer byte would be stored as data). */
+    if (d) d->phase = 0;
     jsmirror_push(JSMIRROR_EVT_STOP);
 }
 
 static int jsmirror_i2c_write(void *ctx, uint8_t data) {
-    (void)ctx;
+    sdd_jsmirror_devctx_t *d = (sdd_jsmirror_devctx_t *)ctx;
     jsmirror_push((uint16_t)data);
+    if (!d) return 0;
+    if (d->phase == 0) {
+        d->reg_ptr = data;
+        d->phase = 1;
+    } else {
+        unsigned a = (unsigned)d->i2c_addr & 0x7F;
+        jsmirror_map[a][d->reg_ptr] = data;
+        d->reg_ptr = (uint8_t)(d->reg_ptr + 1);
+    }
     return 0;  /* ACK everything */
 }
 
 static uint8_t jsmirror_i2c_read(void *ctx) {
-    (void)ctx;
-    return 0xFF;  /* open-bus behavior */
+    sdd_jsmirror_devctx_t *d = (sdd_jsmirror_devctx_t *)ctx;
+    if (!d) return 0xFF;
+    unsigned a = (unsigned)d->i2c_addr & 0x7F;
+    uint8_t v = jsmirror_map_valid[a] ? jsmirror_map[a][d->reg_ptr] : 0xFF;
+    d->reg_ptr = (uint8_t)(d->reg_ptr + 1);
+    d->phase = 1;
+    return v;
 }
 
 static void jsmirror_cleanup(void *ctx) {
@@ -88,6 +125,9 @@ static void jsmirror_cleanup(void *ctx) {
 
 void jsmirror_reset(void) {
     jsmirror_head = jsmirror_tail = jsmirror_drops = 0;
+    /* Drop host register images too: a new firmware image must not read a
+     * previous run's sensor bytes before the runner pushes fresh maps. */
+    memset(jsmirror_map_valid, 0, sizeof(jsmirror_map_valid));
 }
 
 int picoemu_jsmirror_pending(void) {
@@ -106,6 +146,18 @@ int picoemu_jsmirror_pop(uint16_t *out, int max) {
         jsmirror_tail++;
     }
     return n;
+}
+
+/* JS host pushes a model's full register image for one 7-bit address.
+ * Unwritten tail bytes read 0xFF (open bus), matching an absent register. */
+void picoemu_jsmirror_set_map(int addr7, const uint8_t *data, int len) {
+    unsigned a = (unsigned)addr7 & 0x7F;
+    memset(jsmirror_map[a], 0xFF, JSMIRROR_MAP_SIZE);
+    if (data && len > 0) {
+        if (len > JSMIRROR_MAP_SIZE) len = JSMIRROR_MAP_SIZE;
+        memcpy(jsmirror_map[a], data, (size_t)len);
+    }
+    jsmirror_map_valid[a] = 1;
 }
 
 /* --- factory --- */
