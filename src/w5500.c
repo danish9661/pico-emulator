@@ -17,6 +17,7 @@
 
 #include <string.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
@@ -26,6 +27,14 @@
 #include <arpa/inet.h>
 #include "w5500.h"
 #include "vnet.h"
+
+/* Byte-level SPI trace (CS-frame aware): PICOEMU_W5500_TRACE=1 at
+ * runtime (formerly the compile-time W5500_SPI_TRACE). */
+static int w5500_tr_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) cached = getenv("PICOEMU_W5500_TRACE") ? 1 : 0;
+    return cached;
+}
 
 /* WASM proxy queue: CONNECT/LISTEN/CLOSE/SEND control + data bytes are
  * queued here by the socket-command path and drained by JS through
@@ -904,14 +913,9 @@ uint8_t w5500_spi_xfer(void *ctx, uint8_t mosi) {
 
     if (!dev->cs_active) return 0xFF;
 
-#ifdef W5500_SPI_TRACE
-    /* Byte-level SPI trace (CS frame aware): enable with
-     * -DW5500_SPI_TRACE to watch a real guest driver frame-by-frame.
-     * MISO is filled in the DATA-phase branch below. */
-    if (dev->phase == W5500_PHASE_DATA)
+    if (w5500_tr_enabled() && dev->phase == W5500_PHASE_DATA)
         fprintf(stderr, "[W5500-SPI] MOSI=%02X bsb=%02X addr=%04X %s ",
                 mosi, dev->bsb, dev->addr, dev->rw ? "W" : "R");
-#endif
 
     switch (dev->phase) {
     case W5500_PHASE_ADDR_HI:
@@ -970,9 +974,8 @@ uint8_t w5500_spi_xfer(void *ctx, uint8_t mosi) {
             /* Read */
             miso = w5500_read_byte(dev, dev->bsb, dev->addr);
         }
-#ifdef W5500_SPI_TRACE
-        fprintf(stderr, "MISO=%02X\n", miso);
-#endif
+        if (w5500_tr_enabled())
+            fprintf(stderr, "MISO=%02X\n", miso);
         dev->addr++;
         break;
     }
@@ -1222,6 +1225,9 @@ void w5500_board_gpio_write(uint32_t pin, uint32_t value) {
      * transitions directly (shared gpio_write32 never sees RV32 SIO
      * writes), so accept those reports too — dedup via edge memory. */
     value = value ? 1 : 0;
+    if (w5500_tr_enabled() &&
+        (pin == W5500_BOARD_CS_PIN || pin == W5500_BOARD_RST_PIN))
+        fprintf(stderr, "[W5500-SPI] gpio %u -> %u\n", pin, value);
     if (pin == W5500_BOARD_CS_PIN) {
         if (value == w5500_board_prev_cs) return;
         w5500_board_prev_cs = value;

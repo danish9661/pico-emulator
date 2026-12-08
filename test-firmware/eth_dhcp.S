@@ -49,9 +49,19 @@
 .equ UART_CR_EN_LO, 0x01
 .equ UART_CR_EN_HI, 0x03   /* UARTEN|TXE|RXE = 0x301, built v6m-safe */
 
+/* RP2350 inserts GPIO_HI_OUT/HI_OE at 0x14/0x34, shifting every alias by
+ * 4 (OUT_SET 0x18, OUT_CLR 0x20, OE_SET 0x38); RP2040 keeps 0x14/0x18/0x24.
+ * Using the RP2040 offsets on RP2350 wrote HI_OUT (pins 32-47) instead of
+ * the CS pin, so CS never asserted and VERSIONR reads failed. */
+#ifdef RP2350
+.equ SIO_OE_SET,  0xD0000038
+.equ SIO_OUT_SET, 0xD0000018
+.equ SIO_OUT_CLR, 0xD0000020
+#else
 .equ SIO_OE_SET,  0xD0000024
 .equ SIO_OUT_SET, 0xD0000014
 .equ SIO_OUT_CLR, 0xD0000018
+#endif
 /* CS mask as two 16-bit halves (v6m-safe): 0x20000 = HI 0x2 / LO 0x0000.
  * NEVER ldr r1, =CS_MASK (clang emits Thumb-2 mov.w for it); always
  * materialize via CS_MASK_HI/LO into SEPARATE low regs, then combine

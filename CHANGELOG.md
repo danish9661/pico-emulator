@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+### Fixed - RP2350 eth guests: SIO alias offsets (8 sweep failures)
+
+Every M33/RV32 eth sweep guest failed `ETH FAIL VERSION` while the M0+
+builds passed. Root cause is in the GUESTS, not the W5500/W6300 models:
+the RP2350 SIO inserts GPIO_HI_OUT/HI_OE at 0x14/0x34, so OUT_SET /
+OUT_CLR / OE_SET are 0x18 / 0x20 / 0x38 (RP2040: 0x14 / 0x18 / 0x24),
+but the eth guests used the RP2040 offsets on all three arches. On
+RP2350 the CS write landed on HI_OUT (pins 32-47), CS never asserted,
+the board saw no SPI frame and VERSIONR read 0xFF. Fixed in
+`gen_eth_dhcp.py` and `gen_eth_dhcp6300.py` (ARM `#ifdef RP2350` block +
+the RV32 alias lines), then regenerated the dhcp/http/6300 sources and
+UF2s. Verified: all 12 eth guests reach `ETH MACRAW-OK`; M33 `eth_dhcp`
+completes full DORA against `dhcp_peer_test.py` (`ALL DHCP CHECKS
+PASSED`); **full firmware sweep 71/71** (was 63/71). Also made the
+W5500 SPI byte trace runtime-switchable (`PICOEMU_W5500_TRACE=1`,
+formerly `-DW5500_SPI_TRACE`) and added CS/RST edge logging.
+
 ### Added - BLE 128-bit UUIDs + extended advertising over rooms
 
 - Guest GATT rows can carry 128-bit UUIDs (`bt_gatt_register_attr128`,

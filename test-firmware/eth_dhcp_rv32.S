@@ -20,11 +20,11 @@ _start:
     sw t1, 0x10(t0)
     sw t1, 0x04(t0)
     lui t0, 0xD0000
-    addi t0, t0, 0x24          # SIO OE_SET
+    addi t0, t0, 0x38          # SIO OE_SET
     lui t1, 0x20                # GPIO17 mask 0x20000
     sw t1, 0(t0)
     lui t0, 0xD0000
-    addi t0, t0, 0x14          # SIO OUT_SET
+    addi t0, t0, 0x18          # SIO OUT_SET
     sw t1, 0(t0)
     jal ra, rv_spi_cs_lo
     addi a0, zero, 0
@@ -167,7 +167,7 @@ rv_spi_cs_lo:
     addi sp, sp, -16
     sw ra, 12(sp)
     lui t0, 0xD0000
-    addi t0, t0, 0x18          # SIO OUT_CLR (wreg-style: no sw-off)
+    addi t0, t0, 0x20          # SIO OUT_CLR (wreg-style: no sw-off)
     lui t1, 0x20
     sw t1, 0(t0)
     lw ra, 12(sp)
@@ -177,7 +177,7 @@ rv_spi_cs_hi:
     addi sp, sp, -16
     sw ra, 12(sp)
     lui t0, 0xD0000
-    addi t0, t0, 0x14          # SIO OUT_SET (wreg-style)
+    addi t0, t0, 0x18          # SIO OUT_SET (wreg-style)
     lui t1, 0x20
     sw t1, 0(t0)
     lw ra, 12(sp)

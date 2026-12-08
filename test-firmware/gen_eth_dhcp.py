@@ -149,9 +149,19 @@ __BLURB__
 .equ UART_CR_EN_LO, 0x01
 .equ UART_CR_EN_HI, 0x03   /* UARTEN|TXE|RXE = 0x301, built v6m-safe */
 
+/* RP2350 inserts GPIO_HI_OUT/HI_OE at 0x14/0x34, shifting every alias by
+ * 4 (OUT_SET 0x18, OUT_CLR 0x20, OE_SET 0x38); RP2040 keeps 0x14/0x18/0x24.
+ * Using the RP2040 offsets on RP2350 wrote HI_OUT (pins 32-47) instead of
+ * the CS pin, so CS never asserted and VERSIONR reads failed. */
+#ifdef RP2350
+.equ SIO_OE_SET,  0xD0000038
+.equ SIO_OUT_SET, 0xD0000018
+.equ SIO_OUT_CLR, 0xD0000020
+#else
 .equ SIO_OE_SET,  0xD0000024
 .equ SIO_OUT_SET, 0xD0000014
 .equ SIO_OUT_CLR, 0xD0000018
+#endif
 /* CS mask as two 16-bit halves (v6m-safe): 0x20000 = HI 0x2 / LO 0x0000.
  * NEVER ldr r1, =CS_MASK (clang emits Thumb-2 mov.w for it); always
  * materialize via CS_MASK_HI/LO into SEPARATE low regs, then combine
@@ -1065,11 +1075,11 @@ def rv32_source():
     A("    sw t1, 0x10(t0)")
     A("    sw t1, 0x04(t0)")
     A("    lui t0, 0xD0000")
-    A("    addi t0, t0, 0x24          # SIO OE_SET")
+    A("    addi t0, t0, 0x38          # SIO OE_SET")
     A("    lui t1, 0x20                # GPIO17 mask 0x20000")
     A("    sw t1, 0(t0)")
     A("    lui t0, 0xD0000")
-    A("    addi t0, t0, 0x14          # SIO OUT_SET")
+    A("    addi t0, t0, 0x18          # SIO OUT_SET")
     A("    sw t1, 0(t0)")
     A("    jal ra, rv_spi_cs_lo")
     A("    addi a0, zero, 0")
@@ -1170,7 +1180,7 @@ def rv32_source():
     A("    addi sp, sp, -16")
     A("    sw ra, 12(sp)")
     A("    lui t0, 0xD0000")
-    A("    addi t0, t0, 0x18          # SIO OUT_CLR (wreg-style: no sw-off)")
+    A("    addi t0, t0, 0x20          # SIO OUT_CLR (wreg-style: no sw-off)")
     A("    lui t1, 0x20")
     A("    sw t1, 0(t0)")
     A("    lw ra, 12(sp)")
@@ -1180,7 +1190,7 @@ def rv32_source():
     A("    addi sp, sp, -16")
     A("    sw ra, 12(sp)")
     A("    lui t0, 0xD0000")
-    A("    addi t0, t0, 0x14          # SIO OUT_SET (wreg-style)")
+    A("    addi t0, t0, 0x18          # SIO OUT_SET (wreg-style)")
     A("    lui t1, 0x20")
     A("    sw t1, 0(t0)")
     A("    lw ra, 12(sp)")
