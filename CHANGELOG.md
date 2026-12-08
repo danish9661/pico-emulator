@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+### Changed - BLE responder: real capacity + AES LE_Encrypt
+
+The internal CYW43 BT responder was sized for the demo DB
+(4 links / 16 attributes / 32-byte values / ATT MTU 64). It now holds a
+btstack-sized table: **8 LE links, 64 attributes, 128-byte values**
+(register, notify/indicate, prepare/execute and read paths), and
+**ATT MTU 247** (MTU exchange answer, response buffers, long reads and
+writes). `LE_Encrypt` (HCI 0x2017) is no longer 16 zero bytes: it is a
+real AES-128-ECB (FIPS-197) with a computed S-box, verified against the
+FIPS-197 test vector (`test_hci_le_encrypt_aes`). New
+`test_gatt_db_capacity` registers 40 attributes with 100-byte values,
+re-links, and reads one back over ATT. 514/514 native; BLE guests
+re-verified (M0+/M33 `ble_adv` LISTEN, RV32 `GATT-DONE`). Still stubbed:
+SMP pairing crypto (CID 6 is not routed), PHY behavior (values acked only).
+
 ### Changed - vendored gateway is now the unified gateway on :5030
 
 `openhw-studio-gateway/` (5090) replaced by `openhw-unified-gateway/`

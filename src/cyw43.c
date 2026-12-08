@@ -501,8 +501,14 @@ static void cyw43_queue_rx_vnet(const uint8_t *eth_frame, int eth_len) {
 /* BLE GATT room protocol (ethertype 0x88B6) — see the ATT engine below
  * for the full layout. These fwd declarations let the room-RX path call
  * into the link table before its storage (which lives with the engine). */
-#define BT_GATT_MAX_LINKS 4
+#define BT_GATT_MAX_LINKS 8
 #define BT_GATT_BASE_HANDLE 0x0042
+/* Responder capacity (was 4 links / 16 attrs / 32-byte values / MTU 64).
+ * Sized for real MicroPython btstack GATT servers (services with many
+ * characteristics + CCCDs) rather than only the tiny demo DB. */
+#define BT_GATT_MAX_ATTRS  64
+#define BT_GATT_MAX_VALUE  128
+#define BT_GATT_MTU        247
 struct bt_gatt_link_state {
     int active;
     uint16_t handle;
@@ -510,12 +516,12 @@ struct bt_gatt_link_state {
     uint16_t peer_mtu;
     uint16_t cccd_cfg;
     int ind_pending;
-    uint8_t ntf_value[32];
+    uint8_t ntf_value[BT_GATT_MAX_VALUE];
     uint8_t ntf_vlen;
     uint16_t ntf_handle;
     int ntf_indicate;
     int ntf_queued;
-    uint8_t prep_buf[32];
+    uint8_t prep_buf[BT_GATT_MAX_VALUE];
     uint16_t prep_handle;
     int prep_len;
 };
@@ -2011,11 +2017,11 @@ typedef struct {
     uint16_t handle;
     uint16_t uuid;
     uint8_t props;
-    uint8_t value[32];
+    uint8_t value[BT_GATT_MAX_VALUE];
     uint8_t vlen;
     uint8_t guest;
 } bt_gatt_attr_t;
-static bt_gatt_attr_t bt_gatt_attrs[16];
+static bt_gatt_attr_t bt_gatt_attrs[BT_GATT_MAX_ATTRS];
 static int bt_gatt_nattrs;
 static uint16_t bt_gatt_next_handle;
 /* Multi-link: up to 4 concurrent virtual LE-U links. Link 0 is the
@@ -2081,7 +2087,7 @@ static void bt_gatt_link_raise_complete(int li) {
  * by the next cyw43_bt_hci_poll() as an ATT Handle-Value Notification
  * (0x1B) or Indication (0x1D) HCI ACL on the live link. Indications arm
  * bt_gatt_ind_pending until the peer's Handle-Value Confirmation (0x1E). */
-static uint8_t bt_gatt_ntf_value[32];
+static uint8_t bt_gatt_ntf_value[BT_GATT_MAX_VALUE];
 static uint8_t bt_gatt_ntf_vlen;
 static uint16_t bt_gatt_ntf_handle;
 static int bt_gatt_ntf_indicate;
@@ -2089,7 +2095,7 @@ static int bt_gatt_ntf_queued;
 static int bt_gatt_ind_pending;
 /* Long-write staging (Prepare 0x16 / Execute 0x18): one outstanding
  * sequence per link (single-link responder). */
-static uint8_t bt_gatt_prep_buf[32];
+static uint8_t bt_gatt_prep_buf[BT_GATT_MAX_VALUE];
 static uint16_t bt_gatt_prep_handle;
 static int bt_gatt_prep_len;
 
@@ -2100,7 +2106,7 @@ static int bt_gatt_prep_len;
  * external central (Bumble) actually reads it. Returns 1 on success. */
 int bt_gatt_register_attr(uint16_t handle, uint16_t uuid, uint8_t props,
                           const uint8_t *val, int vlen) {
-    if (vlen < 0 || vlen > 32 || handle == 0) return 0;
+    if (vlen < 0 || vlen > BT_GATT_MAX_VALUE || handle == 0) return 0;
     int idx = -1;
     for (int i = 0; i < bt_gatt_nattrs; i++)
         if (bt_gatt_attrs[i].handle == handle) { idx = i; break; }
@@ -2378,7 +2384,7 @@ static const void *bt_gatt_attr_by_handle(uint16_t h, int *idx_out) {
 /* Queue one HCI ACL packet (type 0x02) toward the guest: L2CAP header
  * (len + CID 4) + ATT payload, connection handle in PB/BC flags. */
 static void bt_gatt_send_acl(uint16_t conn, const uint8_t *att, int att_len) {
-    uint8_t acl[4 + 4 + 64];
+    uint8_t acl[4 + 4 + BT_GATT_MTU];
     int l2len = 4 + att_len;
     acl[0] = conn & 0xFF; acl[1] = ((conn >> 8) & 0x0F) | 0x20; /* PB=10 start */
     acl[2] = l2len & 0xFF; acl[3] = (l2len >> 8) & 0xFF;
@@ -2423,7 +2429,7 @@ int bt_gatt_notify_on(int li, uint16_t h, const uint8_t *v, int vn, int indicate
     if (bt_gatt_links[li].ntf_queued) return 0;
     if (!bt_gatt_cccd_on(li, h, indicate)) return 0;
     if (vn < 0) vn = 0;
-    if (vn > 32) vn = 32;
+    if (vn > BT_GATT_MAX_VALUE) vn = BT_GATT_MAX_VALUE;
     if (vn > 0 && v) memcpy(bt_gatt_links[li].ntf_value, v, (size_t)vn);
     bt_gatt_links[li].ntf_vlen = (uint8_t)vn;
     bt_gatt_links[li].ntf_handle = h;
@@ -2451,7 +2457,7 @@ int bt_gatt_notify(uint16_t h, const uint8_t *v, int vn, int indicate) {
  * GATT) sees the server emit, not just the local guest. Drains ALL
  * active links (per-link slots), link 0 first. */
 static void bt_gatt_poll_notify(void) {
-    uint8_t pdu[1 + 2 + 32];
+    uint8_t pdu[3 + BT_GATT_MAX_VALUE];
     for (int li = 0; li < BT_GATT_MAX_LINKS; li++) {
         if (!bt_gatt_links[li].ntf_queued || !bt_gatt_links[li].active)
             continue;
@@ -2496,7 +2502,7 @@ static int bt_gatt_att_is_response(uint8_t op) {
  * (it is the GATT client that requested it). Link index selects the
  * HCI handle + per-link indication state. */
 static void bt_gatt_deliver_room_resp(int li, const uint8_t *att, int att_len) {
-    uint8_t resp[64];
+    uint8_t resp[BT_GATT_MTU];
     if (att_len < 1) return;
     if (li < 0) li = 0;
     if (li >= BT_GATT_MAX_LINKS || !bt_gatt_links[li].active) return;
@@ -2550,16 +2556,16 @@ static void bt_gatt_handle_room_att_on(int li, const uint8_t *att, int att_len,
     conn = bt_gatt_links[li].handle;
     if (att_len < 1) return;
     uint8_t op = att[0];
-    uint8_t resp[64];
+    uint8_t resp[BT_GATT_MTU];
     int rlen = 0;
     switch (op) {
     case 0x02: { /* Exchange MTU Request: record per-link, answer 64. */
         uint16_t peer_mtu = att_len >= 3 ? (att[1] | (att[2] << 8)) : 23;
         if (peer_mtu < 23) peer_mtu = 23;
-        if (peer_mtu > 64) peer_mtu = 64;
+        if (peer_mtu > BT_GATT_MTU) peer_mtu = BT_GATT_MTU;
         bt_gatt_links[li].peer_mtu = peer_mtu;
         resp[0] = 0x03;
-        resp[1] = 64; resp[2] = 0;  /* our MTU 64 */
+        resp[1] = BT_GATT_MTU & 0xFF; resp[2] = BT_GATT_MTU >> 8;
         rlen = 3;
         break;
     }
@@ -2568,7 +2574,7 @@ static void bt_gatt_handle_room_att_on(int li, const uint8_t *att, int att_len,
         uint16_t h1 = att[1] | (att[2] << 8), h2 = att[3] | (att[4] << 8);
         resp[0] = 0x05; resp[1] = 0x01;  /* format: 16-bit UUIDs */
         rlen = 2;
-        for (int i = 0; i < bt_gatt_nattrs && rlen + 4 <= 60; i++) {
+        for (int i = 0; i < bt_gatt_nattrs && rlen + 4 <= BT_GATT_MTU - 4; i++) {
             uint16_t h = bt_gatt_attrs[i].handle;
             if (h < h1 || h > h2) continue;
             resp[rlen++] = h & 0xFF; resp[rlen++] = (h >> 8) & 0xFF;
@@ -2603,7 +2609,7 @@ static void bt_gatt_handle_room_att_on(int li, const uint8_t *att, int att_len,
                     bt_gatt_attrs[j].handle - 1 < hend)
                     hend = bt_gatt_attrs[j].handle - 1;
             }
-            if (rlen + 4 > 60) break;
+            if (rlen + 4 > BT_GATT_MTU - 4) break;
             resp[rlen++] = h & 0xFF; resp[rlen++] = (h >> 8) & 0xFF;
             resp[rlen++] = hend & 0xFF; resp[rlen++] = (hend >> 8) & 0xFF;
         }
@@ -2623,7 +2629,7 @@ static void bt_gatt_handle_room_att_on(int li, const uint8_t *att, int att_len,
             if (bt_gatt_attrs[i].uuid != uuid) continue;
             int need = 2 + bt_gatt_attrs[i].vlen;
             if (pair_len == 0) pair_len = need;
-            if (need != pair_len || rlen + need > 60) break;
+            if (need != pair_len || rlen + need > BT_GATT_MTU - 4) break;
             resp[rlen++] = h & 0xFF; resp[rlen++] = (h >> 8) & 0xFF;
             memcpy(resp + rlen, bt_gatt_attrs[i].value, bt_gatt_attrs[i].vlen);
             rlen += bt_gatt_attrs[i].vlen;
@@ -2641,7 +2647,7 @@ static void bt_gatt_handle_room_att_on(int li, const uint8_t *att, int att_len,
         }
         resp[0] = 0x0B;
         int n = bt_gatt_attrs[idx].vlen;
-        if (n > 60) n = 60;
+        if (n > BT_GATT_MTU - 1) n = BT_GATT_MTU - 1;
         memcpy(resp + 1, bt_gatt_attrs[idx].value, (size_t)n);
         rlen = 1 + n;
         break;
@@ -2662,7 +2668,7 @@ static void bt_gatt_handle_room_att_on(int li, const uint8_t *att, int att_len,
                 bt_gatt_send_error(conn, op, h, 0x0A); return;
             }
             int n = bt_gatt_attrs[idx].vlen;
-            if (rlen + n > 60) break;  /* budget: truncate, still respond */
+            if (rlen + n > BT_GATT_MTU - 4) break;  /* budget: truncate, still respond */
             memcpy(resp + rlen, bt_gatt_attrs[idx].value, (size_t)n);
             rlen += n;
         }
@@ -2683,7 +2689,7 @@ static void bt_gatt_handle_room_att_on(int li, const uint8_t *att, int att_len,
         int n = 0;
         if (off < bt_gatt_attrs[idx].vlen) {
             n = bt_gatt_attrs[idx].vlen - off;
-            if (n > 60) n = 60;
+            if (n > BT_GATT_MTU - 1) n = BT_GATT_MTU - 1;
             memcpy(resp + 1, bt_gatt_attrs[idx].value + off, (size_t)n);
         }
         rlen = 1 + n;
@@ -2709,7 +2715,7 @@ static void bt_gatt_handle_room_att_on(int li, const uint8_t *att, int att_len,
             if (hend > h2) hend = h2;
             int need = 2 + 2 + bt_gatt_attrs[i].vlen;
             if (grp_len == 0) grp_len = need;
-            if (need != grp_len || rlen + need > 60) break;
+            if (need != grp_len || rlen + need > BT_GATT_MTU - 4) break;
             resp[rlen++] = h & 0xFF; resp[rlen++] = (h >> 8) & 0xFF;
             resp[rlen++] = hend & 0xFF; resp[rlen++] = (hend >> 8) & 0xFF;
             memcpy(resp + rlen, bt_gatt_attrs[i].value, bt_gatt_attrs[i].vlen);
@@ -2730,7 +2736,7 @@ static void bt_gatt_handle_room_att_on(int li, const uint8_t *att, int att_len,
             bt_gatt_send_error(conn, op, h, 0x03); return;  /* not writable */
         }
         int n = att_len - 3;
-        if (n > 32) n = 32;
+        if (n > BT_GATT_MAX_VALUE) n = BT_GATT_MAX_VALUE;
         if (n > 0) memcpy(bt_gatt_attrs[idx].value, att + 3, (size_t)n);
         bt_gatt_attrs[idx].vlen = (uint8_t)n;
         /* CCCD write of 0x0001/0x0002 arms notify/indicate on the
@@ -2772,7 +2778,7 @@ static void bt_gatt_handle_room_att_on(int li, const uint8_t *att, int att_len,
             bt_gatt_send_error(conn, op, h, 0x03); return;
         }
         int n = att_len - 5;
-        if (off > 32 || off + n > 32) {
+        if (off > BT_GATT_MAX_VALUE || off + n > BT_GATT_MAX_VALUE) {
             bt_gatt_send_error(conn, op, h, 0x07); return;  /* bad offset */
         }
         if (bt_gatt_links[li].prep_handle != 0 && bt_gatt_links[li].prep_handle != h) {
@@ -2800,7 +2806,7 @@ static void bt_gatt_handle_room_att_on(int li, const uint8_t *att, int att_len,
                 return;
             }
             int n = bt_gatt_links[li].prep_len;
-            if (n > 32) n = 32;
+            if (n > BT_GATT_MAX_VALUE) n = BT_GATT_MAX_VALUE;
             if (n > 0) memcpy(bt_gatt_attrs[idx].value, bt_gatt_links[li].prep_buf, (size_t)n);
             bt_gatt_attrs[idx].vlen = (uint8_t)n;
             if (bt_gatt_links[li].prep_handle == 0x0012) {
@@ -2823,7 +2829,7 @@ static void bt_gatt_handle_room_att_on(int li, const uint8_t *att, int att_len,
             if (bt_gatt_attr_by_handle(h, &idx) &&
                 (bt_gatt_attrs[idx].props & 0x08)) {
                 int n = att_len - 3;
-                if (n > 32) n = 32;
+                if (n > BT_GATT_MAX_VALUE) n = BT_GATT_MAX_VALUE;
                 if (n > 0) memcpy(bt_gatt_attrs[idx].value, att + 3, (size_t)n);
                 bt_gatt_attrs[idx].vlen = (uint8_t)n;
                 if (h == 0x0012) {
@@ -2960,6 +2966,92 @@ static int bt_gatt_connect_to(const uint8_t *peer_mac) {
         bt_gatt_link_raise_complete(li);
     }
     return 1;
+}
+
+/* =====================================================================
+ * Minimal AES-128 (ECB, one block) for HCI LE_Encrypt (0x2017).
+ * FIPS-197; the S-box is COMPUTED (GF(2^8) inverse + affine), so there is
+ * no 256-byte table to typo. Verified against the FIPS-197 vector in
+ * test_hci_le_encrypt_aes.
+ * ===================================================================== */
+static uint8_t aes_gf_mul(uint8_t a, uint8_t b) {
+    uint8_t r = 0;
+    while (b) {
+        if (b & 1) r ^= a;
+        a = (uint8_t)((a << 1) ^ ((a & 0x80) ? 0x1B : 0));
+        b >>= 1;
+    }
+    return r;
+}
+static uint8_t aes_rotl8(uint8_t x, int n) {
+    return (uint8_t)((x << n) | (x >> (8 - n)));
+}
+static const uint8_t *aes_sbox_tab(void) {
+    static uint8_t sbox[256];
+    static int ready;
+    if (!ready) {
+        for (int i = 0; i < 256; i++) {
+            uint8_t inv = 0;
+            if (i) {
+                uint8_t r = 1, base = (uint8_t)i;
+                unsigned e = 254;          /* i^254 = i^-1 in GF(2^8) */
+                while (e) {
+                    if (e & 1) r = aes_gf_mul(r, base);
+                    base = aes_gf_mul(base, base);
+                    e >>= 1;
+                }
+                inv = r;
+            }
+            sbox[i] = (uint8_t)(inv ^ aes_rotl8(inv, 1) ^ aes_rotl8(inv, 2) ^
+                               aes_rotl8(inv, 3) ^ aes_rotl8(inv, 4) ^ 0x63);
+        }
+        ready = 1;
+    }
+    return sbox;
+}
+static void aes128_expand(const uint8_t k[16], uint8_t rk[176]) {
+    const uint8_t *sb = aes_sbox_tab();
+    memcpy(rk, k, 16);
+    uint8_t rcon = 1;
+    for (int i = 16; i < 176; i += 4) {
+        uint8_t t[4] = { rk[i - 4], rk[i - 3], rk[i - 2], rk[i - 1] };
+        if (i % 16 == 0) {
+            uint8_t tmp = t[0];
+            t[0] = (uint8_t)(sb[t[1]] ^ rcon);
+            t[1] = sb[t[2]];
+            t[2] = sb[t[3]];
+            t[3] = sb[tmp];
+            rcon = (uint8_t)((rcon << 1) ^ ((rcon & 0x80) ? 0x1B : 0));
+        }
+        for (int j = 0; j < 4; j++) rk[i + j] = (uint8_t)(rk[i - 16 + j] ^ t[j]);
+    }
+}
+void aes128_encrypt_block(const uint8_t rk[176], const uint8_t in[16],
+                          uint8_t out[16]) {
+    const uint8_t *sb = aes_sbox_tab();
+    uint8_t s[16];
+    memcpy(s, in, 16);
+    for (int i = 0; i < 16; i++) s[i] ^= rk[i];
+    for (int round = 1; round <= 10; round++) {
+        for (int i = 0; i < 16; i++) s[i] = sb[s[i]];      /* SubBytes */
+        uint8_t t;                                         /* ShiftRows */
+        t = s[1]; s[1] = s[5]; s[5] = s[9]; s[9] = s[13]; s[13] = t;
+        t = s[2]; s[2] = s[10]; s[10] = t;
+        t = s[6]; s[6] = s[14]; s[14] = t;
+        t = s[15]; s[15] = s[11]; s[11] = s[7]; s[7] = s[3]; s[3] = t;
+        if (round != 10) {                                 /* MixColumns */
+            for (int c = 0; c < 4; c++) {
+                uint8_t *col = s + 4 * c;
+                uint8_t a0 = col[0], a1 = col[1], a2 = col[2], a3 = col[3];
+                col[0] = (uint8_t)(aes_gf_mul(a0, 2) ^ aes_gf_mul(a1, 3) ^ a2 ^ a3);
+                col[1] = (uint8_t)(a0 ^ aes_gf_mul(a1, 2) ^ aes_gf_mul(a2, 3) ^ a3);
+                col[2] = (uint8_t)(a0 ^ a1 ^ aes_gf_mul(a2, 2) ^ aes_gf_mul(a3, 3));
+                col[3] = (uint8_t)(aes_gf_mul(a0, 3) ^ a1 ^ a2 ^ aes_gf_mul(a3, 2));
+            }
+        }
+        for (int i = 0; i < 16; i++) s[i] ^= rk[round * 16 + i];
+    }
+    memcpy(out, s, 16);
 }
 
 static void cyw43_bt_hci_cmd(const uint8_t *p, uint32_t len) {
@@ -3113,7 +3205,7 @@ static void cyw43_bt_hci_cmd(const uint8_t *p, uint32_t len) {
             uint16_t u = (uint16_t)(p[5] | ((uint16_t)p[6] << 8));
             uint8_t props = p[7];
             int vl = p[8];
-            if (vl > 32) vl = 32;
+            if (vl > BT_GATT_MAX_VALUE) vl = BT_GATT_MAX_VALUE;
             if (3 + 6 + vl <= (int)len && vl >= 0)
                 st = bt_gatt_register_attr(h, u, props, p + 9, vl) ? 0 : 0x0C;
         }
@@ -3272,8 +3364,14 @@ static void cyw43_bt_hci_cmd(const uint8_t *p, uint32_t len) {
         cyw43_bt_cmd_complete(op, v, 6);
         break;
     }
-    case 0x2017: { /* LE_Encrypt: 16B stub (zeros; bring-up only). */
-        const uint8_t v[16] = {0};
+    case 0x2017: { /* LE_Encrypt: AES-128-ECB(key, plaintext), FIPS-197.
+                    * Params: 16B key then 16B plaintext. */
+        uint8_t v[16] = {0};
+        if (len >= 3 + 32) {
+            uint8_t rk[176];
+            aes128_expand(p + 3, rk);
+            aes128_encrypt_block(rk, p + 19, v);
+        }
         cyw43_bt_cmd_complete(op, v, 16);
         break;
     }

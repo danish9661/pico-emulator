@@ -6572,6 +6572,59 @@ TEST(test_gatt_hci_init_path) {
     PASS();
 }
 
+TEST(test_hci_le_encrypt_aes) {
+    /* LE_Encrypt must be real AES-128-ECB (FIPS-197 vector), not zeros:
+     * key 000102...0F, pt 001122...FF -> ct 69C4E0D86A7B0430D8CDB78070B4C55A. */
+    static const uint8_t key[16] =
+        {0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0A,0x0B,0x0C,0x0D,0x0E,0x0F};
+    static const uint8_t pt[16] =
+        {0x00,0x11,0x22,0x33,0x44,0x55,0x66,0x77,0x88,0x99,0xAA,0xBB,0xCC,0xDD,0xEE,0xFF};
+    static const uint8_t ct[16] =
+        {0x69,0xC4,0xE0,0xD8,0x6A,0x7B,0x04,0x30,0xD8,0xCD,0xB7,0x80,0x70,0xB4,0xC5,0x5A};
+    uint8_t ev[128], c[35];
+    int n;
+    cyw43_init();
+    gpio_init();
+    c[0] = 0x17; c[1] = 0x20; c[2] = 0x20;   /* LE_Encrypt, 32B params */
+    memcpy(c + 3, key, 16);
+    memcpy(c + 19, pt, 16);
+    ASSERT_EQ(35, bt_gatt_test_hci_cmd(c, 35), "le_encrypt queued");
+    n = bt_gatt_test_b2h_pop(ev, sizeof(ev));
+    ASSERT_TRUE(n >= 6 + 16, "CC with 16B result");
+    ASSERT_EQ(0x0E, ev[0], "Command Complete event");
+    ASSERT_EQ(0x17, ev[3], "opcode lo");
+    ASSERT_EQ(0x20, ev[4], "opcode hi");
+    ASSERT_EQ(0x00, ev[5], "status ok");
+    ASSERT_TRUE(!memcmp(ev + 6, ct, 16), "AES-128 FIPS-197 ciphertext");
+    PASS();
+}
+
+TEST(test_gatt_db_capacity) {
+    /* The responder must hold a real btstack-sized table: 40 attributes
+     * with 100-byte values (was 16 attrs / 32B), readable back over ATT
+     * after a link-up DB rebuild (guest rows survive). */
+    uint8_t ev[512], v[100];
+    int n;
+    cyw43_init();
+    gpio_init();
+    memset(v, 0x5A, sizeof(v));
+    for (int i = 0; i < 40; i++)
+        ASSERT_TRUE(bt_gatt_register_attr((uint16_t)(0x0100 + i), (uint16_t)(0x2A00 + i),
+                                          0x02, v, (int)sizeof(v)),
+                    "attribute registered within capacity");
+    bt_gatt_link_up(test_gatt_peer);
+    while (bt_gatt_test_b2h_pop(ev, sizeof(ev)) > 0) { }  /* drain: shared ring */
+    uint8_t rd[3] = { 0x0A, 0x00, 0x01 };   /* Read Request handle 0x0100 */
+    ASSERT_TRUE(bt_gatt_test_att(rd, 3), "ATT dispatched");
+    n = bt_gatt_test_b2h_pop(ev, sizeof(ev));
+    ASSERT_TRUE(n >= 8 + 1 + 100, "long value fits one ATT PDU");
+    ASSERT_EQ(0x0B, ev[8], "Read Response opcode");
+    ASSERT_EQ(0x5A, ev[9], "value byte 0");
+    ASSERT_EQ(0x5A, ev[8 + 1 + 99], "value byte 99");
+    bt_gatt_link_down();
+    PASS();
+}
+
 TEST(test_gatt_fc01_bdaddr_sync) {
     /* FC01 Set_BD_ADDR adopts the guest address as BT identity (WiFi MAC
      * untouched); Read_BD_ADDR + ADV then carry it. */
@@ -10715,6 +10768,8 @@ int main(void) {
     RUN_TEST(test_gatt_guest_db_bridge);
     RUN_TEST(test_gatt_guest_hci_register);
     RUN_TEST(test_gatt_hci_init_path);
+    RUN_TEST(test_hci_le_encrypt_aes);
+    RUN_TEST(test_gatt_db_capacity);
     RUN_TEST(test_gatt_fc01_bdaddr_sync);
     END_CATEGORY("BT GATT Responder");
 
