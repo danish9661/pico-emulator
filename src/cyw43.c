@@ -456,6 +456,21 @@ static void cyw43_queue_connect_events(void) {
                 cyw43.connected_ssid);
 }
 
+/* Wrong-passphrase join: the real chip reports an AUTH failure, a
+ * DEAUTH (reason 2 = previous auth invalid, what the driver maps to
+ * "probably wrong password"), then a SET_SSID failure. The driver's
+ * cyw43_cb_process_async_event turns that into WIFI_JOIN_STATE_BADAUTH
+ * and the link never comes up. */
+static void cyw43_queue_connect_fail_events(void) {
+    cyw43_queue_event(CYW43_EV_AUTH, 1, 0, 0);
+    cyw43_queue_event(CYW43_EV_DEAUTH, 0, 2, 0);
+    cyw43_queue_event(CYW43_EV_SET_SSID, 1, 0, 0);
+    cyw43.wifi_state = CYW43_WIFI_OFF;
+    if (CYW43_DBG)
+        fprintf(stderr, "[CYW43] Join to '%s' rejected (bad passphrase)\n",
+                cyw43.connected_ssid);
+}
+
 /* Wrap an Ethernet frame in SDPCM + BDC and queue for firmware, tagged
  * for interface itf (0=STA, 1=AP selects the driver's netif). */
 static void cyw43_queue_rx_data_itf(const uint8_t *eth_frame, int eth_len,
@@ -733,7 +748,11 @@ static void cyw43_handle_ioctl(const uint8_t *buf, int len) {
         cyw43_queue_ioctl_response(cmd, ioctl_id, NULL, 0, 0);
 
         /* Arm join events: they queue when this response is popped (see
-         * connect_pending_id), i.e. strictly after ACTIVE. */
+         * connect_pending_id), i.e. strictly after ACTIVE. A secured AP
+         * with a mismatched passphrase queues FAILURE events instead. */
+        cyw43.connect_pending_fail =
+            !cyw43_join_auth_check(cyw43.connected_ssid,
+                                   cyw43.join_key, cyw43.join_key_len);
         cyw43.connect_pending_id = (int)ioctl_id;
         return;
     }
@@ -764,6 +783,24 @@ static void cyw43_handle_ioctl(const uint8_t *buf, int len) {
         if (payload_len >= 4)
             cyw43.last_wpa_auth = payload[0] | (payload[1] << 8) |
                                   (payload[2] << 16) | (payload[3] << 24);
+        cyw43_queue_ioctl_response(cmd, ioctl_id, NULL, 0, 0);
+        return;
+    }
+
+    case WLC_SET_WSEC_PMK: {
+        /* wsec_pmk_t: [le16 key_len][le16 flags][key bytes]. Recorded so
+         * WLC_SET_SSID can accept/reject a secured join. */
+        if (payload_len >= 4) {
+            int kl = payload[0] | (payload[1] << 8);
+            if (kl < 0) kl = 0;
+            if (kl > (int)sizeof(cyw43.join_key)) kl = (int)sizeof(cyw43.join_key);
+            if (kl > payload_len - 4) kl = payload_len - 4;
+            memcpy(cyw43.join_key, payload + 4, (size_t)kl);
+            cyw43.join_key_len = kl;
+            cyw43.join_key_set = 1;
+            if (CYW43_DBG)
+                fprintf(stderr, "[CYW43] WSEC_PMK %d bytes\n", kl);
+        }
         cyw43_queue_ioctl_response(cmd, ioctl_id, NULL, 0, 0);
         return;
     }
@@ -1434,8 +1471,8 @@ void cyw43_init(void) {
      * "Pico-emuNet" (sources vendored: test-firmware/rvwifi/,
      * test-firmware/arduino/webping/, test-firmware/arduino/websrv/),
      * so no legacy alias is needed. Three APs total: scans report n=3. */
-    cyw43_add_scan_result("Pico-emuNet", -45, 6, 3);
-    cyw43_add_scan_result("PicoTestAP", -60, 1, 3);
+    cyw43_add_scan_result_ex("Pico-emuNet", -45, 6, 3, "testpassword");
+    cyw43_add_scan_result_ex("PicoTestAP", -60, 1, 3, "testpassword");
     cyw43_add_scan_result("OpenNetwork", -70, 11, 0);
 }
 
@@ -1466,6 +1503,7 @@ void cyw43_reset(void) {
     cyw43.chipclkcsr = CYW43_HT_AVAIL | CYW43_ALP_AVAIL;
     cyw43.sleepcsr = 0x03;  /* KSO_SET | DEVICE_ON */
     cyw43.connect_pending_id = -1;  /* no join in flight */
+    cyw43.connect_pending_fail = 0;
     cyw43.pio_num = -1;
     cyw43.pio_sm = -1;
     pio_init_swap_remaining = 2;  /* First 2 commands use SWAP32 encoding */
@@ -3796,7 +3834,8 @@ uint32_t cyw43_gpio_read_dio(void) {
     return (dio_out_value >> (7 - dio_out_bit)) & 1;
 }
 
-void cyw43_add_scan_result(const char *ssid, int rssi, int channel, int auth) {
+void cyw43_add_scan_result_ex(const char *ssid, int rssi, int channel,
+                             int auth, const char *password) {
     if (cyw43.scan_count >= CYW43_MAX_SCAN_RESULTS) return;
 
     cyw43_scan_result_t *r = &cyw43.scan_results[cyw43.scan_count];
@@ -3805,6 +3844,7 @@ void cyw43_add_scan_result(const char *ssid, int rssi, int channel, int auth) {
     r->rssi = (int16_t)rssi;
     r->channel = (uint8_t)channel;
     r->auth_mode = (uint8_t)auth;
+    snprintf(r->password, sizeof(r->password), "%s", password ? password : "");
 
     uint32_t hash = 0x12345678;
     for (const char *p = ssid; *p; p++)
@@ -3817,6 +3857,27 @@ void cyw43_add_scan_result(const char *ssid, int rssi, int channel, int auth) {
     r->bssid[5] = cyw43.scan_count;
 
     cyw43.scan_count++;
+}
+
+void cyw43_add_scan_result(const char *ssid, int rssi, int channel, int auth) {
+    cyw43_add_scan_result_ex(ssid, rssi, channel, auth, NULL);
+}
+
+/* Join authentication check: a secured, known AP only accepts the
+ * passphrase configured for it; open/unknown APs and APs without an
+ * expectation accept anything (the chip would just try). */
+int cyw43_join_auth_check(const char *ssid, const uint8_t *key, int key_len) {
+    if (!ssid) return 1;
+    for (int i = 0; i < cyw43.scan_count; i++) {
+        const cyw43_scan_result_t *r = &cyw43.scan_results[i];
+        if (strcmp(r->ssid, ssid) != 0) continue;
+        if (r->auth_mode == 0) return 1;          /* open network */
+        if (r->password[0] == '\0') return 1;     /* no expectation set */
+        if (!key || key_len <= 0) return 0;       /* secured, no key */
+        int plen = (int)strlen(r->password);
+        return key_len == plen && memcmp(key, r->password, (size_t)plen) == 0;
+    }
+    return 1;  /* unknown SSID: permissive, like a real chip that tries */
 }
 
 /* Remove a scan result by SSID (e.g. soft-AP going down). */
@@ -4025,7 +4086,12 @@ void cyw43_pio_tx_write(uint32_t val) {
                         (int)(f->data[22] | ((uint16_t)f->data[23] << 8)) ==
                             cyw43.connect_pending_id) {
                         cyw43.connect_pending_id = -1;
-                        cyw43_queue_connect_events();
+                        if (cyw43.connect_pending_fail) {
+                            cyw43.connect_pending_fail = 0;
+                            cyw43_queue_connect_fail_events();
+                        } else {
+                            cyw43_queue_connect_events();
+                        }
                     }
                     rx_queue_pop();
 

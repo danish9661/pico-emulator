@@ -137,6 +137,18 @@ the classic offload behavior (host-stack or proxy sockets).
   CHAIN_TO); decoded by arch.
 - Thumb-2 SXTAB/SXTAH/UXTAB/UXTAH implemented (M33 lwIP needs them).
 - BDC `flags2` selects STA(0)/AP(1) netif; AP-up duplicates inbound.
+- Fake AP list is configurable: `-wifi-ap SSID[:auth[:channel[:password]]]`
+  adds an AP (auth 0=open, 3=WPA2; default channel 6; empty password
+  accepts any key). Defaults stay Pico-emuNet/PicoTestAP (WPA2,
+  `testpassword`) + OpenNetwork.
+- Secured joins check the passphrase: the driver's `WLC_SET_WSEC_PMK`
+  is recorded and compared with the AP's expected password on
+  `WLC_SET_SSID`. A mismatch queues AUTH-failure + DEAUTH(reason 2) +
+  SET_SSID-failure events, which the pico-sdk driver maps to
+  `CYW43_LINK_BADAUTH` (`cyw43_arch_wifi_connect_timeout_ms` returns an
+  error) instead of always reporting success. Verified with a real RV32
+  join guest patched to a wrong passphrase (`err=-8 status=-1` ->
+  `RV32 JOIN FAIL`) while the correct one still gets `.2` + `JOIN DONE`.
 - `PICOEMU_CYW43_TRACE=1`: full-speed gSPI/IOCTL/RX/escan logging.
 
 ## What's left

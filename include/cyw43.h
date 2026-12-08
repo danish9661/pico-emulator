@@ -196,6 +196,7 @@ typedef struct {
     int16_t rssi;
     uint8_t channel;
     uint8_t auth_mode;    /* 0=open, 1=WEP, 2=WPA, 3=WPA2 */
+    char password[33];    /* expected passphrase for secured APs ("" = any) */
 } cyw43_scan_result_t;
 
 /* ======================================================================== */
@@ -315,6 +316,13 @@ typedef struct {
 
     /* Last WLC_SET_WPA_AUTH value (0 = open): gates PSK_SUP on join */
     uint32_t last_wpa_auth;
+    /* Passphrase from WLC_SET_WSEC_PMK: a wrong one fails the join like
+     * real hardware (AUTH/DEAUTH_IND/SET_SSID failure events). */
+    uint8_t join_key[64];
+    int join_key_len;
+    int join_key_set;
+    /* 1 = the pending SET_SSID response-pop must queue FAILURE events. */
+    int connect_pending_fail;
     /* Scan results */
     cyw43_scan_result_t scan_results[CYW43_MAX_SCAN_RESULTS];
     int scan_count;
@@ -369,6 +377,12 @@ int cyw43_is_wifi_gpio(uint32_t gpio);
 
 /* Add a fake AP to scan results */
 void cyw43_add_scan_result(const char *ssid, int rssi, int channel, int auth);
+/* Same, with the passphrase a join must present (NULL/"" = accept any). */
+void cyw43_add_scan_result_ex(const char *ssid, int rssi, int channel,
+                             int auth, const char *password);
+/* Can a join to ssid with this key succeed? Open/unknown APs: yes.
+ * Secured known AP: the key must match its configured passphrase. */
+int cyw43_join_auth_check(const char *ssid, const uint8_t *key, int key_len);
 
 /* PIO-level intercept */
 void cyw43_pio_tx_write(uint32_t val);

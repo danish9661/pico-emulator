@@ -6625,6 +6625,28 @@ TEST(test_gatt_db_capacity) {
     PASS();
 }
 
+TEST(test_cyw43_wifi_join_auth) {
+    /* Join authentication: secured known APs require their passphrase,
+     * open APs need none, unknown SSIDs stay permissive. */
+    cyw43_init();
+    ASSERT_TRUE(cyw43_join_auth_check("Pico-emuNet", (const uint8_t *)"testpassword", 12),
+                "correct WPA2 passphrase accepted");
+    ASSERT_TRUE(!cyw43_join_auth_check("Pico-emuNet", (const uint8_t *)"wrongpass", 9),
+                "wrong passphrase rejected");
+    ASSERT_TRUE(!cyw43_join_auth_check("Pico-emuNet", NULL, 0),
+                "missing passphrase rejected on secured AP");
+    ASSERT_TRUE(cyw43_join_auth_check("OpenNetwork", NULL, 0),
+                "open AP needs no key");
+    ASSERT_TRUE(cyw43_join_auth_check("NoSuchAP", NULL, 0),
+                "unknown SSID stays permissive");
+    cyw43_add_scan_result_ex("CustomAP", -55, 3, 3, "s3cret");
+    ASSERT_TRUE(cyw43_join_auth_check("CustomAP", (const uint8_t *)"s3cret", 6),
+                "custom AP accepts its own key");
+    ASSERT_TRUE(!cyw43_join_auth_check("CustomAP", (const uint8_t *)"testpassword", 12),
+                "custom AP rejects another key");
+    PASS();
+}
+
 TEST(test_gatt_fc01_bdaddr_sync) {
     /* FC01 Set_BD_ADDR adopts the guest address as BT identity (WiFi MAC
      * untouched); Read_BD_ADDR + ADV then carry it. */
@@ -10770,6 +10792,7 @@ int main(void) {
     RUN_TEST(test_gatt_hci_init_path);
     RUN_TEST(test_hci_le_encrypt_aes);
     RUN_TEST(test_gatt_db_capacity);
+    RUN_TEST(test_cyw43_wifi_join_auth);
     RUN_TEST(test_gatt_fc01_bdaddr_sync);
     END_CATEGORY("BT GATT Responder");
 

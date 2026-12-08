@@ -429,6 +429,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "  -wire-eth <path>            Wire Ethernet frames to peer via Unix socket\n");
         fprintf(stderr, "\nWiFi (Pico W):\n");
         fprintf(stderr, "  -wifi                       Enable CYW43 WiFi chip emulation\n");
+        fprintf(stderr, "  -wifi-ap SSID[:auth[:ch[:pass]]]  Add a fake AP (auth 0=open,3=WPA2)\n");
         fprintf(stderr, "  -tap <ifname>               Bridge WiFi to TAP interface (implies -wifi, sudo)\n");
         fprintf(stderr, "  -nodhcp                     Bridge DHCP/DNS to vnet/TAP (gateway provides them)\n");
         fprintf(stderr, "  -mac AA:BB:CC:DD:EE:FF      Override CYW43 MAC (implies -wifi)\n");
@@ -529,6 +530,10 @@ int main(int argc, char **argv) {
     static w5500_t w5500_dev;
     static w6300_t w6300_dev;
     int vnet_enabled = 0;
+    /* -wifi-ap SSID[:auth[:channel[:password]]] specs, applied after
+     * cyw43_init (init resets the scan list). */
+    const char *wifi_ap_specs[16];
+    int wifi_ap_count = 0;
     int net_peer_added = 0;     /* -net-peer given: peer uplink (gateway_bridge
                                  * / mesh) needs no TAP — suppress the default
                                  * -net TAP so `-net -net-peer` stays rootless.
@@ -679,6 +684,11 @@ int main(int argc, char **argv) {
             }
         } else if (strcmp(argv[i], "-wifi") == 0) {
             cyw43.enabled = 1;
+        } else if (strcmp(argv[i], "-wifi-ap") == 0) {
+            if (i + 1 < argc && wifi_ap_count < 16) {
+                wifi_ap_specs[wifi_ap_count++] = argv[++i];
+                cyw43.enabled = 1;  /* an AP list only matters with WiFi on */
+            }
         } else if (strcmp(argv[i], "-nodhcp") == 0) {
             cyw43_no_fake_dhcp = 1;  /* bridge DHCP/DNS to vnet/TAP */
             cyw43.enabled = 1;
@@ -944,6 +954,22 @@ int main(int argc, char **argv) {
     /* Flash starts erased (all 0xFF) on real hardware */
     memset(cpu.flash, 0xFF, FLASH_SIZE_MAX);
     reset_runtime_peripherals(tap_name);
+
+    /* Extra fake APs: SSID[:auth[:channel[:password]]] (auth default 3
+     * = WPA2, channel 6, password empty = accept any key). */
+    for (int ai = 0; ai < wifi_ap_count; ai++) {
+        char spec[CYW43_MAX_SSID_LEN * 2 + 40];
+        snprintf(spec, sizeof(spec), "%s", wifi_ap_specs[ai]);
+        char *auth_s = strchr(spec, ':');
+        char *ch_s = NULL, *pass_s = NULL;
+        int auth = 3, ch = 6;
+        if (auth_s) { *auth_s++ = '\0'; ch_s = strchr(auth_s, ':'); }
+        if (ch_s) { *ch_s++ = '\0'; pass_s = strchr(ch_s, ':'); }
+        if (pass_s) *pass_s++ = '\0';
+        if (auth_s && *auth_s) auth = atoi(auth_s);
+        if (ch_s && *ch_s) ch = atoi(ch_s);
+        cyw43_add_scan_result_ex(spec, -50, ch, auth, pass_s);
+    }
 
     int loaded = 0;
     size_t path_len = strlen(firmware_path);

@@ -2,6 +2,24 @@
 
 ## [Unreleased]
 
+### Added - WiFi join passphrase check + configurable fake AP list
+
+The CYW43 model used to accept every join: the driver's
+`WLC_SET_WSEC_PMK` passphrase was ignored and `WLC_SET_SSID` always
+queued success events. Now each fake AP carries an expected password
+(defaults: Pico-emuNet/PicoTestAP = `testpassword`, OpenNetwork = open),
+the PMK ioctl is recorded, and a secured join with a wrong/missing
+passphrase queues AUTH-failure + DEAUTH(reason 2) + SET_SSID-failure
+events instead of AUTH/LINK/KEYED. The pico-sdk driver turns those into
+`CYW43_LINK_BADAUTH`, so `cyw43_arch_wifi_connect_timeout_ms()` returns
+an error instead of a phantom success. `-wifi-ap
+SSID[:auth[:channel[:password]]]` adds APs from the CLI
+(`cyw43_add_scan_result_ex` is the C API). Verified: RV32 join guest
+with the passphrase patched to a wrong one prints
+`RV32 JOIN err=-8 status=-1` + `RV32 JOIN FAIL`; unpatched still
+`IP=192.168.4.2` + `JOIN DONE`; `wifi_scan.uf2` lists the CLI-added AP.
+New test `test_cyw43_wifi_join_auth` (515/515).
+
 ### Changed - BLE responder: real capacity + AES LE_Encrypt
 
 The internal CYW43 BT responder was sized for the demo DB
