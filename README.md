@@ -275,7 +275,7 @@ python3 test-firmware/http_peer_test.py /tmp/eth.sock  # ALL HTTP CHECKS PASSED
 python3 test-firmware/dhcp_peer_test.py /tmp/eth.sock  # ALL DHCP CHECKS PASSED
 ./picoemu web/eth_http6300.uf2 -board pico-w6300 -net-peer /tmp/eth.sock -clock 125
 python3 test-firmware/http_peer_test.py /tmp/eth.sock  # eth_http6300_common table
-# Same DORA via the Go gateway (openhw-studio-gateway running):
+# Same DORA via the Go gateway (openhw-unified-gateway running):
 ./picoemu web/eth_dhcp.uf2 -board pico-eth -net -net-peer /tmp/gw.sock
 python3 web/gateway_bridge.py --sock /tmp/gw.sock --room lab  # lease .2
 
@@ -381,7 +381,7 @@ Pico-emu/
 ├── test-firmware/               # .S guests + gen_*.py + *_peer_test.py + sweep_all.sh
 ├── web/                         # Browser bench (index/docs/about), cli.js,
 │                                #   picoemu.wasm.*, prebuilt *.uf2, net/hci bridges
-├── openhw-studio-gateway/       # Go gateway: DHCP, RA/NA/echo, NAT64/DNS64
+├── openhw-unified-gateway/       # Go gateway: DHCP, RA/NA/echo, NAT64/DNS64
 ├── docs/ (GATEWAY/GPIO/NETWORKING/NVIC_audit/PICOEMU/ROADMAP/WASM/audit_report)
 ├── CMakeLists.txt / build.sh / build_wasm.sh / build_wasm_threads.sh
 ├── CHANGELOG.md / LICENSE / README.md

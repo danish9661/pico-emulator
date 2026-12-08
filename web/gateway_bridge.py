@@ -132,7 +132,7 @@ def open_unix(path):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--sock", required=True, help="vnet peer socket path")
-    ap.add_argument("--gateway", default="ws://localhost:5090/api/network-gateway")
+    ap.add_argument("--gateway", default="ws://127.0.0.1:5030/api/network-gateway")
     ap.add_argument("--room", default="", help="gateway ?sessionId=")
     args = ap.parse_args()
 

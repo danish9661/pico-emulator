@@ -2,6 +2,13 @@
 
 Date: 2026-09-12 (updated 2026-09-13). Status: DONE (vendored source: NDP + NAT64/DNS64 + RDNSS).
 
+> **Superseded 2026-12-08:** the vendored gateway is now
+> `openhw-unified-gateway/` (upstream OpenHW-Studio unified gateway,
+> commit `2d8edcc`, merged ESP32/STM32F4/Pico trees) on port **5030**,
+> replacing `openhw-studio-gateway/` on 5090. Its `nat64.go` /
+> `icmpv6.go` are the same Pico-path files this note describes; the
+> references to `openhw-studio-gateway/` below are the 2026-09 state.
+
 ## Background
 
 The emulator side is done (see `docs/NETWORKING.md`, IPv6 row):

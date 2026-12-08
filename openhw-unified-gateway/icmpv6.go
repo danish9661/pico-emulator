@@ -79,14 +79,14 @@ func buildRA(dstIP net.IP, dstMAC net.HardwareAddr) []byte {
 	io := off
 	frame[off], frame[off+1] = 134, 0 // RA
 	off += 2
-	off += 2 // checksum later
+	off += 2        // checksum later
 	frame[off] = 64 // cur hop limit
 	off++
 	frame[off] = 0 // M/O flags
 	off++
 	binary.BigEndian.PutUint16(frame[off:], 1800) // router lifetime
 	off += 2
-	off += 8 // reachable + retrans
+	off += 8                        // reachable + retrans
 	frame[off], frame[off+1] = 1, 1 // source link-layer
 	off += 2
 	copy(frame[off:], gwMAC6)
@@ -113,7 +113,7 @@ func buildRA(dstIP net.IP, dstMAC net.HardwareAddr) []byte {
 	off += 4
 	frame[off], frame[off+1] = 25, 3 // RDNSS, len 3 (24B)
 	off += 2
-	off += 2                         // reserved
+	off += 2                                     // reserved
 	binary.BigEndian.PutUint32(frame[off:], 600) // lifetime
 	off += 4
 	copy(frame[off:], gwULA) // fd00:4::1 DNS64 resolver
@@ -205,7 +205,7 @@ func handleICMPv6(msg []byte, client *Client) bool {
 		io := off
 		frame[off], frame[off+1] = 136, 0 // NA
 		off += 2
-		off += 2 // checksum later
+		off += 2          // checksum later
 		frame[off] = 0x60 // solicited + override
 		off++
 		off += 3 // reserved

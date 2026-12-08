@@ -21,7 +21,7 @@ npm i pico-emu
 npx pico-emu hello_world.uf2                    # arch auto-detected from UF2
 npx pico-emu ./web/uart_echo_rv32.uf2           # type a line, Enter submits
 npx pico-emu fw.uf2 --arch rv32 --clock 125 --steps 2000000 --timeout 30 --cores 2
-npx pico-emu wifi_fw.uf2 --gateway ws://localhost:5099/api/network-gateway --room lab
+npx pico-emu wifi_fw.uf2 --gateway ws://127.0.0.1:5030/api/network-gateway --room lab
 ```
 
 Type into the terminal to send UART bytes (Ctrl-C quits); firmware output

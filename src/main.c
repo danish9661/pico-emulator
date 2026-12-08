@@ -529,6 +529,10 @@ int main(int argc, char **argv) {
     static w5500_t w5500_dev;
     static w6300_t w6300_dev;
     int vnet_enabled = 0;
+    int net_peer_added = 0;     /* -net-peer given: peer uplink (gateway_bridge
+                                 * / mesh) needs no TAP — suppress the default
+                                 * -net TAP so `-net -net-peer` stays rootless.
+                                 * An explicit -tap still attaches. */
     int w5500_live = 0;
     int w6300_live = 0;
     int board_eth = 0;        /* -board pico-eth requested */
@@ -704,6 +708,7 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "-net-peer") == 0) {
             if (i + 1 < argc) {
                 vnet_enabled = 1;
+                net_peer_added = 1;
                 vnet_add_peer(argv[++i]);
             }
         } else if (strcmp(argv[i], "-bt-hci") == 0) {
@@ -860,7 +865,8 @@ int main(int argc, char **argv) {
          * or a FUSE mount needs privilege. */
         int needs_privilege = tap_explicit ||
                               (mount_path != NULL) ||
-                              (vnet_enabled && tap_name && !cyw43.enabled);
+                              (vnet_enabled && tap_name && !cyw43.enabled &&
+                               !net_peer_added);
         if (needs_privilege && geteuid() != 0 && getenv("PICOEMU_ESCALATED") == NULL) {
             /* Explain why we need elevated privileges */
             fprintf(stderr, "\n[Privilege] The following features require superuser access:\n");
@@ -1120,8 +1126,10 @@ skip_fuse:
     /* Virtual network bus initialization */
     if (vnet_enabled) {
         vnet_init();
-        if (tap_name && !cyw43.enabled) {
-            /* -net without -wifi: attach TAP to vnet directly */
+        if (tap_name && !cyw43.enabled && (tap_explicit || !net_peer_added)) {
+            /* -net without -wifi: attach TAP to vnet directly. Skipped
+             * when a -net-peer uplink is present (gateway_bridge/mesh is
+             * the uplink then) unless -tap was given explicitly. */
             if (vnet_attach_tap(tap_name) < 0) {
                 fprintf(stderr, "[Error] Failed to attach TAP '%s' to vnet\n", tap_name);
             }

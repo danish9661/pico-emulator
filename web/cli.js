@@ -2,8 +2,8 @@
 // pico-emu — run RP2040/RP2350 (M0+/M33/RV32) UF2 firmware in Node.
 // Usage: pico-emu <firmware.uf2> [--arch auto|m0|m33|rv32] [--clock 125]
 //        [--steps 2000000] [--timeout 30] [--cores 2] [--wifi]
-//        [--gateway ws://localhost:5090/api/network-gateway] [--room myroom]
-//        [--ble-hci ws://localhost:5090/api/ble-gateway]
+//        [--gateway ws://127.0.0.1:5030/api/network-gateway] [--room myroom]
+//        [--ble-hci ws://127.0.0.1:5030/api/ble-gateway]
 //        [--board pico-eth|pico-eth2|pico-w6300|pico-w6300-2] [--board-spi 0|1] [--board-live|--board6300-live]
 //        [--net-w5500 ws://localhost:8765/w5500]  (live W5500/W6300 proxy pump)
 import fs from 'fs';

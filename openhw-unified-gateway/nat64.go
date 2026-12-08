@@ -103,10 +103,10 @@ type nat64Ping struct {
 }
 
 type Nat64Engine struct {
-	mu   sync.Mutex
-	tcp  map[string]*nat64TCP
-	udp  map[string]*nat64UDP
-	ping map[string]*nat64Ping
+	mu      sync.Mutex
+	tcp     map[string]*nat64TCP
+	udp     map[string]*nat64UDP
+	ping    map[string]*nat64Ping
 	ctxDone <-chan struct{}
 }
 
@@ -869,11 +869,11 @@ func (e *Nat64Engine) handleDNS64(msg []byte, guestMAC net.HardwareAddr, src6 ne
 				if ttl > dns64TTLMax {
 					ttl = dns64TTLMax
 				}
-			out.Answer = append(out.Answer, &dns.AAAA{
-				Hdr: dns.RR_Header{Name: a.Hdr.Name, Rrtype: dns.TypeAAAA, Class: a.Hdr.Class, Ttl: ttl},
-				AAAA: append(append(net.IP{}, nat64Prefix[:12]...), 0, 0, 0, 0),
-			})
-			copy(out.Answer[len(out.Answer)-1].(*dns.AAAA).AAAA[12:], a.A.To4())
+				out.Answer = append(out.Answer, &dns.AAAA{
+					Hdr:  dns.RR_Header{Name: a.Hdr.Name, Rrtype: dns.TypeAAAA, Class: a.Hdr.Class, Ttl: ttl},
+					AAAA: append(append(net.IP{}, nat64Prefix[:12]...), 0, 0, 0, 0),
+				})
+				copy(out.Answer[len(out.Answer)-1].(*dns.AAAA).AAAA[12:], a.A.To4())
 			}
 		}
 	case dns.TypeA:

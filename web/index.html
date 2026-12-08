@@ -188,13 +188,13 @@
         <label>Net <input id="net-url" placeholder="ws://localhost:9999" style="width:130px"> <button class="btn" onclick="connectNet()">Net</button></label>
       </div>
       <div style="margin-top:8px">
-        <label>Gateway <input id="gw-url" placeholder="ws://localhost:5090/api/network-gateway" style="width:150px" value="ws://localhost:5090/api/network-gateway"></label><br>
+        <label>Gateway <input id="gw-url" placeholder="ws://127.0.0.1:5030/api/network-gateway" style="width:150px" value="ws://127.0.0.1:5030/api/network-gateway"></label><br>
         <label>Room <input id="gw-room" placeholder="(isolated)" style="width:100px"></label>
         <button class="btn" onclick="connectGateway()">Go</button>
         <span id="gw-status">off</span>
       </div>
       <div style="margin-top:8px">
-        <label>BLE HCI <input id="ble-url" placeholder="ws://localhost:5090/api/ble-gateway" style="width:150px" value="ws://localhost:5090/api/ble-gateway"></label><br>
+        <label>BLE HCI <input id="ble-url" placeholder="ws://127.0.0.1:5030/api/ble-gateway" style="width:150px" value="ws://127.0.0.1:5030/api/ble-gateway"></label><br>
         <button class="btn" onclick="connectBleHci()">Go</button>
         <span id="ble-status">off</span>
       </div>
@@ -719,11 +719,11 @@ window.demoPicked = (sel) => {
   window.loadPreset(sel.value);
 };
 // OpenHW-style network gateway: raw Ethernet frames <-> gVisor NAT/DHCP.
-// Same protocol the ESP/STM32 simulators use: ws://host:5090/api/network-gateway[?sessionId=room]
+// Same protocol the ESP/STM32 simulators use: ws://host:5030/api/network-gateway[?sessionId=room]
 window.connectGateway = () => {
   if (!mod) return;
   try { if (window.picoemuGW) window.picoemuGW.close(); } catch(e) {}
-  let url = ($('gw-url').value || 'ws://localhost:5090/api/network-gateway').trim();
+  let url = ($('gw-url').value || 'ws://127.0.0.1:5030/api/network-gateway').trim();
   const room = ($('gw-room').value || '').trim();
   if (room) url += (url.includes('?') ? '&' : '?') + 'sessionId=' + encodeURIComponent(room);
   const ws = new WebSocket(url);
@@ -750,11 +750,11 @@ window.connectGateway = () => {
   };
 };
 // BLE HCI uplink: raw H4 packets <-> Bumble/physical via gateway ble-gateway.
-// Same protocol as cli.js --ble-hci: ws://host:5090/api/ble-gateway
+// Same protocol as cli.js --ble-hci: ws://host:5030/api/ble-gateway
 window.connectBleHci = () => {
   if (!mod) return;
   try { if (window.picoemuBleHci) window.picoemuBleHci.close(); } catch(e) {}
-  const url = ($('ble-url').value || 'ws://localhost:5090/api/ble-gateway').trim();
+  const url = ($('ble-url').value || 'ws://127.0.0.1:5030/api/ble-gateway').trim();
   const ws = new WebSocket(url);
   ws.binaryType = 'arraybuffer';
   ws.onopen = () => {

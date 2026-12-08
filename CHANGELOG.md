@@ -2,6 +2,37 @@
 
 ## [Unreleased]
 
+### Changed - vendored gateway is now the unified gateway on :5030
+
+`openhw-studio-gateway/` (5090) replaced by `openhw-unified-gateway/`
+(upstream OpenHW-Studio/unified, commit `2d8edcc`): one Go binary for
+ESP32 + STM32F4 + Pico/RP2350 — same `/api/network-gateway`,
+`/api/ble-gateway`, `/api/thread-gateway` routes and `?sessionId=`
+rooms, same Pico NAT64/DNS64 + NDP/RDNSS (`nat64.go`/`icmpv6.go`
+carry over), plus ESP32 Soft-AP virtual stations (`vsta.go`),
+handcrafted `fd00::1` IPv6 realm, ESP-NOW hub, CoAP UDP forwarding,
+additive TLS/WSS listener, and a BLE-room broadcast mode
+(`?sessionId=` on `/api/ble-gateway`; no `sessionId` still forwards
+H4 to Bumble on `:9544` — that is the Pico path). Pico-relevant
+fixes carried in: DHCP lease now advertises the gateway resolver
+`192.168.4.1` primary (was 8.8.8.8 only), room-aware ARP yields
+`192.168.4.1` to a guest soft-AP instead of stealing it, and the
+IPv6 realm split leaves `::`-sourced RS to the Pico path
+(`fd00:4::/64`) untouched. All Pico-side gateway defaults move
+5090 → **5030** (`web/index.html`, `web/cli.js`,
+`web/gateway_bridge.py`, `docs/GATEWAY.md`, `docs/NETWORKING.md`);
+run the unified binary with `GATEWAY_PORT=5090` if an old URL must
+keep working. Vendored-source fixes: Dockerfile `PORT` → the
+`GATEWAY_PORT` env the binary actually reads; nested `.git` and the
+prebuilt `openhw-gw` binary dropped (rebuild via
+`openhw-unified-gateway/start-gateway.sh`). Companion native fix:
+`-net -net-peer` no longer forces a default TAP + sudo relaunch
+(`src/main.c` — a peer uplink suppresses the implicit TAP unless
+`-tap` is explicit), so the documented rootless gateway-bridge
+path works as written. Verified: `go vet` + `go test ./...` in the
+gateway, live `eth_dhcp` DORA through `gateway_bridge.py` into the
+unified gateway, native suite unchanged.
+
 ### Fixed - PIO 3rd-word strand (SET dest map + JMP-dec preserve + reset leak)
 
 Pushing [R,G,B] through a WS2812-style PIO loop stopped after 2 pushes:

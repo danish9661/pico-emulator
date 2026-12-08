@@ -3,8 +3,10 @@
 Connect picoemu guests (Pico W / Pico 2 W WiFi via CYW43, W5500/W6300,
 future STM32/ESP/BLE) to real networks through a local gateway that
 speaks raw Ethernet frames over WebSocket — the same protocol as the
-OpenHW Studio gateway (`ws://host:5090/api/network-gateway`).
-(Ours defaults to 5090; the upstream/STM32 gateway uses 5099.)
+OpenHW Studio gateway (`ws://host:5030/api/network-gateway`).
+(The vendored unified gateway in `openhw-unified-gateway/` defaults to
+5030 — ESP32 + STM32F4 + Pico/RP2350 on one binary. Run it on 5090/5099
+with `GATEWAY_PORT=5090` alongside a legacy gateway if needed.)
 
 ## How it works
 
@@ -29,7 +31,7 @@ guest firmware (CYW43/W5500/W6300, DHCP)
 ## Browser UI
 
 Controls panel → Gateway: URL defaults to
-`ws://localhost:5090/api/network-gateway`. Optional Room value becomes
+`ws://127.0.0.1:5030/api/network-gateway`. Optional Room value becomes
 `?sessionId=`. Go connects (status `on`); closing/disconnect shows
 `off` and disables the uplink. Then load any network firmware — no
 other configuration needed.
@@ -37,7 +39,7 @@ other configuration needed.
 ## Node CLI
 
 ```sh
-npx pico-emu wifi_demo.uf2 --gateway ws://localhost:5090/api/network-gateway --room lab
+npx pico-emu wifi_demo.uf2 --gateway ws://127.0.0.1:5030/api/network-gateway --room lab
 ```
 
 ## Native CLI (no root, no TAP)
@@ -74,10 +76,11 @@ path and no gateway at all.
 ## Local gateway setup
 
 ```sh
-cd openhw-studio-gateway
-go run .                      # or: ./start-gateway.sh
-# listens on ws://localhost:5090/api/network-gateway
-# (GATEWAY_PORT env overrides; upstream default is 5099)
+cd openhw-unified-gateway
+go run .                      # or: ./start-gateway.sh (builds openhw-gw if absent)
+# listens on ws://127.0.0.1:5030/api/network-gateway (+ /api/ble-gateway,
+# /api/thread-gateway on the same port)
+# (GATEWAY_PORT env overrides the 5030 default)
 ```
 
 Private mode (default) also port-forwards `localhost:8080` → guest `:80`,
@@ -92,7 +95,12 @@ so firmware web servers are reachable from the host browser.
   RootCanal / physical `hci0` via `bumble-hci-bridge`) is the path for
   real over-the-air peers — see `docs/NETWORKING.md` BLE row. The
   gateway's `/api/ble-gateway` endpoint exists for ESP/Bumble flows;
-  the internal responder needs no gateway attachment.
+  the internal responder needs no gateway attachment. On the unified
+  gateway (port 5030) that endpoint has two modes: **no** `sessionId`
+  forwards raw H4 to a Bumble controller on `127.0.0.1:9544` (the Pico
+  `--ble-hci` / browser BLE-HCI path — do not add a room to it), while
+  `?sessionId=<room>` broadcasts H4 frames between room members with
+  no controller involved.
 - WiFi modes: STA join is accepted (success events queued) and traffic
   flows as ETH. Soft-AP is modeled too: `bsscfg:ssid` + `bss up` bring
   up an AP (SSID advertised in scans, SET_SSID/LINK events on the AP
