@@ -999,6 +999,109 @@ static int cyw43_handle_fake_icmp(const uint8_t *eth_frame, int eth_len) {    st
     return 1;
 }
 
+/* Fake DNS responder for the virtual network (offline mode): answers
+ * any A query with the gateway 192.168.4.1 and any AAAA query with the
+ * ULA fd00:4::1, so getaddrinfo()/lwIP dns_gethostbyname() succeed with
+ * no gateway attached. Pairs with the fake DHCP lease that advertises
+ * .1 as the resolver. Pure builder (unit-testable, no state);
+ * cyw43_handle_fake_dns below queues its output. Returns the reply
+ * frame length, or 0 when the frame is not a DNS query we serve. */
+int cyw43_build_dns_reply(const uint8_t *eth, int eth_len,
+                         uint8_t *out, int out_max) {
+    if (eth_len < 14 + 20 + 8 + 12) return 0;
+    if (eth[12] != 0x08 || eth[13] != 0x00) return 0;      /* IPv4 */
+    const uint8_t *ip = eth + 14;
+    if ((ip[0] >> 4) != 4) return 0;
+    int ihl = (ip[0] & 0x0F) * 4;
+    if (ihl < 20 || ihl > 60) return 0;
+    if (ip[9] != 17) return 0;                             /* UDP */
+    int tot = (ip[2] << 8) | ip[3];
+    if (tot < ihl + 8 + 12 || 14 + tot > eth_len) return 0;
+    const uint8_t *udp = ip + ihl;
+    if (((udp[2] << 8) | udp[3]) != 53) return 0;          /* dport 53 */
+    const uint8_t *dns = udp + 8;
+    int dns_len = tot - ihl - 8;
+    if (dns_len < 12) return 0;
+    if (dns[2] & 0x80) return 0;                           /* reply, not query */
+    if (dns[4] != 0 || dns[5] < 1) return 0;               /* QDCOUNT >= 1 */
+    /* Walk the first question name (labels, no compression in queries). */
+    int q = 12;
+    while (q < dns_len) {
+        uint8_t l = dns[q];
+        if (l == 0) { q++; break; }
+        if ((l & 0xC0) != 0) return 0;
+        q += 1 + l;
+    }
+    if (q + 4 > dns_len) return 0;
+    int qtype = (dns[q] << 8) | dns[q + 1];
+    int qclass = (dns[q + 2] << 8) | dns[q + 3];
+    int q_end = q + 4;                                     /* header+question */
+    int answer_len = (qtype == 1) ? 4 : (qtype == 28) ? 16 : 0;
+    if (qclass != 1) answer_len = 0;
+    int reply_dns = q_end + (answer_len ? 12 + answer_len : 0);
+    int frame_len = 14 + 20 + 8 + reply_dns;
+    if (frame_len > out_max) return 0;
+
+    /* Ethernet: swap addresses, keep IPv4. */
+    memcpy(out, eth + 6, 6);
+    memcpy(out + 6, cyw43.mac_addr, 6);
+    out[12] = 0x08; out[13] = 0x00;
+    /* IPv4: swap addresses, fresh length/csum, no options. */
+    uint8_t *oip = out + 14;
+    memset(oip, 0, 20);
+    oip[0] = 0x45; oip[8] = 64; oip[9] = 17;
+    oip[2] = (uint8_t)((20 + 8 + reply_dns) >> 8);
+    oip[3] = (uint8_t)((20 + 8 + reply_dns) & 0xFF);
+    memcpy(oip + 12, ip + 16, 4);                          /* src = old dst (.1) */
+    memcpy(oip + 16, ip + 12, 4);                          /* dst = old src (guest) */
+    uint32_t csum = 0;
+    for (int i = 0; i < 20; i += 2)
+        csum += ((uint32_t)oip[i] << 8) | oip[i + 1];
+    while (csum >> 16) csum = (csum & 0xFFFF) + (csum >> 16);
+    csum = ~csum & 0xFFFF;
+    oip[10] = (csum >> 8) & 0xFF; oip[11] = csum & 0xFF;
+    /* UDP: swap ports (53 -> original sport), checksum 0 is legal v4. */
+    uint8_t *oudp = oip + 20;
+    oudp[0] = udp[2]; oudp[1] = udp[3];
+    oudp[2] = udp[0]; oudp[3] = udp[1];
+    int udp_len = 8 + reply_dns;
+    oudp[4] = (uint8_t)(udp_len >> 8); oudp[5] = (uint8_t)(udp_len & 0xFF);
+    oudp[6] = 0; oudp[7] = 0;
+    /* DNS: keep ID/opcode/RD, set QR|RA, answer the first question. */
+    uint8_t *od = oudp + 8;
+    memcpy(od, dns, (size_t)q_end);
+    od[2] = (uint8_t)((dns[2] & 0x01) | 0x80);             /* keep RD, set QR */
+    od[3] = 0x80;                                         /* RA, rcode 0 */
+    od[4] = 0; od[5] = answer_len ? (qtype == 1 ? 1 : 1) : 0;  /* ANCOUNT */
+    od[6] = 0; od[7] = 0; od[8] = 0; od[9] = 0; od[10] = 0; od[11] = 0;
+    if (answer_len) {
+        uint8_t *an = od + q_end;
+        an[0] = 0xC0; an[1] = 0x0C;                        /* name ptr */
+        an[2] = (uint8_t)(qtype >> 8); an[3] = (uint8_t)qtype;
+        an[4] = 0; an[5] = 1;                              /* IN */
+        an[6] = 0; an[7] = 0; an[8] = 0; an[9] = 60;       /* TTL 60 */
+        an[10] = 0; an[11] = (uint8_t)answer_len;
+        if (qtype == 1) {
+            memcpy(an + 12, fake_gw_ip, 4);
+        } else {
+            /* fd00:4::1 (same ULA as fake_gw_ip6_ula below; local so
+             * this builder stays above that definition). */
+            static const uint8_t aaaa[16] =
+                {0xFD, 0x00, 0x00, 0x04, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01};
+            memcpy(an + 12, aaaa, 16);
+        }
+    }
+    return frame_len;
+}
+
+static int cyw43_handle_fake_dns(const uint8_t *eth_frame, int eth_len) {
+    uint8_t frame[CYW43_MAX_FRAME_SIZE];
+    int n = cyw43_build_dns_reply(eth_frame, eth_len, frame, (int)sizeof(frame));
+    if (n <= 0) return 0;
+    cyw43_queue_rx_vnet(frame, n);
+    return 1;
+}
+
 /* Fake IPv6 gateway identities (link-local + ULA). Guests resolve the
  * router and autoconfigure fd00:4::/64 via the RA below. */
 static const uint8_t fake_gw_ip6_ll[16] =
@@ -1270,6 +1373,7 @@ static void cyw43_wlan_tx_complete(void) {
                 /* Fake DHCP/DNS+ICMP (+NDP) unless -nodhcp (gateway provides them). */
                 if (!cyw43_no_fake_dhcp &&
                     (cyw43_handle_dhcp(eth, eth_len) ||
+                     cyw43_handle_fake_dns(eth, eth_len) ||
                      cyw43_handle_fake_arp(eth, eth_len) ||
                      cyw43_handle_fake_icmp(eth, eth_len) ||
                      cyw43_handle_fake_icmp6(eth, eth_len))) {

@@ -411,6 +411,9 @@ static void w6300_macraw_send(w6300_t *dev, int sock) {
     uint16_t data_len = (uint16_t)(tx_wr - tx_rd);
     uint16_t base = tx_rd;
     if (data_len > W6300_TX_BUF_SIZE) data_len = W6300_TX_BUF_SIZE;
+    W6300_TR("SEND MACRAW tx_rd=0x%04x tx_wr=0x%04x len=%u%s",
+             tx_rd, tx_wr, data_len,
+             (data_len < 14 || data_len > 1514) ? " (drop: bad len)" : "");
     if (data_len < 14 || data_len > 1514) {
         s->regs[W6300_Sn_TX_RD0] = s->regs[W6300_Sn_TX_WR0];
         s->regs[W6300_Sn_TX_RD0 + 1] = s->regs[W6300_Sn_TX_WR0 + 1];
@@ -1349,6 +1352,9 @@ static void w6300_write_common(w6300_t *dev, uint16_t addr, uint8_t val) {
 
 static uint8_t w6300_read_sock(w6300_t *dev, int sock, uint16_t addr) {
     w6300_socket_t *s = &dev->sockets[sock];
+    if (addr == W6300_Sn_TX_WR0 || addr == W6300_Sn_TX_WR0 + 1)
+        W6300_TR("TX_WR read sock%d off=%d -> 0x%02X", sock,
+                 addr - W6300_Sn_TX_WR0, s->regs[addr]);
     if (addr == W6300_Sn_TX_FSR0 || addr == W6300_Sn_TX_FSR0 + 1) {
         uint16_t kb = w6300_tx_buf_kb(dev, sock);
         uint16_t tx_rd = ((uint16_t)s->regs[W6300_Sn_TX_RD0] << 8) |
@@ -1407,6 +1413,9 @@ static void w6300_write_sock(w6300_t *dev, int sock, uint16_t addr, uint8_t val)
         return;
     }
     if (addr >= W6300_SOCKET_REG_SIZE) return;
+    if (addr == W6300_Sn_TX_WR0 || addr == W6300_Sn_TX_WR0 + 1)
+        W6300_TR("TX_WR write sock%d off=%d val=0x%02X", sock,
+                 addr - W6300_Sn_TX_WR0, val);
     s->regs[addr] = val;
     if (addr == W6300_Sn_CR)
         w6300_process_socket_cmd(dev, sock);

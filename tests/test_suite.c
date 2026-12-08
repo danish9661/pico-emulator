@@ -6272,6 +6272,88 @@ TEST(test_vnet_peer_backlog_cap) {
 
 static const uint8_t test_gatt_peer[6] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66};
 
+/* Offline fake DNS: A -> 192.168.4.1, AAAA -> fd00:4::1, non-query -> 0. */
+TEST(test_cyw43_fake_dns_reply) {
+    cyw43_init();
+    uint8_t mac[6] = {0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE};
+    cyw43_set_mac(mac);
+
+    /* Ethernet + IPv4 + UDP + DNS query for www.example.com A. */
+    uint8_t q[14 + 20 + 8 + 12 + 17 + 4];
+    memset(q, 0, sizeof(q));
+    memset(q, 0xFF, 6);              /* dst */
+    q[6] = 0x02; q[7] = 0x11; q[8] = 0x22; q[9] = 0x33; q[10] = 0x44; q[11] = 0x55;
+    q[12] = 0x08; q[13] = 0x00;
+    uint8_t *ip = q + 14;
+    ip[0] = 0x45; ip[8] = 64; ip[9] = 17;
+    uint16_t iplen = (uint16_t)(20 + 8 + 12 + 17 + 4);
+    ip[2] = (uint8_t)(iplen >> 8); ip[3] = (uint8_t)iplen;
+    ip[12] = 192; ip[13] = 168; ip[14] = 4; ip[15] = 2;    /* guest */
+    ip[16] = 192; ip[17] = 168; ip[18] = 4; ip[19] = 1;    /* resolver */
+    uint8_t *udp = ip + 20;
+    udp[0] = 0xC3; udp[1] = 0x50;   /* sport 50000 */
+    udp[2] = 0; udp[3] = 53;
+    uint16_t ulen = (uint16_t)(8 + 12 + 17 + 4);
+    udp[4] = (uint8_t)(ulen >> 8); udp[5] = (uint8_t)ulen;
+    uint8_t *dns = udp + 8;
+    dns[0] = 0x12; dns[1] = 0x34;   /* id */
+    dns[2] = 0x01;                 /* RD */
+    dns[5] = 1;                   /* qdcount */
+    int d = 12;
+    dns[d++] = 3; memcpy(dns + d, "www", 3); d += 3;
+    dns[d++] = 7; memcpy(dns + d, "example", 7); d += 7;
+    dns[d++] = 3; memcpy(dns + d, "com", 3); d += 3;
+    dns[d++] = 0;
+    dns[d++] = 0; dns[d++] = 1;    /* A */
+    dns[d++] = 0; dns[d++] = 1;    /* IN */
+
+    uint8_t out[CYW43_MAX_FRAME_SIZE];
+    int n = cyw43_build_dns_reply(q, (int)sizeof(q), out, (int)sizeof(out));
+    ASSERT_TRUE(n > 0, "A query answered");
+    ASSERT_EQ(0x08, out[12], "ethertype hi");
+    ASSERT_EQ(0x00, out[13], "ethertype lo");
+    ASSERT_EQ(0x02, out[0], "dst mac = requester");
+    ASSERT_EQ(0xDE, out[6], "src mac = our first mac byte");
+    uint8_t *rip = out + 14, *rudp = rip + 20, *rd = rudp + 8;
+    ASSERT_EQ(192, rip[12], "reply src ip = resolver .1");
+    ASSERT_EQ(1, rip[15], "reply src ip last byte");
+    ASSERT_EQ(2, rip[19], "reply dst ip = guest .2");
+    ASSERT_EQ(0, rudp[0], "udp src port hi");
+    ASSERT_EQ(53, rudp[1], "udp src port 53");
+    ASSERT_EQ(0xC3, rudp[2], "udp dst port hi");
+    ASSERT_EQ(0x50, rudp[3], "udp dst port = query sport");
+    ASSERT_TRUE((rd[2] & 0x80) != 0, "QR set");
+    ASSERT_EQ(1, rd[5], "one answer");
+    int off = 12 + 17 + 4;         /* header + name + type/class */
+    ASSERT_EQ(0xC0, rd[off], "answer name pointer");
+    ASSERT_EQ(0x0C, rd[off + 1], "answer name pointer lo");
+    ASSERT_EQ(1, rd[off + 3], "answer type A");
+    ASSERT_EQ(192, rd[off + 12], "A rdata .1 byte 0");
+    ASSERT_EQ(168, rd[off + 13], "A rdata .1 byte 1");
+    ASSERT_EQ(4, rd[off + 14], "A rdata .1 byte 2");
+    ASSERT_EQ(1, rd[off + 15], "A rdata .1 byte 3");
+
+    /* AAAA variant: flip qtype to 28 (offset: 14+20+8+12+name(17)+0). */
+    uint8_t *qtype = dns + 12 + 17;
+    qtype[1] = 28;
+    n = cyw43_build_dns_reply(q, (int)sizeof(q), out, (int)sizeof(out));
+    ASSERT_TRUE(n > 0, "AAAA query answered");
+    rd = out + 14 + 20 + 8;
+    ASSERT_EQ(28, rd[off + 3], "answer type AAAA");
+    ASSERT_EQ(0xFD, rd[off + 12], "AAAA rdata fd.. byte 0");
+    ASSERT_EQ(4, rd[off + 15], "AAAA rdata ..4 byte 3");
+    ASSERT_EQ(1, rd[off + 27], "AAAA rdata tail 0x01");
+
+    /* Non-DNS frame: untouched. */
+    uint8_t not_dns[64];
+    memset(not_dns, 0, sizeof(not_dns));
+    not_dns[12] = 0x08; not_dns[13] = 0x06;   /* ARP */
+    ASSERT_EQ(0, cyw43_build_dns_reply(not_dns, sizeof(not_dns),
+                                       out, (int)sizeof(out)),
+              "non-DNS frame ignored");
+    PASS();
+}
+
 TEST(test_gatt_cccd_gates_notify) {
     cyw43_init();
     gpio_init();
@@ -10624,6 +10706,7 @@ int main(void) {
     END_CATEGORY("Virtual Network Bus");
 
     BEGIN_CATEGORY("BT GATT Responder");
+    RUN_TEST(test_cyw43_fake_dns_reply);
     RUN_TEST(test_gatt_cccd_gates_notify);
     RUN_TEST(test_gatt_notify_needs_link);
     RUN_TEST(test_gatt_indicate_needs_confirm);

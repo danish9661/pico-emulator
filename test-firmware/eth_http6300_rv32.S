@@ -330,15 +330,33 @@ rv_macraw_send:
     sw s0, 24(sp)
     sw s1, 20(sp)
     sw s2, 16(sp)
-    mv s0, a0
-    mv s1, a1
-    mv s2, a1                # s2 = len (TX_WR below)
-    jal ra, rv_spi_cs_lo      # TX buf write OP_TX
+    sw s3, 12(sp)
+    sw s4, 8(sp)
+    mv s0, a0                # src
+    mv s1, a1                # remaining
+    mv s2, a1                # len
+    jal ra, rv_spi_cs_lo      # read Sn_TX_WR -> s3=hi s4=lo
+    addi a0, zero, 0x01        # sock-reg READ opcode
+    jal ra, rv_spi_xfer
+    addi a0, zero, 0x02
+    jal ra, rv_spi_xfer
+    addi a0, zero, 0x0C
+    jal ra, rv_spi_xfer
+    addi a0, zero, 0           # dummy
+    jal ra, rv_spi_xfer
+    addi a0, zero, 0xFF
+    jal ra, rv_spi_xfer
+    mv s3, a0                 # TX_WR hi
+    addi a0, zero, 0xFF
+    jal ra, rv_spi_xfer
+    mv s4, a0                 # TX_WR lo
+    jal ra, rv_spi_cs_hi
+    jal ra, rv_spi_cs_lo      # TX data OP_TX at TX_WR
     addi a0, zero, 0x22
     jal ra, rv_spi_xfer
-    addi a0, zero, 0
+    mv a0, s3
     jal ra, rv_spi_xfer
-    addi a0, zero, 0
+    mv a0, s4
     jal ra, rv_spi_xfer
     addi a0, zero, 0           # dummy
     jal ra, rv_spi_xfer
@@ -351,9 +369,11 @@ rv_ms_loop:
     j rv_ms_loop
 rv_ms_txwr:
     jal ra, rv_spi_cs_hi
-    # TX_WR hi+lo in ONE CS frame (auto-increment 0x020C->0x020D).
-    # Split hi/lo frames risk a stale-echo header on the 2nd frame.
-    jal ra, rv_spi_cs_lo      # TX_WR 0x020C
+    add s4, s4, s2            # TX_WR += len (carry into hi)
+    sltu t0, s4, s2
+    add s3, s3, t0
+    # write TX_WR hi+lo in ONE CS frame (0x020C auto-incr -> 0x020D).
+    jal ra, rv_spi_cs_lo
     addi a0, zero, 0x21
     jal ra, rv_spi_xfer
     addi a0, zero, 0x02
@@ -362,9 +382,9 @@ rv_ms_txwr:
     jal ra, rv_spi_xfer
     addi a0, zero, 0           # dummy
     jal ra, rv_spi_xfer
-    srli a0, s2, 8             # hi DIRECT from s-reg (t-regs die in jal)
+    mv a0, s3
     jal ra, rv_spi_xfer
-    andi a0, s2, 0xFF          # lo DIRECT from s-reg (auto-incr -> 0x020D)
+    andi a0, s4, 0xFF
     jal ra, rv_spi_xfer
     jal ra, rv_spi_cs_hi
     jal ra, rv_spi_cs_lo          # Sn_CR = SEND

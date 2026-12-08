@@ -350,6 +350,12 @@ typedef struct {
 
 extern cyw43_state_t cyw43;
 
+/* Fake offline DNS: build an A/AAAA reply for a DNS query Ethernet frame.
+ * Returns the reply frame length, or 0 when the frame is not a query we
+ * serve. Pure (no state) so tests can drive it directly. */
+int cyw43_build_dns_reply(const uint8_t *eth, int eth_len,
+                         uint8_t *out, int out_max);
+
 /* Initialize CYW43 emulation */
 void cyw43_init(void);
 

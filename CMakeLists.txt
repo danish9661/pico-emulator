@@ -8,6 +8,15 @@ project(Pico-emu
 # C Standard
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)
+
+# Default to an optimized build: a bare `cmake -S . -B build` used to
+# configure with no build type (-O0), which made instruction-bound guests
+# (WiFi join, W6300 QSPI DHCP) look "stalled" while they were merely
+# ~5-10x slower. build.sh already passes Release; this makes the direct
+# CMake path match it. `-DCMAKE_BUILD_TYPE=Debug` still works.
+if(NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wall -Wextra -pedantic -g -Wno-stringop-overflow")
 
 # ========================================================================

@@ -352,51 +352,59 @@ mov r0, r3
 pop {r1-r3,pc}
 
 /* ---------- macraw_send: r0=buf r1=len_lo r2=len_hi ----------
- * Copies r1+r2*256 bytes to TX buf (QSPI OP_TX from addr 0), sets
- * TX_WR=len, issues SEND. Small loop, small pool. */
+ * TX ring is HOST-managed (W5500/W6300 datasheet + ioLibrary): read
+ * Sn_TX_WR, write the frame at THAT address, then Sn_TX_WR += len and
+ * issue SEND. The old code wrote at address 0 and set TX_WR=len, so
+ * every frame after the first saw TX_RD==TX_WR (0-byte SEND, dropped):
+ * the DHCP REQUEST never left the chip. r7/r3 keep TX_WR hi/lo,
+ * r5/r6 keep len lo/hi, r2 is the copy counter. */
 .thumb_func
 macraw_send:
 push {r4-r7,lr}
 mov r4, r0                /* buf */
 mov r5, r1                /* len lo */
 mov r6, r2                /* len hi */
+/* read Sn_TX_WR -> r7=hi r3=lo (OP_REGR: socket-reg READ) */
+bl spi_cs_lo
+movs r0, #OP_REGR; bl spi_xfer_drain
+movs r0, #2; bl spi_xfer_drain
+movs r0, #0x0C; bl spi_xfer_drain
+movs r0, #0; bl spi_xfer_drain
+movs r0, #0xFF; bl spi_xfer
+mov r7, r0                /* TX_WR hi */
+movs r0, #0xFF; bl spi_xfer
+mov r3, r0                /* TX_WR lo */
+bl spi_cs_hi
+/* TX data frame: OP_TX at the TX_WR address, then the payload. */
 bl spi_cs_lo
 movs r0, #OP_TX; bl spi_xfer_drain
+mov r0, r7; bl spi_xfer_drain
+mov r0, r3; bl spi_xfer_drain
 movs r0, #0; bl spi_xfer_drain
-movs r0, #0; bl spi_xfer_drain
-movs r0, #0; bl spi_xfer_drain
-/* Total = hi<<8|lo in r4 (v6m-safe lsls+adds); single down-counter in
- * r6. The old dual-counter loop never decremented hi and exited when
- * i-lo exceeded len-lo — copying 87B of a 342B frame. r5/r6 keep
- * len-lo/hi for the TX_WR writes below. */
-mov r7, r4                /* cursor = buf */
-lsls r4, r2, #8           /* hi<<8 (r2 = len-hi, still intact) */
-adds r4, r4, r1           /* total = hi<<8|lo */
-mov r6, r4                /* remaining */
+/* remaining = len_hi<<8|len_lo (v6m-safe lsls+adds) */
+lsls r2, r6, #8
+adds r2, r2, r5
 txloop:
-cmp r6, #0
+cmp r2, #0
 beq txdone
-ldrb r0, [r7]
+ldrb r0, [r4]
 bl spi_xfer_drain         /* TX echoes fill RX FIFO: drain (MISO unneeded) */
-adds r7, #1
-subs r6, #1
+adds r4, #1
+subs r2, #1
 b txloop
 txdone:
 bl spi_cs_hi
-/* TX_WR = len BE (two single-byte reg writes; TX_WR0 is the HIGH byte).
- * SINGLE CS FRAME for both bytes: the W5500 TX_WR is a 16-bit pointer
- * and the model latches each byte write independently — but splitting
- * hi/lo across two CS frames lets a stale-data echo from the first
- * frame's data phase bleed into the second frame's header on the
- * 8-deep PL022 FIFO if any drain is missed. One frame = one addr
- * phase (VDM auto-increment 0x24->0x25), two data bytes, no gap. */
+/* Sn_TX_WR += len (carry from the low byte) and write hi:lo back in
+ * ONE CS frame (VDM auto-increment 0x020C->0x020D). */
+adds r3, r3, r5
+adcs r7, r6
 bl spi_cs_lo
 movs r0, #OP_REG; bl spi_xfer_drain
 movs r0, #2; bl spi_xfer_drain
 movs r0, #0x0C; bl spi_xfer_drain
 movs r0, #0; bl spi_xfer_drain
-mov r0, r2; bl spi_xfer_drain        /* hi byte -> 0x020C */
-mov r0, r5; bl spi_xfer_drain        /* lo -> 0x020D */
+mov r0, r7; bl spi_xfer_drain        /* hi byte -> 0x020C */
+mov r0, r3; bl spi_xfer_drain        /* lo -> 0x020D */
 bl spi_cs_hi
 /* Sn_CR = SEND (SEND_OK observed via Sn_IR poll; data-phase MISO
  * unneeded — drain to keep the RX FIFO aligned). */
