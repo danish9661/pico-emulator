@@ -336,6 +336,13 @@ static const uint8_t escan_rsn_ie[22] = {
     0x00, 0x0F, 0xAC, 0x04, 0x01, 0x00, 0x00, 0x0F, 0xAC, 0x02,
     0x00, 0x00
 };
+/* WPA3-SAE variant: same RSN IE with AKM suite type 8 (SAE) instead of
+ * 2 (PSK) at byte 19. */
+static const uint8_t escan_rsn_sae_ie[22] = {
+    0x30, 0x14, 0x01, 0x00, 0x00, 0x0F, 0xAC, 0x04, 0x01, 0x00,
+    0x00, 0x0F, 0xAC, 0x04, 0x01, 0x00, 0x00, 0x0F, 0xAC, 0x08,
+    0x00, 0x00
+};
 
 /* Queue one escan PARTIAL result event + parsing matches the driver's
  * bss overlay (ev->u.scan_result aliases the blob: bssid@[20],
@@ -371,6 +378,7 @@ static void cyw43_queue_escan_result(const cyw43_scan_result_t *r) {
      * via struct: rateset_count@52, chanspec@72, rssi@78, ie_offset@116,
      * ie_length@120, total 128 bytes). */
     int secured = (r->auth_mode != 0);
+    const uint8_t *rsn_ie = (r->auth_mode == 4) ? escan_rsn_sae_ie : escan_rsn_ie;
     int ie_len = secured ? (int)sizeof(escan_rsn_ie) : 0;
     frame[off++] = (140 + ie_len) & 0xFF; frame[off++] = 0; frame[off++] = 0; frame[off++] = 0;  /* buflen */
     frame[off++] = 107; frame[off++] = 0; frame[off++] = 0; frame[off++] = 0;         /* version */
@@ -414,7 +422,7 @@ static void cyw43_queue_escan_result(const cyw43_scan_result_t *r) {
     frame[off++] = 0; frame[off++] = 0;            /* SNR@124 */
     frame[off++] = 0; frame[off++] = 0;            /* pad -> bss end@128 */
     if (ie_len) {
-        memcpy(frame + off, escan_rsn_ie, sizeof(escan_rsn_ie));
+        memcpy(frame + off, rsn_ie, sizeof(rsn_ie));
         off += sizeof(escan_rsn_ie);
     }
     uint16_t ev_len = (uint16_t)(off - len_offset - 2);
@@ -433,9 +441,20 @@ static void cyw43_queue_escan_result(const cyw43_scan_result_t *r) {
 }
 
 /* Answer an escan request with the fake AP list + completion. */
-static void cyw43_send_scan_results(void) {
-    for (int i = 0; i < cyw43.scan_count; i++)
-        cyw43_queue_escan_result(&cyw43.scan_results[i]);
+static void cyw43_send_scan_results_filtered(const char *ssid_filter,
+                                             const uint8_t *channels, int nch) {
+    for (int i = 0; i < cyw43.scan_count; i++) {
+        const cyw43_scan_result_t *r = &cyw43.scan_results[i];
+        if (ssid_filter && ssid_filter[0] &&
+            strcmp(r->ssid, ssid_filter) != 0) continue;
+        if (channels && nch > 0) {
+            int ok = 0;
+            for (int c = 0; c < nch; c++)
+                if (channels[c] == r->channel) ok = 1;
+            if (!ok) continue;
+        }
+        cyw43_queue_escan_result(r);
+    }
     cyw43_queue_event(CYW43_EV_ESCAN_RESULT, CYW43_STATUS_SUCCESS, 0, 0);
 }
 
@@ -673,6 +692,78 @@ void cyw43_vnet_attach(void) {
  * IOCTL Handler
  * ======================================================================== */
 
+/* Pure payload parsers for the iovar SETs below (unit-tested). */
+
+/* "join" iovar value (cyw43_ll_wifi_join with a BSSID): [le32 ssid_len]
+ * [ssid 32][scan_type+pad][nprobes/active/passive/home 4x le32]
+ * [bssid 6][pad 2][le32 chanspec_num][le16 chanspec ...]. Returns 1 on a
+ * well-formed value. channel_out is -1 when no chanspec was given. */
+int cyw43_parse_join_payload(const uint8_t *v, int vlen,
+                             char *ssid_out, int ssid_max,
+                             uint8_t bssid_out[6], int *channel_out) {
+    if (!v || vlen < 62 || !ssid_out || ssid_max < 2) return 0;
+    uint32_t slen = v[0] | ((uint32_t)v[1] << 8) | ((uint32_t)v[2] << 16) |
+                    ((uint32_t)v[3] << 24);
+    if (slen == 0 || slen >= 32 || slen >= (uint32_t)ssid_max) return 0;
+    memcpy(ssid_out, v + 4, slen);
+    ssid_out[slen] = '\0';
+    if (bssid_out) memcpy(bssid_out, v + 56, 6);
+    if (channel_out) {
+        *channel_out = -1;
+        if (vlen >= 70) {
+            uint32_t nch = v[64] | ((uint32_t)v[65] << 8) |
+                           ((uint32_t)v[66] << 16) | ((uint32_t)v[67] << 24);
+            if (nch > 0) {
+                int cs = v[68] | (v[69] << 8);
+                *channel_out = cs & 0xFF;
+            }
+        }
+    }
+    return 1;
+}
+
+/* "sae_password" iovar value: [le16 key_len][key...]. Returns the key
+ * length copied, or -1. */
+int cyw43_parse_sae_payload(const uint8_t *v, int vlen,
+                            uint8_t *key_out, int key_max) {
+    if (!v || vlen < 2 || !key_out || key_max <= 0) return -1;
+    int kl = v[0] | (v[1] << 8);
+    if (kl < 0 || kl > key_max || kl > vlen - 2) return -1;
+    memcpy(key_out, v + 2, (size_t)kl);
+    return kl;
+}
+
+/* "escan" iovar value (cyw43_wifi_scan_options_t): version/action pad,
+ * le32 ssid_len@8, ssid@12, bssid@44, type bytes, 4x le32 timers,
+ * le32 channel_num@68, le16 channel_list@72. Empty filter = all APs.
+ * Returns 1 when the value is long enough to parse. */
+int cyw43_parse_scan_filter(const uint8_t *v, int vlen,
+                            char *ssid_out, int ssid_max,
+                            uint8_t *channels, int ch_max, int *nch_out) {
+    if (!v || !ssid_out || ssid_max < 2 || !nch_out) return 0;
+    ssid_out[0] = '\0';
+    *nch_out = 0;
+    if (vlen < 72) return 0;
+    uint32_t slen = v[8] | ((uint32_t)v[9] << 8) | ((uint32_t)v[10] << 16) |
+                    ((uint32_t)v[11] << 24);
+    if (slen > 0) {
+        if (slen >= 32 || slen >= (uint32_t)ssid_max) return 0;
+        memcpy(ssid_out, v + 12, slen);
+        ssid_out[slen] = '\0';
+    }
+    uint32_t nc = v[68] | ((uint32_t)v[69] << 8) | ((uint32_t)v[70] << 16) |
+                  ((uint32_t)v[71] << 24);
+    if (nc > 0 && channels && ch_max > 0 && vlen >= 72) {
+        int cap = (vlen - 72) / 2;
+        int n = nc < (uint32_t)cap ? (int)nc : cap;
+        if (n > ch_max) n = ch_max;
+        for (int i = 0; i < n; i++)
+            channels[i] = (uint8_t)(v[72 + 2 * i] | (v[73 + 2 * i] << 8));
+        *nch_out = n;
+    }
+    return 1;
+}
+
 static void cyw43_handle_ioctl(const uint8_t *buf, int len) {
     if (len < 12 + 16) return;  /* SDPCM + CDC minimum */
 
@@ -699,8 +790,49 @@ static void cyw43_handle_ioctl(const uint8_t *buf, int len) {
         /* iovar SET: varname\0 + value. "escan" triggers scan results. */
         const char *varname = (const char *)payload;
         size_t vlen = strnlen(varname, (size_t)(payload_len > 0 ? payload_len : 0));
-        if (vlen == strlen("escan") && memcmp(varname, "escan", vlen) == 0)
-            cyw43_send_scan_results();
+        if (vlen == strlen("escan") && memcmp(varname, "escan", vlen) == 0) {
+            /* Honour the requested SSID/channel filter (0 = all). */
+            char filt_ssid[CYW43_MAX_SSID_LEN + 1];
+            uint8_t filt_ch[14];
+            int filt_nch = 0;
+            const uint8_t *v = payload + vlen + 1;
+            cyw43_parse_scan_filter(v, payload_len - (int)(vlen + 1),
+                                    filt_ssid, sizeof(filt_ssid),
+                                    filt_ch, (int)sizeof(filt_ch), &filt_nch);
+            cyw43_send_scan_results_filtered(filt_ssid, filt_ch, filt_nch);
+        }
+        /* WPA3: "sae_password" ([le16 len][key]) precedes WLC_SET_SSID in
+         * place of WSEC_PMK; store it as the join key. */
+        if (vlen == strlen("sae_password") &&
+            memcmp(varname, "sae_password", vlen) == 0) {
+            const uint8_t *v = payload + vlen + 1;
+            int kl = cyw43_parse_sae_payload(v, payload_len - (int)(vlen + 1),
+                                             cyw43.join_key,
+                                             (int)sizeof(cyw43.join_key));
+            if (kl >= 0) {
+                cyw43.join_key_len = kl;
+                cyw43.join_key_set = 1;
+            }
+        }
+        /* BSSID-directed join ("join" iovar, ll_wifi_join with bssid):
+         * same join semantics as WLC_SET_SSID, events on response pop. */
+        if (vlen == strlen("join") && memcmp(varname, "join", vlen) == 0) {
+            const uint8_t *v = payload + vlen + 1;
+            char jssid[CYW43_MAX_SSID_LEN + 1];
+            uint8_t jbssid[6];
+            int jch = -1;
+            if (cyw43_parse_join_payload(v, payload_len - (int)(vlen + 1),
+                                         jssid, sizeof(jssid), jbssid, &jch)) {
+                snprintf(cyw43.connected_ssid, sizeof(cyw43.connected_ssid),
+                         "%s", jssid);
+                cyw43_queue_ioctl_response(cmd, ioctl_id, NULL, 0, 0);
+                cyw43.connect_pending_fail =
+                    !cyw43_join_auth_check(cyw43.connected_ssid,
+                                           cyw43.join_key, cyw43.join_key_len);
+                cyw43.connect_pending_id = (int)ioctl_id;
+                return;
+            }
+        }
         /* AP bringup: bsscfg:ssid (ifidx, ssid_len, ssid) records the
          * beacon; bss (ifidx, up) raises/lowers the soft-AP. */
         if (vlen == strlen("bsscfg:ssid") && memcmp(varname, "bsscfg:ssid", vlen) == 0 &&
@@ -831,6 +963,21 @@ static void cyw43_handle_ioctl(const uint8_t *buf, int len) {
                 fprintf(stderr, "[CYW43] WSEC_PMK %d bytes\n", kl);
         }
         cyw43_queue_ioctl_response(cmd, ioctl_id, NULL, 0, 0);
+        return;
+    }
+
+    case WLC_DISASSOC: {
+        /* Disconnect: success response first, then DISASSOC + LINK-down
+         * events in the same RX queue order (driver maps them to
+         * set_link_down + join_state=0). Wifi state resets to OFF;
+         * the stored PMK/SAE key survives for a later rejoin. */
+        cyw43_queue_ioctl_response(cmd, ioctl_id, NULL, 0, 0);
+        cyw43_queue_event(CYW43_EV_DISASSOC, CYW43_STATUS_SUCCESS, 0, 0);
+        cyw43_queue_event(CYW43_EV_LINK, CYW43_STATUS_SUCCESS, 0, 0);
+        cyw43.wifi_state = CYW43_WIFI_OFF;
+        cyw43.connected_ssid[0] = '\0';
+        if (CYW43_DBG)
+            fprintf(stderr, "[CYW43] DISASSOC (STA)\n");
         return;
     }
 

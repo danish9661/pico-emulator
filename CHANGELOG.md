@@ -2,6 +2,24 @@
 
 ## [Unreleased]
 
+### Added - ENC28J60 Ethernet module (pico-enc board)
+
+New register-level ENC28J60 model (`src/enc28j60.c`, `-board pico-enc`):
+SPI control-register ops with ECON1.BSEL banks and MAC/MII dummy-byte
+reads, 8K packet RAM with the RX ring ([next][RSV len+status][frame]
+[CRC], even-total padding so guest read pointers land on `_next`),
+EPKTCNT/PKTDEC accounting, ERXFCON filtering, TX control byte + TSV,
+DMA copy, and the internal PHY over MII (link up, full duplex). It is a
+raw MAC, so every frame rides the same vnet/gateway bus as CYW43/
+W5500/W6300. Proven end-to-end with the real Arduino-Pico lwIP driver
+(`test-firmware/arduino/encdhcp/`, `ENC28J60lwIP`): DHCP DISCOVER ->
+OFFER -> REQUEST -> ACK, guest prints `conn=1 ip=192.168.4.2`. Sweep
+adds `ethdhcp_enc{,_pico2}.uf2` (offline marker `ETH-BEGIN-OK`). New
+unit test `test_enc28j60_spi_and_vnet` (519/519). LAN8720 stays
+unmodeled: it is a PHY-only part needing an RMII MAC the RP2040/RP2350
+silicon does not have (real Pico Ethernet boards use W5500/W6300/
+ENC28J60 or USB adapters).
+
 ### Fixed - RP2350 eth guests: SIO alias offsets (8 sweep failures)
 
 Every M33/RV32 eth sweep guest failed `ETH FAIL VERSION` while the M0+

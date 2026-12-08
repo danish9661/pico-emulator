@@ -58,6 +58,7 @@
 #include "sdd.h"
 #include "w5500.h"
 #include "w6300.h"
+#include "enc28j60.h"
 #include "devtools.h"
 
 /* ========================================================================
@@ -6732,6 +6733,67 @@ TEST(test_cyw43_ext_adv_room) {
     PASS();
 }
 
+TEST(test_cyw43_join_iovar_parsers) {
+    /* BSSID-directed join payload parser (cyw43_ll_wifi_join layout). */
+    uint8_t v[70];
+    char ssid[40];
+    uint8_t bssid[6];
+    int ch = -99;
+    memset(v, 0, sizeof(v));
+    v[0] = 11;                                  /* ssid_len */
+    memcpy(v + 4, "Pico-emuNet", 11);
+    v[56] = 0x02; v[57] = 0x11; v[58] = 0x22; v[59] = 0x33; v[60] = 0x44; v[61] = 0x01;
+    v[64] = 1;                                  /* chanspec_num */
+    v[68] = 6; v[69] = 0x10;                    /* chspec 0x1006 */
+    ASSERT_TRUE(cyw43_parse_join_payload(v, sizeof(v), ssid, sizeof(ssid),
+                                         bssid, &ch), "join payload parsed");
+    ASSERT_TRUE(!strcmp(ssid, "Pico-emuNet"), "join ssid");
+    ASSERT_EQ(0x11, bssid[1], "join bssid byte 1");
+    ASSERT_EQ(6, ch, "join channel from chanspec");
+    ASSERT_TRUE(!cyw43_parse_join_payload(v, 10, ssid, sizeof(ssid), bssid, &ch),
+                "short join payload rejected");
+
+    /* SAE password payload: [le16 len][key]. */
+    uint8_t key[64];
+    uint8_t sv[2 + 12] = {12, 0, 't','e','s','t','p','a','s','s','w','o','r','d'};
+    int kl = cyw43_parse_sae_payload(sv, sizeof(sv), key, sizeof(key));
+    ASSERT_EQ(12, kl, "sae key length");
+    ASSERT_TRUE(!memcmp(key, "testpassword", 12), "sae key bytes");
+    ASSERT_EQ(-1, cyw43_parse_sae_payload(sv, 5, key, sizeof(key)),
+              "truncated sae payload rejected");
+
+    /* Escan filter: SSID target + channel list. */
+    uint8_t ev[80];
+    char fssid[40];
+    uint8_t fch[4];
+    int fnch = -1;
+    memset(ev, 0, sizeof(ev));
+    ev[8] = 11;
+    memcpy(ev + 12, "Pico-emuNet", 11);
+    ev[68] = 2;                                 /* channel_num */
+    ev[72] = 6; ev[74] = 11;
+    ASSERT_TRUE(cyw43_parse_scan_filter(ev, sizeof(ev), fssid, sizeof(fssid),
+                                        fch, sizeof(fch), &fnch), "escan parsed");
+    ASSERT_TRUE(!strcmp(fssid, "Pico-emuNet"), "escan ssid filter");
+    ASSERT_EQ(2, fnch, "escan channel count");
+    ASSERT_EQ(6, fch[0], "escan channel 0");
+    ASSERT_EQ(11, fch[1], "escan channel 1");
+    memset(ev, 0, sizeof(ev));
+    ASSERT_TRUE(cyw43_parse_scan_filter(ev, sizeof(ev), fssid, sizeof(fssid),
+                                        fch, sizeof(fch), &fnch), "escan empty ok");
+    ASSERT_EQ(0, fssid[0], "escan no ssid filter");
+    ASSERT_EQ(0, fnch, "escan no channel filter");
+
+    /* WPA3 (auth 4) join auth uses the same passphrase check. */
+    cyw43_init();
+    cyw43_add_scan_result_ex("Net3", -40, 6, 4, "saepass");
+    ASSERT_TRUE(cyw43_join_auth_check("Net3", (const uint8_t *)"saepass", 7),
+                "SAE correct key accepted");
+    ASSERT_TRUE(!cyw43_join_auth_check("Net3", (const uint8_t *)"nope", 4),
+                "SAE wrong key rejected");
+    PASS();
+}
+
 TEST(test_gatt_fc01_bdaddr_sync) {
     /* FC01 Set_BD_ADDR adopts the guest address as BT identity (WiFi MAC
      * untouched); Read_BD_ADDR + ADV then carry it. */
@@ -7732,6 +7794,139 @@ TEST(test_w6300_connect6_esr) {
     ASSERT_EQ(W6300_ESR_TCPM | W6300_ESR_TCPOP,
               (int)test_w6300_reg_read(&dev, 1, W6300_Sn_ESR),
               "ESR should be TCPM|TCPOP for LLA remote");
+    PASS();
+}
+
+/* ---- ENC28J60 SPI-level tests -------------------------------------- */
+
+static void enc_txf(enc28j60_t *d, const uint8_t *bytes, int n, uint8_t *resp) {
+    enc28j60_spi_cs(d, 1);
+    for (int i = 0; i < n; i++) {
+        uint8_t r = enc28j60_spi_xfer(d, bytes[i]);
+        if (resp) resp[i] = r;
+    }
+    enc28j60_spi_cs(d, 0);
+}
+static void enc_wreg(enc28j60_t *d, int addr, uint8_t v) {
+    uint8_t b[2] = { (uint8_t)(0x40 | (addr & 0x1F)), v };
+    enc_txf(d, b, 2, NULL);
+}
+static uint8_t enc_rreg(enc28j60_t *d, int addr) {
+    int bank = d->econ1 & 0x03;
+    int dummy = (bank == 2 && addr < 0x1B) ||
+                (bank == 3 && (addr <= 0x05 || addr == 0x0A));
+    uint8_t b[3] = { (uint8_t)(addr & 0x1F), 0, 0 };
+    uint8_t r[3];
+    enc_txf(d, b, 3, r);
+    return dummy ? r[2] : r[1];
+}
+static void enc_bank(enc28j60_t *d, int bank) {
+    enc_wreg(d, 0x1F, (uint8_t)((d->econ1 & 0xFC) | (bank & 0x03)));
+}
+static void enc_wreg16(enc28j60_t *d, int addr_lo, uint16_t v) {
+    enc_wreg(d, addr_lo, (uint8_t)(v & 0xFF));
+    enc_wreg(d, addr_lo + 1, (uint8_t)(v >> 8));
+}
+
+TEST(test_enc28j60_spi_and_vnet) {
+    gpio_init();
+    vnet_init();
+    int obs = vnet_register_port("test-observer", VNET_PORT_CUSTOM,
+                                 (const uint8_t *)"\x02\x00\x00\x00\x00\x99",
+                                 test_vnet_rx_callback, NULL);
+    ASSERT_TRUE(obs >= 0, "observer port registered");
+    enc28j60_board_attach(0);
+    enc28j60_t *d = enc28j60_board_dev();
+    ASSERT_TRUE(d != NULL, "board dev present");
+
+    /* SRC (0xFF) soft-resets: ECON1/ECOM2 back to POR, CLKRDY up. */
+    { uint8_t b[1] = {0xFF}; enc_txf(d, b, 1, NULL); }
+    ASSERT_EQ(0, d->econ1, "SRC clears ECON1");
+    ASSERT_EQ(0x01, enc_rreg(d, 0x1D), "ESTAT CLKRDY after SRC");
+
+    /* AUTOINC on (ECON2 BFS-style write), RX ring 0x0000-0x0FFF. */
+    enc_wreg(d, 0x1E, 0x80);                    /* ECON2 AUTOINC */
+    enc_bank(d, 0);
+    enc_wreg16(d, 0x08, 0x0000);                /* ERXST */
+    enc_wreg16(d, 0x0A, 0x0FFF);                /* ERXND */
+    enc_wreg16(d, 0x0E, 0x0000);                /* ERXWRPT */
+    /* Bank 3 EREVID reads back rev 7 (no dummy byte on this reg). */
+    enc_bank(d, 3);
+    ASSERT_EQ(0x02, enc_rreg(d, 0x12), "EREVID rev");
+    /* MACON1 (bank2, dummy-byte read): MARXEN|TXPAUS|RXPAUS. */
+    enc_bank(d, 2);
+    enc_wreg(d, 0x00, 0x0D);
+    ASSERT_EQ(0x0D, enc_rreg(d, 0x00), "MACON1 dummy-read value");
+    /* RXEN on ECON1 (bank bits preserved). */
+    { uint8_t b[2] = { (uint8_t)(0x80 | 0x1F), 0x04 };
+      enc_txf(d, b, 2, NULL); }                 /* BFS ECON1.RXEN */
+
+    /* Inject a broadcast frame through vnet -> RX ring. */
+    uint8_t frame[60];
+    memset(frame, 0xEE, sizeof(frame));
+    memset(frame, 0xFF, 6);
+    memcpy(frame + 6, "\x02\xAA\xBB\xCC\xDD\xEE", 6);
+    frame[12] = 0x08; frame[13] = 0x00;
+    vnet_tx_frame(obs, frame, sizeof(frame));
+
+    enc_bank(d, 1);
+    ASSERT_EQ(1, enc_rreg(d, 0x19), "EPKTCNT after RX");
+    ASSERT_TRUE((d->eir & 0x40) != 0, "PKTIF set");
+
+    /* Read it back: ERDPT=ERXST, RBM header+frame. */
+    enc_bank(d, 0);
+    enc_wreg16(d, 0x00, 0x0000);                /* ERDPT */
+    uint8_t hdr[6 + 60 + 4];
+    { uint8_t op = 0x3A;
+      enc28j60_spi_cs(d, 1);
+      ASSERT_EQ(0xFF, enc28j60_spi_xfer(d, op), "RBM opcode phase");
+      for (size_t i = 0; i < sizeof(hdr); i++)
+          hdr[i] = enc28j60_spi_xfer(d, 0x00);
+      enc28j60_spi_cs(d, 0); }
+    int nxt = hdr[0] | (hdr[1] << 8);
+    int rlen = hdr[2] | (hdr[3] << 8);
+    ASSERT_EQ(70, nxt, "next ptr = 6 hdr + 64 len (even total, no pad)");
+    ASSERT_EQ(64, rlen, "RSV byte count includes CRC");
+    ASSERT_EQ(0x80, hdr[4], "RSV_RXOK");
+    ASSERT_EQ(0x02, hdr[5], "RSV broadcast");
+    ASSERT_TRUE(!memcmp(hdr + 6, frame, 60), "frame payload matches");
+
+    /* PKTDEC frees the packet. */
+    { uint8_t b[2] = { (uint8_t)(0x80 | 0x1E), 0x40 };
+      enc_txf(d, b, 2, NULL); }                 /* BFS ECON2.PKTDEC */
+    enc_bank(d, 1);
+    ASSERT_EQ(0, enc_rreg(d, 0x19), "EPKTCNT after PKTDEC");
+
+    /* TX: control byte + frame at 0x1200, TXRTS -> observer sees it. */
+    enc_bank(d, 0);
+    enc_wreg16(d, 0x04, 0x1200);                /* ETXST */
+    enc_wreg16(d, 0x02, 0x1200);                /* EWRPT */
+    uint8_t txf[61];
+    txf[0] = 0x00;
+    memcpy(txf + 1, frame, 60);
+    { uint8_t op = 0x7A;
+      enc28j60_spi_cs(d, 1);
+      enc28j60_spi_xfer(d, op);
+      for (size_t i = 0; i < sizeof(txf); i++) enc28j60_spi_xfer(d, txf[i]);
+      enc28j60_spi_cs(d, 0); }
+    enc_wreg16(d, 0x06, 0x1200 + 60);           /* ETXND */
+    test_vnet_rx_len = 0;
+    { uint8_t b[2] = { (uint8_t)(0x80 | 0x1F), 0x08 };
+      enc_txf(d, b, 2, NULL); }                 /* BFS ECON1.TXRTS */
+    ASSERT_EQ(60, test_vnet_rx_len, "observer received TX frame");
+    ASSERT_TRUE(!memcmp(test_vnet_rx_buf, frame, 60), "TX frame bytes match");
+    ASSERT_TRUE((d->eir & 0x08) != 0, "TXIF set after TX");
+    ASSERT_TRUE((d->econ1 & 0x08) == 0, "TXRTS self-cleared");
+
+    /* PHY read: PHSTAT2 (0x11) link up + full duplex via MII. */
+    enc_bank(d, 2);
+    enc_wreg(d, 0x14, 0x11);                    /* MIREGADR */
+    enc_wreg(d, 0x12, 0x01);                    /* MICMD.MIIRD */
+    ASSERT_EQ(0x00, enc_rreg(d, 0x18), "MIRDL (PHSTAT2 low)");
+    ASSERT_EQ(0x06, enc_rreg(d, 0x19), "MIRDH (LSTAT|DPXSTAT)");
+
+    enc28j60_board_detach();
+    vnet_cleanup();
     PASS();
 }
 
@@ -10880,6 +11075,7 @@ int main(void) {
     RUN_TEST(test_cyw43_wifi_join_auth);
     RUN_TEST(test_gatt_uuid128);
     RUN_TEST(test_cyw43_ext_adv_room);
+    RUN_TEST(test_cyw43_join_iovar_parsers);
     RUN_TEST(test_gatt_fc01_bdaddr_sync);
     END_CATEGORY("BT GATT Responder");
 
@@ -10928,6 +11124,7 @@ int main(void) {
     RUN_TEST(test_w6300_ipraw_send_needs_privilege);
     RUN_TEST(test_w6300_open_seeds_retry_and_clears_esr);
     RUN_TEST(test_w6300_connect6_esr);
+    RUN_TEST(test_enc28j60_spi_and_vnet);
     RUN_TEST(test_w6300_dual_connect_selects_family);
     RUN_TEST(test_w6300_dual_udp_send_upgrades_fd);
     RUN_TEST(test_w6300_synsent_retry_timeout);

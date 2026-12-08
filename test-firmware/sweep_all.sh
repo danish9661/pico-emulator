@@ -123,6 +123,10 @@ run_eth eth_dhcp6300_rv32.uf2 "ETH MACRAW-OK" 3000000 pico-w6300 rv32
 # guest ETH-TICK conn=1 ip=192.168.4.2.
 run_eth ethdhcp6300_arduino.uf2 "ETH-BEGIN-OK" 150000000 pico-w6300 none
 run_eth ethdhcp6300_arduino_pico2.uf2 "ETH-BEGIN-OK" 150000000 pico-w6300-2 none
+# pico-enc (ENC28J60 module) Arduino DHCP guest: ETH-BEGIN-OK is the
+# offline marker; full DORA via dhcp_peer_test.py gives conn=1 ip=.2.
+run_eth ethdhcp_enc.uf2 "ETH-BEGIN-OK" 150000000 pico-enc none
+run_eth ethdhcp_enc_pico2.uf2 "ETH-BEGIN-OK" 150000000 pico-enc none
 # pico-eth HTTP guests (M0+/M33/RV32): full DORA+HTTP is covered by
 # test-firmware/http_peer_test.py (needs a live peer); the sweep asserts
 # the pre-DORA markers the same way.

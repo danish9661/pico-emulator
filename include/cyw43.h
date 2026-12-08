@@ -384,6 +384,15 @@ void cyw43_add_scan_result_ex(const char *ssid, int rssi, int channel,
 /* Can a join to ssid with this key succeed? Open/unknown APs: yes.
  * Secured known AP: the key must match its configured passphrase. */
 int cyw43_join_auth_check(const char *ssid, const uint8_t *key, int key_len);
+/* Pure iovar payload parsers (BSSID join, SAE password, escan filter). */
+int cyw43_parse_join_payload(const uint8_t *v, int vlen,
+                             char *ssid_out, int ssid_max,
+                             uint8_t bssid_out[6], int *channel_out);
+int cyw43_parse_sae_payload(const uint8_t *v, int vlen,
+                            uint8_t *key_out, int key_max);
+int cyw43_parse_scan_filter(const uint8_t *v, int vlen,
+                            char *ssid_out, int ssid_max,
+                            uint8_t *channels, int ch_max, int *nch_out);
 
 /* GATT guest-DB bridge, 128-bit UUID variant (zeros = 16-bit row). */
 int bt_gatt_register_attr128(uint16_t handle, const uint8_t uuid128[16],

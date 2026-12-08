@@ -64,6 +64,7 @@ typedef enum { ARCH_M0PLUS, ARCH_RV32, ARCH_M33 } arch_t;
 #include "sdd.h"
 #include "w5500.h"
 #include "w6300.h"
+#include "enc28j60.h"
 
 
 int any_core_running(void);
@@ -322,6 +323,7 @@ static void reboot_from_watchdog(const char *tap_name,
      * re-attaches explicitly below (explicit flags win on conflict). */
     w5500_board_reattach();
     w6300_board_reattach();
+    enc28j60_board_reattach();
     attach_spi_devices(sdcard, sdcard_path, sdcard_spi, emmc_dev, emmc_path, emmc_spi);
 
     /* dual_core_init resets num_active_cores to 1 and clears Core 1 bootrom
@@ -356,6 +358,7 @@ static void ff_host_poll(void) {
     if (ff_w5500_live && ff_w5500_dev) w5500_poll(ff_w5500_dev);
     if (ff_w6300_dev) w6300_poll(ff_w6300_dev);
     w5500_board_poll();  /* no-op unless -board pico-eth */
+    enc28j60_board_poll();  /* no-op unless -board pico-enc */
     w6300_board_poll();  /* no-op unless -board pico-w6300 */
     /* MicroPython REPL input must also drain during WFE fast-forward:
      * b.active(True) ends in mp_event_wait_indefinite (WFE loop) and
@@ -447,6 +450,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "                              RP2350 SPI bases routed on M33/RV32\n");
         fprintf(stderr, "  -board pico-w6300           WIZnet W6300-EVB-Pico (RP2040): W6300 QSPI-single on SPI0\n");
         fprintf(stderr, "  -board pico-w6300-2         WIZnet W6300-EVB-Pico2 (RP2350): same W6300\n");
+        fprintf(stderr, "  -board pico-enc             ENC28J60 module: ENC28J60 on SPI0 (CS17/INT21)\n");
         fprintf(stderr, "                              wiring (SCLK17/IO0=18/IO1=19, CSn=GPIO16,\n");
         fprintf(stderr, "                              RSTn=GPIO22, INTn=GPIO15); RP2350 SPI bases routed\n");
         fprintf(stderr, "  -board-spi <0|1>            SPI bus for the board (default: 0)\n");
@@ -542,6 +546,7 @@ int main(int argc, char **argv) {
     int w6300_live = 0;
     int board_eth = 0;        /* -board pico-eth requested */
     int board_w6300 = 0;      /* -board pico-w6300 requested */
+    int board_enc = 0;        /* -board pico-enc requested */
     int board_eth_spi = 0;    /* SPI bus for the eth boards */
     int board_eth_live = 0;   /* live host sockets for the w5500 board */
     int board_w6300_live = 0; /* live host sockets for the w6300 board */
@@ -741,8 +746,10 @@ int main(int argc, char **argv) {
                 } else if (strcmp(argv[i], "pico-w6300") == 0 ||
                            strcmp(argv[i], "pico-w6300-2") == 0) {
                     board_w6300 = 1;
+                } else if (strcmp(argv[i], "pico-enc") == 0) {
+                    board_enc = 1;
                 } else {
-                    fprintf(stderr, "[Error] Unknown board: %s (use pico-eth|pico-eth2|pico-w6300|pico-w6300-2)\n", argv[i]);
+                    fprintf(stderr, "[Error] Unknown board: %s (use pico-eth|pico-eth2|pico-w6300|pico-w6300-2|pico-enc)\n", argv[i]);
                     return EXIT_FAILURE;
                 }
             } else {
@@ -1194,6 +1201,14 @@ skip_fuse:
                 (board_w6300_live || w6300_live) ? " (live)" : " (stub)");
     }
 
+    /* pico-enc board (ENC28J60 module): raw MAC over SPI0, CS17/INT21,
+     * same vnet/gateway uplink as the other boards. */
+    if (board_enc) {
+        enc28j60_board_attach(board_eth_spi);
+        fprintf(stderr, "[Init] pico-enc board on SPI%d (ENC28J60)\n",
+                board_eth_spi);
+    }
+
     /* Software-Defined Devices: second pass to create from -sdd arguments */
     sdd_init();
     for (int i = 2; i < argc; i++) {
@@ -1213,6 +1228,9 @@ skip_fuse:
     if (w6300_board_enabled() &&
         spi_state[w6300_board_spi()].device.xfer == NULL)
         w6300_board_reattach();
+    if (enc28j60_board_enabled() &&
+        spi_state[enc28j60_board_dev()->board_spi].device.xfer == NULL)
+        enc28j60_board_reattach();
 
     /* SD card initialization */
     if (sdcard_path) {
@@ -1517,6 +1535,7 @@ skip_fuse:
                 if (w5500_live) w5500_poll(&w5500_dev);
                 if (w6300_live) w6300_poll(&w6300_dev);
                 w5500_board_poll();  /* no-op unless -board pico-eth */
+    enc28j60_board_poll();  /* no-op unless -board pico-enc */
                 w6300_board_poll();  /* no-op unless -board pico-w6300 */
             }
 
@@ -1580,6 +1599,7 @@ skip_fuse:
             if (w5500_live) w5500_poll(&w5500_dev);
             if (w6300_live) w6300_poll(&w6300_dev);
             w5500_board_poll();  /* no-op unless -board pico-eth */
+    enc28j60_board_poll();  /* no-op unless -board pico-enc */
             w6300_board_poll();  /* no-op unless -board pico-w6300 */
             corepool_unlock();
 
@@ -1697,6 +1717,7 @@ skip_fuse:
                 if (w5500_live) w5500_poll(&w5500_dev);
                 if (w6300_live) w6300_poll(&w6300_dev);
                 w5500_board_poll();  /* no-op unless -board pico-eth */
+    enc28j60_board_poll();  /* no-op unless -board pico-enc */
                 w6300_board_poll();  /* no-op unless -board pico-w6300 */
             }
 
@@ -1772,6 +1793,7 @@ skip_fuse:
     cyw43_tap_close();
     if (vnet_enabled) vnet_cleanup();
     w5500_board_detach();
+    enc28j60_board_detach();
     w6300_board_detach();
     sdd_cleanup();
 

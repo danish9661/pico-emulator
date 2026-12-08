@@ -63,6 +63,7 @@ set(EMU_SOURCES
     src/fuse_mount.c
     src/w5500.c
     src/w6300.c
+    src/enc28j60.c
     src/bme280.c
     src/corepool.c
     src/cyw43.c

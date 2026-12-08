@@ -22,6 +22,7 @@
 #include "emmc.h"
 #include "w5500.h"
 #include "w6300.h"
+#include "enc28j60.h"
 #include "vnet.h"
 #include "sdd.h"
 #include "devtools.h"
@@ -134,6 +135,7 @@ int picoemu_init(int arch) {
     /* A fresh init drops all boards (loadFirmware calls init per file). */
     w5500_board_detach();
     w6300_board_detach();
+    enc28j60_board_detach();
     dual_core_init();
 
     memset(&rv_cores[0], 0, sizeof(rv_cpu_state_t));
@@ -406,6 +408,7 @@ static void picoemu_watchdog_reboot(void) {
     clocks_state.wdog_ctrl &= ~(1u << 31);
     reset_runtime_peripherals();
     w5500_board_reattach();  /* spi_init cleared slots; board keeps state */
+    enc28j60_board_reattach();
     w6300_board_reattach();
     dual_core_init();
     if (current_arch == ARCH_RV32) {
@@ -554,6 +557,7 @@ int picoemu_step(int n_instructions) {
                 if (wasm_w5500_on) w5500_poll(&wasm_w5500);
                 if (wasm_w6300_on) w6300_poll(&wasm_w6300);
                 w5500_board_poll();  /* no-op unless pico-eth on */
+                enc28j60_board_poll();  /* no-op unless pico-enc on */
                 w6300_board_poll();  /* no-op unless pico-w6300 on */
                 if (fault_count > 0) fault_check(rv_cores[0].cycle_count);
                 if (script_enabled) script_poll((uint32_t)(rv_cores[0].cycle_count / (timing_config.cycles_per_us ? timing_config.cycles_per_us : 1)));
@@ -675,6 +679,7 @@ int picoemu_step(int n_instructions) {
                 if (wasm_w5500_on) w5500_poll(&wasm_w5500);
                 if (wasm_w6300_on) w6300_poll(&wasm_w6300);
                 w5500_board_poll();  /* no-op unless pico-eth on */
+                enc28j60_board_poll();  /* no-op unless pico-enc on */
                 w6300_board_poll();  /* no-op unless pico-w6300 on */
                 if (fault_count > 0) fault_check(global_cycle_count);
                 if (script_enabled) {
@@ -875,6 +880,14 @@ int picoemu_board_eth(int on, int live, int spi) {
     w5500_board_attach(spi, live);
     return 1;
 }
+/* pico-enc board (ENC28J60 module): raw MAC over SPI0, CS17/INT21. */
+int picoemu_board_enc(int on, int spi) {
+    if (!on) { enc28j60_board_detach(); return 0; }
+    if (spi < 0 || spi > 1) spi = 0;
+    if (enc28j60_board_enabled()) return 1;
+    enc28j60_board_attach(spi);
+    return 1;
+}
 /* pico-w6300 board (WIZnet W6300-EVB-Pico): QSPI-single on the same
  * PL022 path; CSn=16/RSTn=22/INTn=15. */
 int picoemu_board_eth6300(int on, int live, int spi) {
@@ -910,6 +923,9 @@ static void sdd_reattach_boards(void) {
     if (w6300_board_enabled() &&
         spi_state[w6300_board_spi()].device.xfer == NULL)
         w6300_board_reattach();
+    if (enc28j60_board_enabled() &&
+        spi_state[enc28j60_board_dev()->board_spi].device.xfer == NULL)
+        enc28j60_board_reattach();
 }
 
 /* Explicit clean slate: detaches every device (I2C + SPI) and the mirrors.

@@ -76,6 +76,7 @@
             <option value="eth_dhcp.uf2">ETH DHCP (pico-eth)</option>
             <option value="eth_dhcp6300.uf2">ETH DHCP (pico-w6300)</option>
             <option value="ethdhcp6300_arduino.uf2">ETH DHCP Arduino (pico-w6300)</option>
+            <option value="ethdhcp_enc.uf2">ETH DHCP Arduino (pico-enc ENC28J60)</option>
             <option value="eth_http.uf2">ETH HTTP (pico-eth)</option>
             <option value="eth_http6300.uf2">ETH HTTP (pico-w6300)</option>
             <option value="ble_adv.uf2">BLE advertise M0+ (CYW43)</option>
@@ -110,6 +111,7 @@
             <option value="eth_dhcp_pico2.uf2">ETH DHCP M33 (pico-eth2)</option>
             <option value="eth_dhcp6300_pico2.uf2">ETH DHCP M33 (pico-w6300-2)</option>
             <option value="ethdhcp6300_arduino_pico2.uf2">ETH DHCP Arduino M33 (pico-w6300-2)</option>
+            <option value="ethdhcp_enc_pico2.uf2">ETH DHCP Arduino M33 (pico-enc)</option>
             <option value="eth_http_pico2.uf2">ETH HTTP M33 (pico-eth2)</option>
             <option value="eth_http6300_pico2.uf2">ETH HTTP M33 (pico-w6300-2)</option>
             <option value="ble_adv_pico2.uf2">BLE advertise M33 (CYW43)</option>
@@ -199,7 +201,7 @@
         <span id="ble-status">off</span>
       </div>
       <div style="margin-top:8px">
-        <label>Board <select id="board-select"><option value="">none</option><option value="pico-eth">pico-eth (W5500-EVB-Pico)</option><option value="pico-eth2">pico-eth2 (W5500-EVB-Pico2)</option><option value="pico-w6300">pico-w6300 (W6300-EVB-Pico)</option><option value="pico-w6300-2">pico-w6300-2 (W6300-EVB-Pico2)</option></select></label>
+        <label>Board <select id="board-select"><option value="">none</option><option value="pico-eth">pico-eth (W5500-EVB-Pico)</option><option value="pico-eth2">pico-eth2 (W5500-EVB-Pico2)</option><option value="pico-w6300">pico-w6300 (W6300-EVB-Pico)</option><option value="pico-w6300-2">pico-w6300-2 (W6300-EVB-Pico2)</option><option value="pico-enc">pico-enc (ENC28J60 module)</option></select></label>
         <label style="margin-left:8px">SPI <select id="board-spi"><option value="0">0</option><option value="1">1</option></select></label>
         <label style="margin-left:8px"><input type="checkbox" id="chk-board-live"> live</label>
       </div>
@@ -675,6 +677,10 @@ async function loadFirmware(data, name) {
       const live = $('chk-board-live')?.checked ? 1 : 0;
       mod._picoemu_board_eth(1, live, spi);
       try { mod._picoemu_w5500_gw_enable($('chk-eth-gw')?.checked ? 1 : 0); } catch(e2) {}
+      $('status').textContent += ' + ' + b;
+    } else if (b === 'pico-enc') {
+      const spi = parseInt(($('board-spi') || {}).value || '0', 10) || 0;
+      mod._picoemu_board_enc(1, spi);
       $('status').textContent += ' + ' + b;
     } else if (b === 'pico-w6300' || b === 'pico-w6300-2') {
       const spi = parseInt(($('board-spi') || {}).value || '0', 10) || 0;
