@@ -74,6 +74,7 @@ EXPORTS='[
   "_picoemu_eth_pop_tx","_picoemu_eth_set_uplink","_picoemu_wifi_enable","_picoemu_board_eth",
   "_picoemu_bt_hci_enable","_picoemu_bt_hci_pop_tx","_picoemu_bt_hci_push_rx",
   "_picoemu_gatt_register_attr",
+  "_picoemu_gatt_register_attr128",
   "_picoemu_set_mac",
   "_picoemu_w5500_push_rx","_picoemu_w5500_push_status","_picoemu_ws_send_w5500",
   "_picoemu_w5500_pop_tx","_picoemu_w5500_tx_len","_picoemu_w5500_gw_enable",

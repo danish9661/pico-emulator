@@ -559,6 +559,35 @@ static void cyw43_vnet_rx(void *ctx, const uint8_t *frame, int len) {
         cyw43.bt_scan_enabled &&
         memcmp(frame + 14, cyw43.mac_addr, 6) != 0) {
         int dlen = frame[20];
+        if (dlen > len - 21) dlen = len - 21;
+        if (dlen > 251) dlen = 251;
+        /* Extended advertising data (dlen > 31) needs the guest to have
+         * enabled extended scanning; otherwise report the legacy 31B
+         * view, which is exactly what a legacy-only scanner sees. */
+        if (dlen > 31 && cyw43.bt_ext_scan_enabled) {
+            uint8_t ev[2 + 1 + 25 + 251];
+            int o = 0;
+            ev[o++] = 0x3E;
+            o++;                                  /* event length below */
+            ev[o++] = 0x0D;                        /* EXT_ADV_REPORT */
+            ev[o++] = 0x01;                        /* num reports */
+            ev[o++] = 0x13; ev[o++] = 0x00;        /* event_type: ADV_IND complete */
+            ev[o++] = 0x00;                        /* addr type public */
+            memcpy(ev + o, frame + 14, 6); o += 6; /* advertiser */
+            ev[o++] = 0x01;                        /* primary PHY LE 1M */
+            ev[o++] = 0x00;                        /* secondary PHY none */
+            ev[o++] = 0x00;                        /* SID 0 */
+            ev[o++] = 0x00;                        /* TX power unknown */
+            ev[o++] = 0xC8;                        /* RSSI -56 */
+            ev[o++] = 0x00; ev[o++] = 0x00;        /* periodic interval */
+            ev[o++] = 0x00;                        /* direct addr type */
+            memset(ev + o, 0, 6); o += 6;          /* direct addr */
+            ev[o++] = (uint8_t)(dlen & 0xFF);
+            memcpy(ev + o, frame + 21, (size_t)dlen); o += dlen;
+            ev[1] = (uint8_t)(o - 2);
+            cyw43_bt_queue_hci(0x04, ev, o);
+            return;
+        }
         if (dlen > 31) dlen = 31;
         uint8_t ev[2 + 12 + 31 + 1];
         ev[0] = 0x3E;
@@ -1992,14 +2021,24 @@ static void cyw43_bt_adv_announce(void) {
         fprintf(stderr, "[CYW43] BT ADV enabled (%dB)\n", cyw43.bt_adv_data_len);
     if (!vnet.enabled || cyw43.vnet_port < 0)
         return;
-    uint8_t f[14 + 38];
+    /* Extended advertising data (up to 251B) rides the same room frame:
+     * legacy peers clamp dlen to 31, extended scanners get the whole
+     * payload. */
+    int dlen = cyw43.bt_adv_data_len;
+    const uint8_t *data = cyw43.bt_adv_data;
+    if (cyw43.bt_ext_adv_enabled && cyw43.bt_ext_adv_len > 31) {
+        dlen = cyw43.bt_ext_adv_len;
+        data = cyw43.bt_ext_adv_data;
+    }
+    if (dlen > 251) dlen = 251;
+    uint8_t f[14 + 6 + 1 + 251];
     memset(f, 0xFF, 6);
     memcpy(f + 6, cyw43.bt_local_addr, 6);
     f[12] = 0x88; f[13] = 0xB5;
     memcpy(f + 14, cyw43.bt_local_addr, 6);
-    f[20] = (uint8_t)cyw43.bt_adv_data_len;
-    memcpy(f + 21, cyw43.bt_adv_data, (size_t)cyw43.bt_adv_data_len);
-    vnet_tx_frame(cyw43.vnet_port, f, sizeof(f));
+    f[20] = (uint8_t)dlen;
+    memcpy(f + 21, data, (size_t)dlen);
+    vnet_tx_frame(cyw43.vnet_port, f, 14 + 6 + 1 + dlen);
 }
 
 /* Periodic ADV beacon while advertising (real advertisers repeat theirs;
@@ -2053,7 +2092,8 @@ static struct {
  * (re)connect never silently drops the guest's table. */
 typedef struct {
     uint16_t handle;
-    uint16_t uuid;
+    uint16_t uuid;          /* 16-bit UUID (0 when uuid128 is used) */
+    uint8_t uuid128[16];    /* all-zero = 16-bit UUID row */
     uint8_t props;
     uint8_t value[BT_GATT_MAX_VALUE];
     uint8_t vlen;
@@ -2142,8 +2182,9 @@ static int bt_gatt_prep_len;
  * command 0xFCD2 with the same payload. Guest rows survive the static-DB
  * reset on LE connect so the characteristic is still there when an
  * external central (Bumble) actually reads it. Returns 1 on success. */
-int bt_gatt_register_attr(uint16_t handle, uint16_t uuid, uint8_t props,
-                          const uint8_t *val, int vlen) {
+static int bt_gatt_register_attr_common(uint16_t handle, uint16_t uuid,
+                                        const uint8_t *uuid128, uint8_t props,
+                                        const uint8_t *val, int vlen) {
     if (vlen < 0 || vlen > BT_GATT_MAX_VALUE || handle == 0) return 0;
     int idx = -1;
     for (int i = 0; i < bt_gatt_nattrs; i++)
@@ -2156,11 +2197,50 @@ int bt_gatt_register_attr(uint16_t handle, uint16_t uuid, uint8_t props,
     memset(&bt_gatt_attrs[idx], 0, sizeof(bt_gatt_attrs[idx]));
     bt_gatt_attrs[idx].handle = handle;
     bt_gatt_attrs[idx].uuid = uuid;
+    if (uuid128) memcpy(bt_gatt_attrs[idx].uuid128, uuid128, 16);
     bt_gatt_attrs[idx].props = props;
     bt_gatt_attrs[idx].guest = 1;
     if (vlen > 0 && val) memcpy(bt_gatt_attrs[idx].value, val, (size_t)vlen);
     bt_gatt_attrs[idx].vlen = (uint8_t)vlen;
     return 1;
+}
+int bt_gatt_register_attr(uint16_t handle, uint16_t uuid, uint8_t props,
+                          const uint8_t *val, int vlen) {
+    return bt_gatt_register_attr_common(handle, uuid, NULL, props, val, vlen);
+}
+int bt_gatt_register_attr128(uint16_t handle, const uint8_t uuid128[16],
+                             uint8_t props, const uint8_t *val, int vlen) {
+    if (!uuid128) return 0;
+    /* A 128-bit UUID equal to the standard base form is still 128-bit
+     * here: rows are matched by the client's requested type length. */
+    return bt_gatt_register_attr_common(handle, 0, uuid128, props, val, vlen);
+}
+
+/* UUID helpers: a row is 128-bit when uuid128 has any nonzero byte. */
+static int bt_gatt_attr_is_uuid128(const bt_gatt_attr_t *a) {
+    for (int i = 0; i < 16; i++)
+        if (a->uuid128[i]) return 1;
+    return 0;
+}
+static int bt_gatt_uuid_eq(const bt_gatt_attr_t *a, const uint8_t *u, int ulen) {
+    if (ulen == 2) {
+        return !bt_gatt_attr_is_uuid128(a) &&
+               a->uuid == (uint16_t)(u[0] | (u[1] << 8));
+    }
+    if (ulen == 16) {
+        return bt_gatt_attr_is_uuid128(a) && !memcmp(a->uuid128, u, 16);
+    }
+    return 0;
+}
+/* Service-declaration row (group): 16-bit 0x2800, or the 128-bit base
+ * form 0000xxxx-0000-1000-8000-00805F9B34FB with xxxx == 0x2800. */
+static int bt_gatt_attr_is_group(const bt_gatt_attr_t *a) {
+    if (!bt_gatt_attr_is_uuid128(a)) return a->uuid == 0x2800;
+    static const uint8_t base_tail[12] =
+        {0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0x80, 0x5F, 0x9B, 0x34, 0xFB};
+    return a->uuid128[0] == 0x00 && a->uuid128[1] == 0x00 &&
+           a->uuid128[2] == 0x00 && a->uuid128[3] == 0x28 &&
+           !memcmp(a->uuid128 + 4, base_tail, 12);
 }
 
 static void bt_gatt_db_reset(void) {
@@ -2180,6 +2260,7 @@ static void bt_gatt_db_reset(void) {
      * MP-registered handles / loopback write+read-back tests use 0x0012. */
     bt_gatt_nattrs = 0;
     bt_gatt_next_handle = CYW43_BT_GATT_HANDLE_BASE;
+    memset(bt_gatt_attrs, 0, sizeof(bt_gatt_attrs[0]) * 5);
     bt_gatt_attrs[0].handle = bt_gatt_next_handle++;
     bt_gatt_attrs[0].uuid = 0x2800;
     bt_gatt_attrs[0].props = 0;
@@ -2610,14 +2691,31 @@ static void bt_gatt_handle_room_att_on(int li, const uint8_t *att, int att_len,
     case 0x04: { /* Find Information Request */
         if (att_len < 5) break;
         uint16_t h1 = att[1] | (att[2] << 8), h2 = att[3] | (att[4] << 8);
-        resp[0] = 0x05; resp[1] = 0x01;  /* format: 16-bit UUIDs */
-        rlen = 2;
-        for (int i = 0; i < bt_gatt_nattrs && rlen + 4 <= BT_GATT_MTU - 4; i++) {
+        /* One format per response (0x01 = 16-bit, 0x02 = 128-bit),
+         * chosen by the first row in range; a mixed DB is paged by the
+         * client re-requesting after the last handle. */
+        int fmt = 0x01;
+        for (int i = 0; i < bt_gatt_nattrs; i++) {
             uint16_t h = bt_gatt_attrs[i].handle;
             if (h < h1 || h > h2) continue;
+            fmt = bt_gatt_attr_is_uuid128(&bt_gatt_attrs[i]) ? 0x02 : 0x01;
+            break;
+        }
+        int ent = fmt == 0x02 ? 18 : 4;
+        resp[0] = 0x05; resp[1] = (uint8_t)fmt;
+        rlen = 2;
+        for (int i = 0; i < bt_gatt_nattrs && rlen + ent <= BT_GATT_MTU - 4; i++) {
+            uint16_t h = bt_gatt_attrs[i].handle;
+            if (h < h1 || h > h2) continue;
+            if ((bt_gatt_attr_is_uuid128(&bt_gatt_attrs[i]) ? 0x02 : 0x01) != fmt) continue;
             resp[rlen++] = h & 0xFF; resp[rlen++] = (h >> 8) & 0xFF;
-            resp[rlen++] = bt_gatt_attrs[i].uuid & 0xFF;
-            resp[rlen++] = (bt_gatt_attrs[i].uuid >> 8) & 0xFF;
+            if (fmt == 0x02) {
+                memcpy(resp + rlen, bt_gatt_attrs[i].uuid128, 16);
+                rlen += 16;
+            } else {
+                resp[rlen++] = bt_gatt_attrs[i].uuid & 0xFF;
+                resp[rlen++] = (bt_gatt_attrs[i].uuid >> 8) & 0xFF;
+            }
         }
         if (rlen == 2) { bt_gatt_send_error(conn, op, h1, 0x0A); return; }
         break;
@@ -2627,13 +2725,23 @@ static void bt_gatt_handle_room_att_on(int li, const uint8_t *att, int att_len,
                     * group row is the GAP primary service at 0x0010. */
         if (att_len < 7) break;
         uint16_t h1 = att[1] | (att[2] << 8), h2 = att[3] | (att[4] << 8);
-        uint16_t uuid = att[5] | (att[6] << 8);
-        int vlen = att_len - 7;
-        const uint8_t *val = att + 7;
+        /* Type length is implicit: 16-bit when a row matches att[5..6],
+         * else 128-bit (att[5..20]) when the PDU is long enough. */
+        int ulen = 2;
+        for (int i = 0; i < bt_gatt_nattrs; i++) {
+            if (!bt_gatt_attr_is_uuid128(&bt_gatt_attrs[i]) &&
+                bt_gatt_attrs[i].uuid == (uint16_t)(att[5] | (att[6] << 8))) {
+                break;
+            }
+            if (i == bt_gatt_nattrs - 1 && att_len >= 21) ulen = 16;
+        }
+        if (att_len < 5 + ulen) break;
+        int vlen = att_len - 5 - ulen;
+        const uint8_t *val = att + 5 + ulen;
         resp[0] = 0x07;
         rlen = 1;
         for (int i = 0; i < bt_gatt_nattrs; i++) {
-            if (bt_gatt_attrs[i].uuid != uuid) continue;
+            if (!bt_gatt_uuid_eq(&bt_gatt_attrs[i], att + 5, ulen)) continue;
             uint16_t h = bt_gatt_attrs[i].handle;
             if (h < h1 || h > h2) continue;
             if (bt_gatt_attrs[i].vlen != vlen ||
@@ -2642,7 +2750,7 @@ static void bt_gatt_handle_room_att_on(int li, const uint8_t *att, int att_len,
              * (or h2). Single service here: clamp to h2. */
             uint16_t hend = h2;
             for (int j = 0; j < bt_gatt_nattrs; j++) {
-                if (bt_gatt_attrs[j].uuid == 0x2800 &&
+                if (bt_gatt_attr_is_group(&bt_gatt_attrs[j]) &&
                     bt_gatt_attrs[j].handle > h &&
                     bt_gatt_attrs[j].handle - 1 < hend)
                     hend = bt_gatt_attrs[j].handle - 1;
@@ -2657,14 +2765,17 @@ static void bt_gatt_handle_room_att_on(int li, const uint8_t *att, int att_len,
     case 0x08: { /* Read By Type Request */
         if (att_len < 7) break;
         uint16_t h1 = att[1] | (att[2] << 8), h2 = att[3] | (att[4] << 8);
-        uint16_t uuid = att[5] | (att[6] << 8);
+        int ulen = att_len - 5;   /* 2 = 16-bit type, 16 = 128-bit */
+        if (ulen != 2 && ulen != 16) {
+            bt_gatt_send_error(conn, op, h1, 0x0D); return;
+        }
         resp[0] = 0x09; resp[1] = 0;  /* length filled below */
         rlen = 2;
         int pair_len = 0;
         for (int i = 0; i < bt_gatt_nattrs; i++) {
             uint16_t h = bt_gatt_attrs[i].handle;
             if (h < h1 || h > h2) continue;
-            if (bt_gatt_attrs[i].uuid != uuid) continue;
+            if (!bt_gatt_uuid_eq(&bt_gatt_attrs[i], att + 5, ulen)) continue;
             int need = 2 + bt_gatt_attrs[i].vlen;
             if (pair_len == 0) pair_len = need;
             if (need != pair_len || rlen + need > BT_GATT_MTU - 4) break;
@@ -2736,16 +2847,21 @@ static void bt_gatt_handle_room_att_on(int li, const uint8_t *att, int att_len,
     case 0x10: { /* Read By Group Type Request (service discovery) */
         if (att_len < 7) break;
         uint16_t h1 = att[1] | (att[2] << 8), h2 = att[3] | (att[4] << 8);
-        uint16_t uuid = att[5] | (att[6] << 8);
-        /* Only primary-service declaration 0x2800 rows are groups here. */
-        if (uuid != 0x2800) {
+        int ulen = att_len - 5;   /* 2 = 16-bit group type, 16 = 128-bit */
+        if (ulen != 2 && ulen != 16) {
+            bt_gatt_send_error(conn, op, h1, 0x0D); return;
+        }
+        /* Primary-service declarations only: 0x2800, or any 128-bit type
+         * the guest advertised as a service (rows must be group rows). */
+        if (ulen == 2 && !(att[5] == 0x00 && att[6] == 0x28)) {
             bt_gatt_send_error(conn, op, h1, 0x10); return;  /* unsupported */
         }
         resp[0] = 0x11; resp[1] = 0;  /* length filled below */
         rlen = 2;
         int grp_len = 0;
         for (int i = 0; i < bt_gatt_nattrs; i++) {
-            if (bt_gatt_attrs[i].uuid != 0x2800) continue;
+            if (!bt_gatt_attr_is_group(&bt_gatt_attrs[i])) continue;
+            if (!bt_gatt_uuid_eq(&bt_gatt_attrs[i], att + 5, ulen)) continue;
             uint16_t h = bt_gatt_attrs[i].handle;
             if (h < h1 || h > h2) continue;
             /* end-group-handle = last handle in DB (single service). */
@@ -3198,6 +3314,14 @@ static void cyw43_bt_hci_cmd(const uint8_t *p, uint32_t len) {
     case 0x200B: /* LE_Set_Scan_Parameters */
         cyw43_bt_cmd_complete(op, NULL, 0);
         break;
+    case 0x2041: /* LE_Set_Extended_Scan_Parameters */
+        cyw43_bt_cmd_complete(op, NULL, 0);
+        break;
+    case 0x2042: { /* LE_Set_Extended_Scan_Enable: [en, filter_dup, ...] */
+        cyw43.bt_ext_scan_enabled = (len >= 4) ? (p[3] != 0) : 0;
+        cyw43_bt_cmd_complete(op, NULL, 0);
+        break;
+    }
     case 0x2005: { /* LE_Set_Random_Address: [addr 6]. Stored; ADV/scans
                     * report it when set (mirrors controllers that-
                     * advertise the random identity). */

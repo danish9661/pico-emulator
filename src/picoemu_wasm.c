@@ -1058,6 +1058,13 @@ int picoemu_gatt_register_attr(uint16_t handle, uint16_t uuid, uint8_t props,
     if (vlen > 0 && !val) return 0;
     return bt_gatt_register_attr(handle, uuid, props, val, vlen);
 }
+/* 128-bit UUID variant: uuid128 points at 16 bytes (little-endian as on
+ * the air). Same preservation semantics as the 16-bit export. */
+int picoemu_gatt_register_attr128(uint16_t handle, const uint8_t *uuid128,
+                                  uint8_t props, const uint8_t *val, int vlen) {
+    if (!uuid128 || (vlen > 0 && !val)) return 0;
+    return bt_gatt_register_attr128(handle, uuid128, props, val, vlen);
+}
 /* W5500 proxy RX into live device(s). The pico-eth board owns its own
  * instance; when it is on, the proxy targets it (same 8-socket model). */
 int picoemu_w5500_push_rx(int sock, const uint8_t *data, int len) {

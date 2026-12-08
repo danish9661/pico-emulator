@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+### Added - BLE 128-bit UUIDs + extended advertising over rooms
+
+- Guest GATT rows can carry 128-bit UUIDs (`bt_gatt_register_attr128`,
+  WASM export `picoemu_gatt_register_attr128`). Find Information answers
+  format 0x02, Read By Type / Read By Group Type / Find By Type Value
+  match a 2- or 16-byte requested type, and service-group detection
+  accepts the 128-bit base form. New `test_gatt_uuid128`.
+- Advertising data beyond 31 bytes now rides the existing 0x88B5 room
+  frame (dlen up to 251). A scanning peer that enabled extended scanning
+  (HCI 0x2042) receives a real LE Extended Advertising Report (0x3E
+  subevent 0x0D); legacy-only scanners keep the 31-byte LE Advertising
+  Report, so no room protocol change and no regression for old guests.
+  New `test_cyw43_ext_adv_room` (517/517).
+
 ### Added - WiFi join passphrase check + configurable fake AP list
 
 The CYW43 model used to accept every join: the driver's

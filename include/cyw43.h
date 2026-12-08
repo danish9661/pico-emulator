@@ -287,6 +287,7 @@ typedef struct {
     uint8_t bt_ext_adv_data[251];
     int bt_ext_adv_len;
     int bt_ext_adv_enabled;
+    int bt_ext_scan_enabled;   /* guest asked for extended scan reports */
     /* Data-length / PHY request cache (0x2022/0x2023/0x2032/0x2030). */
     uint16_t bt_max_tx_octets;
     uint16_t bt_max_tx_time;
@@ -383,6 +384,10 @@ void cyw43_add_scan_result_ex(const char *ssid, int rssi, int channel,
 /* Can a join to ssid with this key succeed? Open/unknown APs: yes.
  * Secured known AP: the key must match its configured passphrase. */
 int cyw43_join_auth_check(const char *ssid, const uint8_t *key, int key_len);
+
+/* GATT guest-DB bridge, 128-bit UUID variant (zeros = 16-bit row). */
+int bt_gatt_register_attr128(uint16_t handle, const uint8_t uuid128[16],
+                             uint8_t props, const uint8_t *val, int vlen);
 
 /* PIO-level intercept */
 void cyw43_pio_tx_write(uint32_t val);

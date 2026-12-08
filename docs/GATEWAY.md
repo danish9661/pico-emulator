@@ -86,6 +86,14 @@ go run .                      # or: ./start-gateway.sh (builds openhw-gw if abse
 Private mode (default) also port-forwards `localhost:8080` → guest `:80`,
 so firmware web servers are reachable from the host browser.
 
+The unified gateway also has an additive TLS/WSS listener
+(`--tls-port 5032 --tls-cert cert.pem --tls-key key.pem`, or
+`TLS_PORT`/`TLS_CERT`/`TLS_KEY`): the same mux is served over HTTPS/WSS so
+an `https://` page can connect. Verified locally with a self-signed cert
+(`wss://127.0.0.1:5032/api/network-gateway` announced; a TLS GET of the
+endpoint answers 400 like the plain WS port). Guest-side TLS (HTTPS
+clients/servers) is guest firmware, not gateway behavior.
+
 ## Scope and limits
 
 - BLE is **partially** emulated: the CYW43 model answers HCI bring-up/ADV

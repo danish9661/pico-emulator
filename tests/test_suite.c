@@ -6647,6 +6647,91 @@ TEST(test_cyw43_wifi_join_auth) {
     PASS();
 }
 
+TEST(test_gatt_uuid128) {
+    /* Guest rows can carry 128-bit UUIDs: Find Information reports the
+     * 0x02 format and Read By Type matches the full 128-bit type. */
+    static const uint8_t svc[16] =
+        {0x00,0x00,0x0A,0x18, 0x00,0x00, 0x10,0x00, 0x80,0x00, 0x00,0x80,0x5F,0x9B,0x34,0xFB};
+    static const uint8_t chr[16] =
+        {0x00,0x00,0x29,0x2A, 0x00,0x00, 0x10,0x00, 0x80,0x00, 0x00,0x80,0x5F,0x9B,0x34,0xFB};
+    uint8_t ev[512], val[5] = {'A','B','C','D','E'};
+    int n;
+    cyw43_init();
+    gpio_init();
+    ASSERT_TRUE(bt_gatt_register_attr128(0x0200, svc, 0x00, NULL, 0), "svc128 registered");
+    ASSERT_TRUE(bt_gatt_register_attr128(0x0201, chr, 0x02, val, 5), "chr128 registered");
+    bt_gatt_link_up(test_gatt_peer);
+    while (bt_gatt_test_b2h_pop(ev, sizeof(ev)) > 0) { }  /* drain: shared ring */
+
+    uint8_t fi[5] = {0x04, 0x00, 0x02, 0x01, 0x02};   /* handles 0x0200..0x0201 */
+    ASSERT_TRUE(bt_gatt_test_att(fi, 5), "find info dispatched");
+    n = bt_gatt_test_b2h_pop(ev, sizeof(ev));
+    ASSERT_TRUE(n >= 8 + 2 + 18, "find info response long enough");
+    ASSERT_EQ(0x05, ev[8], "find info opcode");
+    ASSERT_EQ(0x02, ev[9], "128-bit UUID format");
+    ASSERT_EQ(0x00, ev[10], "handle 0x0200 lo");
+    ASSERT_EQ(0x02, ev[11], "handle 0x0200 hi");
+    ASSERT_TRUE(!memcmp(ev + 12, svc, 16), "service uuid128 bytes");
+
+    uint8_t rbt[21];
+    rbt[0] = 0x08; rbt[1] = 0x00; rbt[2] = 0x02;
+    rbt[3] = 0x01; rbt[4] = 0x02;
+    memcpy(rbt + 5, chr, 16);
+    ASSERT_TRUE(bt_gatt_test_att(rbt, 21), "read by type dispatched");
+    n = bt_gatt_test_b2h_pop(ev, sizeof(ev));
+    ASSERT_TRUE(n >= 8 + 2 + 2 + 5, "read by type response");
+    ASSERT_EQ(0x09, ev[8], "rbt opcode");
+    ASSERT_EQ(7, ev[9], "rbt pair length (handle + 5)");
+    ASSERT_EQ(0x01, ev[10], "handle 0x0201 lo");
+    ASSERT_EQ(0x02, ev[11], "handle 0x0201 hi");
+    ASSERT_EQ('A', ev[12], "value first byte");
+    ASSERT_EQ('E', ev[16], "value last byte");
+    bt_gatt_link_down();
+    PASS();
+}
+
+TEST(test_cyw43_ext_adv_room) {
+    /* A 40-byte room advertisement: extended scanners get the full
+     * LE Extended Advertising Report; legacy scanners keep the 31B
+     * LE Advertising Report (same room frame, no new protocol). */
+    uint8_t ev[512];
+    uint8_t peer[6] = {0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x01};
+    uint8_t frame[14 + 6 + 1 + 40];
+    int n;
+    cyw43_init();
+    gpio_init();
+    vnet_init();
+    cyw43_vnet_attach();
+    cyw43.bt_scan_enabled = 1;
+    cyw43.bt_ext_scan_enabled = 1;
+    memset(frame, 0xFF, 6);
+    memcpy(frame + 6, peer, 6);
+    frame[12] = 0x88; frame[13] = 0xB5;
+    memcpy(frame + 14, peer, 6);
+    frame[20] = 40;
+    for (int i = 0; i < 40; i++) frame[21 + i] = (uint8_t)(0x40 + i);
+    while (bt_gatt_test_b2h_pop(ev, sizeof(ev)) > 0) { }
+    vnet_tx_frame(-1, frame, sizeof(frame));
+    n = bt_gatt_test_b2h_pop(ev, sizeof(ev));
+    ASSERT_EQ(2 + 1 + 1 + 24 + 40, n, "extended report length");
+    ASSERT_EQ(0x3E, ev[0], "LE meta event");
+    ASSERT_EQ(0x0D, ev[2], "EXT_ADV_REPORT subevent");
+    ASSERT_EQ(40, ev[n - 41], "extended data length");
+    ASSERT_EQ(0x40, ev[n - 40], "extended data first byte");
+    ASSERT_EQ(0x67, ev[n - 1], "extended data last byte");
+
+    cyw43.bt_ext_scan_enabled = 0;
+    while (bt_gatt_test_b2h_pop(ev, sizeof(ev)) > 0) { }
+    vnet_tx_frame(-1, frame, sizeof(frame));
+    n = bt_gatt_test_b2h_pop(ev, sizeof(ev));
+    ASSERT_TRUE(n > 0, "legacy report");
+    ASSERT_EQ(0x02, ev[2], "legacy ADV report subevent");
+    ASSERT_EQ(31, ev[12], "legacy view clamps to 31B");
+    ASSERT_EQ(0x40, ev[13], "legacy first data byte");
+    vnet_cleanup();
+    PASS();
+}
+
 TEST(test_gatt_fc01_bdaddr_sync) {
     /* FC01 Set_BD_ADDR adopts the guest address as BT identity (WiFi MAC
      * untouched); Read_BD_ADDR + ADV then carry it. */
@@ -10793,6 +10878,8 @@ int main(void) {
     RUN_TEST(test_hci_le_encrypt_aes);
     RUN_TEST(test_gatt_db_capacity);
     RUN_TEST(test_cyw43_wifi_join_auth);
+    RUN_TEST(test_gatt_uuid128);
+    RUN_TEST(test_cyw43_ext_adv_room);
     RUN_TEST(test_gatt_fc01_bdaddr_sync);
     END_CATEGORY("BT GATT Responder");
 
