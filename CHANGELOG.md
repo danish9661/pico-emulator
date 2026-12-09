@@ -2,6 +2,56 @@
 
 ## [Unreleased]
 
+### Fixed - AuthReq bit mapping (bonding 0x01 / MITM 0x04 / SC 0x08)
+
+SMP AuthReq was decoded with the SC bit as 0x20 (actually CTKD) and
+bonding gated on 0x04 (MITM). Corrected to the wire values
+(btstack `SM_AUTHREQ_*`: bonding 0x01, MITM 0x04, SC 0x08):
+responder mirrors SC only when the peer sets it, bond store gates
+on the bonding bit, initiator requests SC with 0x08. Legacy c1
+vectors and SC DHKey Checks recomputed (LTKs unchanged). Without
+this, real SC peers (AuthReq 0x09) never negotiated Secure
+Connections with the internal responder.
+
+### Added - SMP OOB association (legacy TK + SC Ra/Rb)
+
+Out-of-band pairing is honoured when the peer sets the OOB flag
+(Pairing Req/Resp byte 2) and OOB data is configured
+(`bt_smp_test_set_oob_tk` / `bt_smp_test_set_oob_random` /
+peer-random/confirm hooks; preserved across link alloc + pairing
+resets like the passcode). Legacy: TK comes from the OOB channel,
+OOB flag mirrored in Pairing Response. SC: no SMP Confirm/Random
+rounds — confirms verified from OOB-delivered values, nonce slots
+take Ra/Rb so f5/f6/g2 use them in place of Na/Nb, and f6 `R` is
+the sender's OOB random (btstack `sm_ra`/`sm_rb` semantics).
+Verified vs independent Python vectors:
+`test_smp_oob_legacy`, `test_smp_sc_oob_pairing`.
+
+### Added - file-backed SMP bond persistence
+
+Optional persistent bond store (`-bond-file <path>` or
+`PICOEMU_BONDS` env, native builds): bonds saved on
+store/forget and loaded at init (`PEB1` format: addr+type+LTK+
+EDIV+LRAND per peer), surviving process restarts. Unset =
+previous in-session behaviour; WASM remains in-session.
+`test_smp_bond_file_persistence` (532/532).
+
+### Verified - physical hci0 + VHCI backends live E2E
+
+Root-session verification (2026-12-09): physical Foxconn `hci0`
+via `bumble-hci-bridge hci-socket:0` (adapter powered off/on
+around the test) and kernel VHCI via Bumble's `vhci` transport +
+controllers app (`hci-socket:1`, `btmgmt power off`, bluetoothd
+stopped during test) both carry the RV32 BLE guest to
+`ADV-OK`/`LISTEN` with real SUCCESS completions. Fedora bluez
+ships no `btvirt`/`hciconfig`; Bumble transports used directly.
+NETWORKING.md backend table updated.
+Dead-server DHCP retransmit stall root-caused to the Arduino
+W6300lwIP library (timeouts processed only on INT/poll activity
+on INT-wired boards) — identical on real hardware, emulator
+alarm/async machinery verified by probes. See NETWORKING.md.
+
+
 ### Added - SMP Secure Connections pairing (P-256 ECDH)
 
 The CYW43 BT responder now also terminates LE Secure Connections
@@ -57,8 +107,8 @@ rejection (Pairing Failed 0x04), and the HCI side:
 Encryption Change, Pairing Complete. Transport: internal loopback
 (B2H), external H4 (JS uplink), and SMP PDUs tagged 0xF2 over the
 0x88B6 room bus. Secure Connections is claimed separately below;
-still not claimed: SMP OOB and cross-host bonding persistence
-(to a file/backend); in-session per-peer bond store is done.
+OOB association and file-backed bond persistence are claimed
+separately below.
 Address types are now honored in c1: peer type from the LE Connection
 Complete (external H4), local type from the random-address state,
 snapshotted per link at connect (`smp_ia`/`smp_ra`/`smp_iat`/`smp_rat`,

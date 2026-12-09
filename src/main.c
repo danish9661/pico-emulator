@@ -433,6 +433,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "\nWiFi (Pico W):\n");
         fprintf(stderr, "  -wifi                       Enable CYW43 WiFi chip emulation\n");
         fprintf(stderr, "  -wifi-ap SSID[:auth[:ch[:pass]]]  Add a fake AP (auth 0=open,3=WPA2)\n");
+        fprintf(stderr, "  -bond-file <path>             Persistent SMP bond store (or PICOEMU_BONDS env)\n");
         fprintf(stderr, "  -tap <ifname>               Bridge WiFi to TAP interface (implies -wifi, sudo)\n");
         fprintf(stderr, "  -nodhcp                     Bridge DHCP/DNS to vnet/TAP (gateway provides them)\n");
         fprintf(stderr, "  -mac AA:BB:CC:DD:EE:FF      Override CYW43 MAC (implies -wifi)\n");
@@ -689,6 +690,9 @@ int main(int argc, char **argv) {
             }
         } else if (strcmp(argv[i], "-wifi") == 0) {
             cyw43.enabled = 1;
+        } else if (strcmp(argv[i], "-bond-file") == 0) {
+            if (i + 1 < argc)
+                bt_bond_set_file(argv[++i]);  /* persistent SMP bonds */
         } else if (strcmp(argv[i], "-wifi-ap") == 0) {
             if (i + 1 < argc && wifi_ap_count < 16) {
                 wifi_ap_specs[wifi_ap_count++] = argv[++i];

@@ -463,6 +463,15 @@ void bt_smp_test_set_sc_requested(int li, int on);
 int bt_smp_test_get_nc_value(int li, uint32_t *out);
 int bt_smp_test_is_sc(int li);
 void bt_smp_test_set_passcode_link(int li, uint32_t passcode);
+void bt_bond_set_file(const char *path);
+void bt_smp_test_set_oob_random(int li, const uint8_t random16[16]);
+void bt_smp_test_set_peer_oob_random(int li, const uint8_t random16[16]);
+void bt_smp_test_set_peer_oob_confirm(int li, const uint8_t confirm16[16]);
+void bt_smp_test_set_oob_tk(int li, const uint8_t tk16[16]);
+int bt_smp_test_is_oob(int li);
+void bt_smp_test_set_bond_file(const char *path);
+void bt_smp_test_clear_bonds(void);
+int bt_smp_test_load_bonds(void);
 void bt_smp_test_clear_passcode_link(int li);
 void bt_smp_test_set_smp_addrs(int li, const uint8_t ia[6], int iat,
                                const uint8_t ra[6], int rat);

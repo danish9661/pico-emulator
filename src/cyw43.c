@@ -612,6 +612,20 @@ struct bt_gatt_link_state {
     int smp_sc_my_sent;      /* Confirm/Random rounds sent */
     int smp_sc_peer_cfm_done;
     uint32_t smp_nc_value;   /* Numeric Comparison value (g2), 0 if n/a */
+    /* OOB (out-of-band) data, host-configured per link and preserved
+     * across pairing resets like the passcode. smp_oob_random is OUR
+     * OOB random (Ra as responder, Rb as initiator); peer slots hold
+     * the peer's OOB values as delivered over the OOB channel. */
+    uint8_t smp_oob_random[16];
+    int smp_oob_random_set;
+    uint8_t smp_peer_oob_random[16];
+    int smp_peer_oob_set;
+    uint8_t smp_peer_oob_cfm[16];
+    int smp_peer_oob_cfm_set;
+    uint8_t smp_oob_tk[16];  /* legacy OOB TK override */
+    int smp_oob_tk_set;
+    int smp_oob;             /* OOB negotiated for this pairing */
+    int smp_peer_oob_flag;   /* peer Pairing Req/Resp OOB flag byte */
 };
 static int bt_gatt_link_by_peer(const uint8_t *peer);
 static int bt_gatt_link_by_handle(uint16_t h);
@@ -646,6 +660,87 @@ static const bt_bond_t *bt_bond_find(const uint8_t addr[6], int addr_type) {
             !memcmp(bt_bonds[i].addr, addr, 6)) return &bt_bonds[i];
     return NULL;
 }
+/* Optional file-backed bond persistence (native builds): when a
+ * path is configured via -bond-file / PICOEMU_BONDS env, bonds are
+ * saved on every store/forget and loaded at init, surviving process
+ * restarts. Format: "PEB1" + u16 count + count x {addr[6], type,
+ * ltk[16], ediv[2], lrand[8]}. WASM keeps the in-session store. */
+static char bt_bond_path[512];
+static int bt_bond_file_loaded;
+static void bt_bond_save_file(void) {
+#ifndef __EMSCRIPTEN__
+    FILE *f;
+    int n = 0;
+    if (!bt_bond_path[0]) return;
+    for (int i = 0; i < BT_BOND_MAX; i++) if (bt_bonds[i].valid) n++;
+    f = fopen(bt_bond_path, "wb");
+    if (!f) return;
+    fwrite("PEB1", 1, 4, f);
+    fputc(n & 0xFF, f);
+    fputc((n >> 8) & 0xFF, f);
+    for (int i = 0; i < BT_BOND_MAX; i++) {
+        if (!bt_bonds[i].valid) continue;
+        fwrite(bt_bonds[i].addr, 1, 6, f);
+        fputc(bt_bonds[i].addr_type, f);
+        fwrite(bt_bonds[i].ltk, 1, 16, f);
+        fwrite(bt_bonds[i].ediv, 1, 2, f);
+        fwrite(bt_bonds[i].lrand, 1, 8, f);
+    }
+    fclose(f);
+#endif
+}
+static int bt_bond_load_file(void) {
+#ifndef __EMSCRIPTEN__
+    FILE *f;
+    uint8_t hdr[6];
+    int n, slot = 0;
+    if (!bt_bond_path[0]) return 0;
+    f = fopen(bt_bond_path, "rb");
+    if (!f) { bt_bond_file_loaded = 1; return 0; }
+    memset(bt_bonds, 0, sizeof(bt_bonds));
+    if (fread(hdr, 1, 6, f) != 6 || memcmp(hdr, "PEB1", 4) != 0) {
+        fclose(f);
+        bt_bond_file_loaded = 1;
+        return 0;
+    }
+    n = hdr[4] | (hdr[5] << 8);
+    if (n > BT_BOND_MAX) n = BT_BOND_MAX;
+    for (int i = 0; i < n; i++) {
+        uint8_t rec[33];
+        if (fread(rec, 1, 33, f) != 33) break;
+        memcpy(bt_bonds[slot].addr, rec, 6);
+        bt_bonds[slot].addr_type = rec[6];
+        memcpy(bt_bonds[slot].ltk, rec + 7, 16);
+        memcpy(bt_bonds[slot].ediv, rec + 23, 2);
+        memcpy(bt_bonds[slot].lrand, rec + 25, 8);
+        bt_bonds[slot].valid = 1;
+        slot++;
+    }
+    fclose(f);
+    bt_bond_file_loaded = 1;
+    return slot;
+#else
+    (void)0;
+    return 0;
+#endif
+}
+void bt_bond_set_file(const char *path) {
+    if (!path || !path[0]) {
+        bt_bond_path[0] = 0;
+        bt_bond_file_loaded = 0;
+        return;
+    }
+    strncpy(bt_bond_path, path, sizeof(bt_bond_path) - 1);
+    bt_bond_path[sizeof(bt_bond_path) - 1] = 0;
+    bt_bond_file_loaded = 0;
+    bt_bond_load_file();
+}
+static void bt_bond_ensure_env(void) {
+    const char *e = getenv("PICOEMU_BONDS");
+    if (e && e[0] && !bt_bond_path[0]) bt_bond_set_file(e);
+    else if (bt_bond_path[0] && !bt_bond_file_loaded) bt_bond_load_file();
+}
+
 static void bt_bond_store(int li) {
     struct bt_gatt_link_state *L = &bt_gatt_links[li];
     bt_bond_t *slot = NULL;
@@ -653,7 +748,7 @@ static void bt_bond_store(int li) {
      * (peer MAC + its address type), whichever SMP role we took. */
     const uint8_t *raddr = L->peer;
     uint8_t rtype = L->peer_addr_type;
-    if (!L->smp_bonded || !(L->smp_authreq & 0x04)) return;  /* bonding bit */
+    if (!L->smp_bonded || !(L->smp_authreq & 0x01)) return;  /* bonding bit */
     for (int i = 0; i < BT_BOND_MAX; i++)
         if (bt_bonds[i].valid && bt_bonds[i].addr_type == rtype &&
             !memcmp(bt_bonds[i].addr, raddr, 6)) { slot = &bt_bonds[i]; break; }
@@ -667,12 +762,14 @@ static void bt_bond_store(int li) {
     memcpy(slot->ltk, L->smp_ltk, 16);
     memcpy(slot->ediv, L->smp_ediv, 2);
     memcpy(slot->lrand, L->smp_rand, 8);
+    bt_bond_save_file();
 }
 static void bt_bond_forget_peer(const uint8_t addr[6], int addr_type) {
     for (int i = 0; i < BT_BOND_MAX; i++)
         if (bt_bonds[i].valid && bt_bonds[i].addr_type == (uint8_t)addr_type &&
             !memcmp(bt_bonds[i].addr, addr, 6))
             memset(&bt_bonds[i], 0, sizeof(bt_bonds[i]));
+    bt_bond_save_file();
 }
 static void cyw43_vnet_rx(void *ctx, const uint8_t *frame, int len) {
     (void)ctx;
@@ -1766,6 +1863,7 @@ void cyw43_init(void) {
     cyw43_add_scan_result_ex("Pico-emuNet", -45, 6, 3, "testpassword");
     cyw43_add_scan_result_ex("PicoTestAP", -60, 1, 3, "testpassword");
     cyw43_add_scan_result("OpenNetwork", -70, 11, 0);
+    bt_bond_ensure_env();
 }
 
 void cyw43_reset(void) {
@@ -2406,11 +2504,30 @@ static int bt_gatt_link_alloc(const uint8_t *peer) {
     if (old >= 0) return old;
     for (int i = 0; i < BT_GATT_MAX_LINKS; i++)
         if (!bt_gatt_links[i].active) {
+            /* Host-configured pairing material (passcode, OOB data)
+             * survives link allocation like a configured identity. */
             uint32_t pc = bt_gatt_links[i].smp_passcode;
             int have = bt_gatt_links[i].smp_have_passcode;
+            uint8_t oob_r[16], peer_oob_r[16], peer_oob_c[16], oob_tk[16];
+            int oob_r_set = bt_gatt_links[i].smp_oob_random_set;
+            int peer_oob_set = bt_gatt_links[i].smp_peer_oob_set;
+            int peer_oob_c_set = bt_gatt_links[i].smp_peer_oob_cfm_set;
+            int oob_tk_set = bt_gatt_links[i].smp_oob_tk_set;
+            memcpy(oob_r, bt_gatt_links[i].smp_oob_random, 16);
+            memcpy(peer_oob_r, bt_gatt_links[i].smp_peer_oob_random, 16);
+            memcpy(peer_oob_c, bt_gatt_links[i].smp_peer_oob_cfm, 16);
+            memcpy(oob_tk, bt_gatt_links[i].smp_oob_tk, 16);
             memset(&bt_gatt_links[i], 0, sizeof(bt_gatt_links[i]));
             bt_gatt_links[i].smp_passcode = pc;
             bt_gatt_links[i].smp_have_passcode = have;
+            memcpy(bt_gatt_links[i].smp_oob_random, oob_r, 16);
+            bt_gatt_links[i].smp_oob_random_set = oob_r_set;
+            memcpy(bt_gatt_links[i].smp_peer_oob_random, peer_oob_r, 16);
+            bt_gatt_links[i].smp_peer_oob_set = peer_oob_set;
+            memcpy(bt_gatt_links[i].smp_peer_oob_cfm, peer_oob_c, 16);
+            bt_gatt_links[i].smp_peer_oob_cfm_set = peer_oob_c_set;
+            memcpy(bt_gatt_links[i].smp_oob_tk, oob_tk, 16);
+            bt_gatt_links[i].smp_oob_tk_set = oob_tk_set;
             bt_gatt_links[i].active = 1;
             bt_gatt_links[i].handle = BT_GATT_BASE_HANDLE + i;
             memcpy(bt_gatt_links[i].peer, peer, 6);
@@ -2625,7 +2742,7 @@ void bt_gatt_link_up_ex(const uint8_t *peer, int peer_addr_type,
             memcpy(bt_gatt_links[li].smp_ediv, b->ediv, 2);
             memcpy(bt_gatt_links[li].smp_rand, b->lrand, 8);
             bt_gatt_links[li].smp_bonded = 1;
-            bt_gatt_links[li].smp_authreq = 0x04;
+            bt_gatt_links[li].smp_authreq = 0x01;
         }
     }
     bt_gatt_sync_link0();
@@ -3053,9 +3170,19 @@ static void bt_smp_reset_link(int li) {
     uint32_t pc = 0;
     int have = 0;
     uint8_t ia[6], ra[6], iat = 0, rat = 0;
+    uint8_t oob_r[16], peer_oob_r[16], peer_oob_c[16], oob_tk[16];
+    int oob_r_set = 0, peer_oob_set = 0, peer_oob_c_set = 0, oob_tk_set = 0;
     if (li < 0 || li >= BT_GATT_MAX_LINKS) return;
     pc = bt_gatt_links[li].smp_passcode;
     have = bt_gatt_links[li].smp_have_passcode;
+    memcpy(oob_r, bt_gatt_links[li].smp_oob_random, 16);
+    oob_r_set = bt_gatt_links[li].smp_oob_random_set;
+    memcpy(peer_oob_r, bt_gatt_links[li].smp_peer_oob_random, 16);
+    peer_oob_set = bt_gatt_links[li].smp_peer_oob_set;
+    memcpy(peer_oob_c, bt_gatt_links[li].smp_peer_oob_cfm, 16);
+    peer_oob_c_set = bt_gatt_links[li].smp_peer_oob_cfm_set;
+    memcpy(oob_tk, bt_gatt_links[li].smp_oob_tk, 16);
+    oob_tk_set = bt_gatt_links[li].smp_oob_tk_set;
     memcpy(ia, bt_gatt_links[li].smp_ia, 6);
     memcpy(ra, bt_gatt_links[li].smp_ra, 6);
     iat = bt_gatt_links[li].smp_iat;
@@ -3082,6 +3209,16 @@ static void bt_smp_reset_link(int li) {
     bt_gatt_links[li].smp_nc_value = 0;
     bt_gatt_links[li].smp_passcode = pc;
     bt_gatt_links[li].smp_have_passcode = have;
+    memcpy(bt_gatt_links[li].smp_oob_random, oob_r, 16);
+    bt_gatt_links[li].smp_oob_random_set = oob_r_set;
+    memcpy(bt_gatt_links[li].smp_peer_oob_random, peer_oob_r, 16);
+    bt_gatt_links[li].smp_peer_oob_set = peer_oob_set;
+    memcpy(bt_gatt_links[li].smp_peer_oob_cfm, peer_oob_c, 16);
+    bt_gatt_links[li].smp_peer_oob_cfm_set = peer_oob_c_set;
+    memcpy(bt_gatt_links[li].smp_oob_tk, oob_tk, 16);
+    bt_gatt_links[li].smp_oob_tk_set = oob_tk_set;
+    bt_gatt_links[li].smp_oob = 0;
+    bt_gatt_links[li].smp_peer_oob_flag = 0;
     memcpy(bt_gatt_links[li].smp_ia, ia, 6);
     memcpy(bt_gatt_links[li].smp_ra, ra, 6);
     bt_gatt_links[li].smp_iat = iat;
@@ -3339,13 +3476,16 @@ static void bt_smp_sc_send_dhkey_check(int li) {
     smp_addr7(A2, L->smp_rat, L->smp_ra);
     ioa[0] = L->smp_preq[3]; ioa[1] = L->smp_preq[2]; ioa[2] = L->smp_preq[1];
     iob[0] = L->smp_presp[3]; iob[1] = L->smp_presp[2]; iob[2] = L->smp_presp[1];
-    /* R = 0^128 for non-OOB (btstack sm_ra/sm_rb remain zero). */
+    /* R = 0^128 for non-OOB (btstack sm_ra/sm_rb remain zero);
+     * OOB: R is the sender's own OOB random (slot holds Ra/Rb). */
     {
         uint8_t r0[16] = {0};
+        const uint8_t *R = L->smp_oob
+            ? (L->smp_role == 1 ? L->smp_nc : L->smp_nr) : r0;
         if (L->smp_role == 0) /* responder: own = Nb, peer = Na */
-            smp_f6(L->smp_mackey, L->smp_nr, L->smp_nc, r0, iob, A2, A1, L->smp_my_dhcheck);
+            smp_f6(L->smp_mackey, L->smp_nr, L->smp_nc, R, iob, A2, A1, L->smp_my_dhcheck);
         else                  /* initiator: own = Na, peer = Nb */
-            smp_f6(L->smp_mackey, L->smp_nc, L->smp_nr, r0, ioa, A1, A2, L->smp_my_dhcheck);
+            smp_f6(L->smp_mackey, L->smp_nc, L->smp_nr, R, ioa, A1, A2, L->smp_my_dhcheck);
     }
     L->smp_sc_my_dhcheck_done = 1;
     p[0] = 0x0D;                          /* DHKey Check */
@@ -3361,10 +3501,12 @@ static int bt_smp_sc_verify_dhkey_check(int li) {
     iob[0] = L->smp_presp[3]; iob[1] = L->smp_presp[2]; iob[2] = L->smp_presp[1];
     {
         uint8_t r0[16] = {0};
+        const uint8_t *R = L->smp_oob
+            ? (L->smp_role == 1 ? L->smp_nr : L->smp_nc) : r0;
         if (L->smp_role == 0)
-            smp_f6(L->smp_mackey, L->smp_nc, L->smp_nr, r0, ioa, A1, A2, calc);
+            smp_f6(L->smp_mackey, L->smp_nc, L->smp_nr, R, ioa, A1, A2, calc);
         else
-            smp_f6(L->smp_mackey, L->smp_nr, L->smp_nc, r0, iob, A2, A1, calc);
+            smp_f6(L->smp_mackey, L->smp_nr, L->smp_nc, R, iob, A2, A1, calc);
     }
     return memcmp(calc, L->smp_peer_dhcheck, 16) == 0;
 }
@@ -3458,6 +3600,21 @@ static void bt_smp_sc_advance(int li) {
 static void bt_smp_derive_tk(int li) {
     struct bt_gatt_link_state *L = &bt_gatt_links[li];
     memset(L->smp_tk, 0, sizeof(L->smp_tk));
+    /* OOB association (peer OOB flag set): TK comes from the OOB
+     * channel — explicit TK override first, then peer OOB random,
+     * then our OOB random. */
+    if (L->smp_peer_oob_flag && L->smp_oob_tk_set) {
+        memcpy(L->smp_tk, L->smp_oob_tk, 16);
+        return;
+    }
+    if (L->smp_peer_oob_flag && L->smp_peer_oob_set) {
+        memcpy(L->smp_tk, L->smp_peer_oob_random, 16);
+        return;
+    }
+    if (L->smp_peer_oob_flag && L->smp_oob_random_set) {
+        memcpy(L->smp_tk, L->smp_oob_random, 16);
+        return;
+    }
     if (L->smp_have_passcode) {
         uint32_t pc = L->smp_passcode % 1000000u;
         L->smp_tk[0] = (uint8_t)(pc & 0xFF);
@@ -3483,6 +3640,7 @@ static void bt_smp_handle_on(int li, const uint8_t *pdu, int len) {
         L->smp_role = 0;
         L->smp_have_peer_req = 1;
         L->smp_io_p = pdu[1];
+        L->smp_peer_oob_flag = pdu[2] & 0x01;
         L->smp_authreq = pdu[3];
         memset(L->smp_preq, 0, sizeof(L->smp_preq));
         memcpy(L->smp_preq, pdu, len < 16 ? (size_t)len : 16);
@@ -3491,14 +3649,20 @@ static void bt_smp_handle_on(int li, const uint8_t *pdu, int len) {
         memset(L->smp_presp, 0, sizeof(L->smp_presp));
         L->smp_presp[0] = 0x02;
         L->smp_presp[1] = 0x03;                 /* NoInputNoOutput */
-        L->smp_presp[2] = 0x00;
-        L->smp_presp[3] = (uint8_t)(0x04 | (L->smp_authreq & 0x08) |
-                                   ((L->smp_authreq & 0x20) ? 0x20 : 0x00));
+        /* OOB flag: offer OOB only if peer offered it and we have
+         * OOB data configured (random and/or TK). */
+        L->smp_presp[2] = (L->smp_peer_oob_flag &&
+                           (L->smp_oob_random_set || L->smp_oob_tk_set))
+                          ? 0x01 : 0x00;
+        /* AuthReq: bonding 0x01 always offered; SC 0x08 mirrored
+         * from the peer request (btstack SM_AUTHREQ_* values). */
+        L->smp_presp[3] = (uint8_t)(0x01 | (L->smp_authreq & 0x08));
         L->smp_presp[4] = L->smp_have_passcode ? 16 : 7;
         L->smp_presp[5] = 0x00;
         L->smp_presp[6] = 0x01;                 /* responder LTK key */
         bt_smp_send_cid6_on(li, L->smp_presp, 7);
-        L->smp_sc = (L->smp_authreq & 0x20) && (L->smp_presp[3] & 0x20);
+        L->smp_oob = L->smp_presp[2] & 0x01;
+        L->smp_sc = (L->smp_authreq & 0x08) && (L->smp_presp[3] & 0x08);
         if (L->smp_sc) {
             /* Secure Connections: responder sends its Public Key next. */
             bt_smp_sc_generate_keypair(li);
@@ -3510,7 +3674,7 @@ static void bt_smp_handle_on(int li, const uint8_t *pdu, int len) {
         return;
     }
     case 0x02: { /* Pairing Response: peer is responder, we initiated. */
-        static const uint8_t our_req[6] = {0x01, 0x03, 0x00, 0x04, 7, 0x00};
+        static const uint8_t our_req[6] = {0x01, 0x03, 0x00, 0x01, 7, 0x00};
         if (len < 7) { bt_smp_send_pairing_failed(li, 0x04); return; }
         /* Only valid if we already sent a request as initiator. Our
          * initiator entry point is bt_smp_test_start_pairing (tests) or
@@ -3529,11 +3693,13 @@ static void bt_smp_handle_on(int li, const uint8_t *pdu, int len) {
         }
         L->smp_have_peer_req = 1;
         L->smp_io_m = pdu[1];
+        L->smp_peer_oob_flag = pdu[2] & 0x01;
         L->smp_authreq = pdu[3];
         memset(L->smp_presp, 0, sizeof(L->smp_presp));
         memcpy(L->smp_presp, pdu, len < 16 ? (size_t)len : 16);
         bt_smp_derive_tk(li);
-        L->smp_sc = (L->smp_preq[3] & 0x20) && (L->smp_presp[3] & 0x20);
+        L->smp_oob = (L->smp_preq[2] & 0x01) && L->smp_peer_oob_flag;
+        L->smp_sc = (L->smp_preq[3] & 0x08) && (L->smp_presp[3] & 0x08);
         if (L->smp_sc) {
             /* SC initiator: send Public Key, await responder's. */
             bt_smp_sc_generate_keypair(li);
@@ -3664,6 +3830,35 @@ static void bt_smp_handle_on(int li, const uint8_t *pdu, int len) {
             bt_smp_send_pairing_failed(li, 0x04);
             return;
         }
+        if (L->smp_oob) {
+            /* SC OOB: no SMP Confirm/Random rounds — the Confirm
+             * values travelled over the OOB channel. Nonce slots
+             * take the OOB randoms (initiator: Na slot=Rb,
+             * responder: Nb slot=Ra; peer slots likewise), which
+             * feeds f5/f6/g2 exactly as Na/Nb do. */
+            if (!L->smp_oob_random_set || !L->smp_peer_oob_set) {
+                bt_smp_send_pairing_failed(li, 0x04);
+                return;
+            }
+            if (L->smp_role == 1) {
+                memcpy(L->smp_nc, L->smp_oob_random, 16);
+                memcpy(L->smp_nr, L->smp_peer_oob_random, 16);
+            } else {
+                memcpy(L->smp_nr, L->smp_oob_random, 16);
+                memcpy(L->smp_nc, L->smp_peer_oob_random, 16);
+            }
+            if (L->smp_peer_oob_cfm_set) {
+                uint8_t exp[16];
+                const uint8_t *pn = (L->smp_role == 1) ? L->smp_nr : L->smp_nc;
+                smp_f4(L->smp_ecdh_peer, L->smp_ecdh_pub, pn, 0, exp);
+                if (memcmp(exp, L->smp_peer_oob_cfm, 16) != 0) {
+                    bt_smp_send_pairing_failed(li, 0x04);
+                    return;
+                }
+            }
+            bt_smp_sc_enter_dhcheck_phase(li);
+            return;
+        }
         /* Both roles answer peer Public Key with Confirm+Random
          * round 0 (responder's own PK went out after Response). */
         bt_smp_sc_send_confirm_random(li, 0);
@@ -3717,14 +3912,18 @@ static void bt_smp_handle_on(int li, const uint8_t *pdu, int len) {
 /* Initiator entry point (tests / a future guest-drive hook): send
  * Pairing Request on CID 6 and arm the initiator state machine. */
 int bt_smp_test_start_pairing(int li) {
-    static const uint8_t req_base[7] = {0x01, 0x03, 0x00, 0x04, 7, 0x00, 0x01};
+    static const uint8_t req_base[7] = {0x01, 0x03, 0x00, 0x01, 7, 0x00, 0x01};
     uint8_t req[7];
     memcpy(req, req_base, 7);
     if (li < 0) li = 0;
     if (li >= BT_GATT_MAX_LINKS || !bt_gatt_links[li].active) return 0;
-    if (bt_gatt_links[li].smp_sc_requested) req[3] |= 0x20;  /* SC bit */
+    if (bt_gatt_links[li].smp_sc_requested) req[3] |= 0x08;  /* SC bit */
+    if (bt_gatt_links[li].smp_oob_random_set ||
+        bt_gatt_links[li].smp_oob_tk_set ||
+        bt_gatt_links[li].smp_peer_oob_set)
+        req[2] = 0x01;                      /* OOB data present */
     bt_smp_reset_link(li);
-    bt_gatt_links[li].smp_sc_requested = (req[3] & 0x20) ? 1 : 0;
+    bt_gatt_links[li].smp_sc_requested = (req[3] & 0x08) ? 1 : 0;
     bt_gatt_links[li].smp_role = 1;
     bt_gatt_links[li].smp_stage = 'i';
     memset(bt_gatt_links[li].smp_preq, 0, sizeof(bt_gatt_links[li].smp_preq));
@@ -3828,6 +4027,45 @@ void bt_smp_test_set_smp_addrs(int li, const uint8_t ia[6], int iat,
     bt_gatt_links[li].smp_iat = iat ? 1 : 0;
     memcpy(bt_gatt_links[li].smp_ra, ra, 6);
     bt_gatt_links[li].smp_rat = rat ? 1 : 0;
+}
+void bt_smp_test_set_oob_random(int li, const uint8_t random16[16]) {
+    if (li < 0) li = 0;
+    if (li >= BT_GATT_MAX_LINKS || !random16) return;
+    memcpy(bt_gatt_links[li].smp_oob_random, random16, 16);
+    bt_gatt_links[li].smp_oob_random_set = 1;
+}
+void bt_smp_test_set_peer_oob_random(int li, const uint8_t random16[16]) {
+    if (li < 0) li = 0;
+    if (li >= BT_GATT_MAX_LINKS || !random16) return;
+    memcpy(bt_gatt_links[li].smp_peer_oob_random, random16, 16);
+    bt_gatt_links[li].smp_peer_oob_set = 1;
+}
+void bt_smp_test_set_peer_oob_confirm(int li, const uint8_t confirm16[16]) {
+    if (li < 0) li = 0;
+    if (li >= BT_GATT_MAX_LINKS || !confirm16) return;
+    memcpy(bt_gatt_links[li].smp_peer_oob_cfm, confirm16, 16);
+    bt_gatt_links[li].smp_peer_oob_cfm_set = 1;
+}
+void bt_smp_test_set_oob_tk(int li, const uint8_t tk16[16]) {
+    if (li < 0) li = 0;
+    if (li >= BT_GATT_MAX_LINKS || !tk16) return;
+    memcpy(bt_gatt_links[li].smp_oob_tk, tk16, 16);
+    bt_gatt_links[li].smp_oob_tk_set = 1;
+}
+int bt_smp_test_is_oob(int li) {
+    if (li < 0) li = 0;
+    if (li >= BT_GATT_MAX_LINKS) return -1;
+    return bt_gatt_links[li].smp_oob;
+}
+void bt_smp_test_set_bond_file(const char *path) {
+    bt_bond_set_file(path);
+}
+void bt_smp_test_clear_bonds(void) {
+    memset(bt_bonds, 0, sizeof(bt_bonds));
+}
+int bt_smp_test_load_bonds(void) {
+    bt_bond_file_loaded = 0;
+    return bt_bond_load_file();
 }
 int bt_smp_test_dispatch(int li, const uint8_t *pdu, int len) {
     if (li < 0) li = 0;

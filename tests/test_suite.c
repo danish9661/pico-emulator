@@ -6411,11 +6411,11 @@ TEST(test_smp_legacy_pairing) {
      * + LTK Request events. Expected c1/STK/LTK constants were computed
      * independently (Python cryptography, RFC 4493 CMAC verified). */
     static const uint8_t peer_cfm[16] =
-        {0x2b,0xdb,0xde,0x2c,0x35,0x0a,0x17,0x2e,
-         0x8e,0xad,0xbe,0x56,0x68,0xc9,0x04,0x05};
+        {0xc9,0x7e,0x46,0xe8,0x2c,0xa6,0xce,0xf8,
+         0x79,0x3e,0x85,0xf6,0xe8,0x25,0x9f,0x83};
     static const uint8_t our_cfm[16] =
-        {0x33,0x9a,0xbc,0xac,0x9a,0xcb,0x77,0x79,
-         0x42,0x31,0x33,0x8a,0x57,0xd4,0xa7,0x43};
+        {0x18,0x61,0x99,0xc2,0x04,0x7b,0xe7,0x41,
+         0x71,0x96,0x0e,0x49,0x43,0x6d,0xec,0xd2};
     static const uint8_t exp_ltk[16] =
         {0x9a,0x99,0x9c,0xd8,0x10,0x27,0xc9,0xe0,
          0x9f,0x4b,0xf6,0xfb,0x6b,0x26,0x2c,0x8b};
@@ -6436,7 +6436,7 @@ TEST(test_smp_legacy_pairing) {
 
     /* 1) Pairing Request (NoInputNoOutput, bonding, no MITM in authreq,
      *    key size 7, key dist 0x01) — responder replies 0x02. */
-    uint8_t req[7] = {0x01, 0x03, 0x00, 0x04, 7, 0x00, 0x01};
+    uint8_t req[7] = {0x01, 0x03, 0x00, 0x01, 7, 0x00, 0x01};
     ASSERT_EQ(1, bt_smp_test_dispatch(0, req, 7), "pairing request dispatched");
     n = bt_gatt_test_b2h_pop(out, sizeof(out));
     ASSERT_TRUE(n >= 8 + 7, "pairing response queued");
@@ -6517,7 +6517,7 @@ TEST(test_smp_wrong_confirm_rejected) {
     gpio_init();
     bt_gatt_link_up(test_gatt_peer);
     do { n = bt_gatt_test_b2h_pop(out, sizeof(out)); } while (n > 0 && out[0] != 0x42);
-    uint8_t req[7] = {0x01, 0x03, 0x00, 0x04, 7, 0x00, 0x01};
+    uint8_t req[7] = {0x01, 0x03, 0x00, 0x01, 7, 0x00, 0x01};
     ASSERT_EQ(1, bt_smp_test_dispatch(0, req, 7), "pairing request dispatched");
     n = bt_gatt_test_b2h_pop(out, sizeof(out));
     ASSERT_TRUE(n >= 8 + 7, "pairing response queued");
@@ -6548,11 +6548,11 @@ TEST(test_smp_random_addr_pairing) {
     static const uint8_t peer_rand[6] = {0xC1, 0x22, 0x33, 0x44, 0x55, 0x66};
     static const uint8_t our_rand[6]  = {0xD2, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE};
     static const uint8_t peer_cfm[16] =
-        {0x53,0x3f,0xba,0x44,0xe8,0xe6,0x68,0x94,
-         0x72,0x45,0x51,0x0a,0xa3,0x3e,0xf4,0x4c};
+        {0x10,0xd7,0xeb,0x32,0x25,0xf5,0x7f,0xc7,
+         0x0e,0xa2,0xe6,0x14,0x98,0x93,0x38,0xce};
     static const uint8_t our_cfm[16] =
-        {0xe4,0xfc,0x01,0x96,0xbf,0x64,0xaa,0xd5,
-         0x5d,0x83,0xc0,0xeb,0xea,0xad,0xef,0xba};
+        {0x5b,0xff,0xa8,0x5b,0x17,0x85,0x46,0x76,
+         0x87,0x66,0xb0,0xad,0xe3,0xa5,0x41,0x07};
     static const uint8_t exp_ltk[16] =
         {0x9a,0x99,0x9c,0xd8,0x10,0x27,0xc9,0xe0,
          0x9f,0x4b,0xf6,0xfb,0x6b,0x26,0x2c,0x8b};
@@ -6566,7 +6566,7 @@ TEST(test_smp_random_addr_pairing) {
     bt_smp_test_set_local_random_addr(our_rand);
     do { n = bt_gatt_test_b2h_pop(out, sizeof(out)); } while (n > 0 && out[0] != 0x42);
 
-    uint8_t req[7] = {0x01, 0x03, 0x00, 0x04, 7, 0x00, 0x01};
+    uint8_t req[7] = {0x01, 0x03, 0x00, 0x01, 7, 0x00, 0x01};
     ASSERT_EQ(1, bt_smp_test_dispatch(0, req, 7), "pairing request dispatched");
     n = bt_gatt_test_b2h_pop(out, sizeof(out));
     ASSERT_TRUE(n >= 8 + 7 && out[8] == 0x02, "pairing response queued");
@@ -6600,8 +6600,8 @@ TEST(test_smp_bond_persistence) {
         {0x9a,0x99,0x9c,0xd8,0x10,0x27,0xc9,0xe0,
          0x9f,0x4b,0xf6,0xfb,0x6b,0x26,0x2c,0x8b};
     static const uint8_t peer_cfm[16] =
-        {0x2b,0xdb,0xde,0x2c,0x35,0x0a,0x17,0x2e,
-         0x8e,0xad,0xbe,0x56,0x68,0xc9,0x04,0x05};
+        {0xc9,0x7e,0x46,0xe8,0x2c,0xa6,0xce,0xf8,
+         0x79,0x3e,0x85,0xf6,0xe8,0x25,0x9f,0x83};
     uint8_t out[128], ltk[16];
     int n;
     cyw43_init();
@@ -6614,7 +6614,7 @@ TEST(test_smp_bond_persistence) {
     bt_gatt_link_up(test_gatt_peer);
     do { n = bt_gatt_test_b2h_pop(out, sizeof(out)); } while (n > 0 && out[0] != 0x42);
 
-    uint8_t req[7] = {0x01, 0x03, 0x00, 0x04, 7, 0x00, 0x01};  /* bonding bit set */
+    uint8_t req[7] = {0x01, 0x03, 0x00, 0x01, 7, 0x00, 0x01};  /* bonding bit set */
     ASSERT_EQ(1, bt_smp_test_dispatch(0, req, 7), "pairing request dispatched");
     n = bt_gatt_test_b2h_pop(out, sizeof(out));
     ASSERT_TRUE(n >= 8 + 7 && out[8] == 0x02, "pairing response queued");
@@ -6717,10 +6717,10 @@ static const uint8_t SC_CB[16] = {0xf6,0xe9,0x2c,0x26,0x46,0x48,0xa1,0xe6,
                                  0x40,0x56,0x3d,0xab,0x7f,0xa2,0xf1,0xa2};
 static const uint8_t SC_LTK[16] = {0xd8,0x15,0x42,0x4c,0xee,0xfc,0x07,0x3c,
                                   0x92,0xef,0xc9,0xc6,0x4f,0x4a,0xcf,0x96};
-static const uint8_t SC_CHK_A[16] = {0x73,0x83,0xbd,0x63,0x53,0xc4,0x5e,0x3f,
-                                    0x0c,0x1e,0xec,0x23,0x37,0xfc,0x8f,0xb7};
-static const uint8_t SC_CHK_B[16] = {0x60,0xbd,0xb3,0x1e,0xe6,0x7c,0xeb,0x8e,
-                                    0xbe,0xe6,0x60,0x64,0xcf,0xf2,0x87,0x4f};
+static const uint8_t SC_CHK_A[16] = {0xa3,0x9f,0x81,0x49,0xf0,0x17,0x72,0x09,
+                                    0x5c,0x3c,0x1f,0x3c,0xc1,0x63,0xa2,0xec};
+static const uint8_t SC_CHK_B[16] = {0x9e,0x7c,0x8b,0xf3,0xda,0x5d,0x0d,0x54,
+                                    0xe6,0xe9,0x5a,0x06,0x7f,0xd8,0xea,0xd5};
 static const uint8_t SC_CA0[16] = {0x04,0x45,0x8d,0x5a,0xc1,0x41,0x80,0xb1,
                                  0x20,0x6a,0xcb,0x1b,0x2a,0x3b,0xa8,0xe8};
 static const uint8_t SC_CB0[16] = {0x16,0xdd,0x1a,0x2a,0x77,0x4c,0x1d,0x2c,
@@ -6767,6 +6767,178 @@ TEST(test_smp_cmac_chain) {
     ASSERT_TRUE(!memcmp(out, exp65, 16), "cmac 65B matches");
     PASS();
 }
+
+TEST(test_smp_oob_legacy) {
+    /* Legacy OOB association: peer Pairing Request carries the OOB
+     * flag; TK comes from the OOB channel (hook), presp OOB flag set,
+     * c1/STK/LTK verified against independent Python vectors. */
+    static const uint8_t oob_tk[16] = {0xc0,0xc1,0xc2,0xc3,0xc4,0xc5,0xc6,0xc7,
+                                      0xc8,0xc9,0xca,0xcb,0xcc,0xcd,0xce,0xcf};
+    static const uint8_t peer_cfm[16] =
+        {0x1d,0x1f,0x51,0x33,0x67,0x7a,0x11,0xcc,
+         0xf3,0x06,0xa9,0x69,0xee,0xb6,0xbf,0xeb};
+    static const uint8_t our_cfm[16] =
+        {0x9f,0x45,0xf7,0x2f,0xf3,0xc9,0xa1,0xfb,
+         0xd6,0xc0,0xec,0x0a,0xf0,0x11,0x28,0x46};
+    static const uint8_t exp_ltk[16] =
+        {0xe0,0xb0,0x12,0xe4,0x32,0xe3,0x0d,0x33,
+         0x57,0x6a,0x53,0xe9,0xc2,0xa5,0xfd,0x20};
+    uint8_t out[128], ltk[16];
+    int n;
+    cyw43_init();
+    gpio_init();
+    {
+        uint8_t mac[6] = {0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE};
+        cyw43_set_mac(mac);
+    }
+    bt_smp_test_clear_passcode_link(0);
+    bt_smp_test_set_oob_tk(0, oob_tk);
+    bt_gatt_link_up(test_gatt_peer);
+    do { n = bt_gatt_test_b2h_pop(out, sizeof(out)); } while (n > 0 && out[0] != 0x42);
+    uint8_t req[7] = {0x01, 0x03, 0x01, 0x01, 7, 0x00, 0x01};  /* OOB flag set */
+    ASSERT_EQ(1, bt_smp_test_dispatch(0, req, 7), "OOB pairing request");
+    n = bt_gatt_test_b2h_pop(out, sizeof(out));
+    ASSERT_TRUE(n >= 8 + 7 && out[8] == 0x02, "pairing response queued");
+    ASSERT_EQ(0x01, out[10], "response OOB flag set");
+    ASSERT_EQ(0x01, out[11], "response AuthReq bonding only");
+    ASSERT_EQ(1, bt_smp_test_is_oob(0), "OOB negotiated");
+    uint8_t cfm[17];
+    cfm[0] = 0x03;
+    memcpy(cfm + 1, peer_cfm, 16);
+    ASSERT_EQ(1, bt_smp_test_dispatch(0, cfm, 17), "peer confirm dispatched");
+    n = bt_gatt_test_b2h_pop(out, sizeof(out));
+    ASSERT_TRUE(n >= 8 + 17 && out[8] == 0x03, "our confirm queued");
+    ASSERT_TRUE(!memcmp(out + 9, our_cfm, 16), "OOB our confirm matches");
+    n = bt_gatt_test_b2h_pop(out, sizeof(out));
+    ASSERT_TRUE(n >= 8 + 17 && out[8] == 0x04, "our random queued");
+    uint8_t rnd[17];
+    rnd[0] = 0x04;
+    for (int i = 0; i < 16; i++) rnd[1 + i] = (uint8_t)i;
+    ASSERT_EQ(1, bt_smp_test_dispatch(0, rnd, 17), "peer random dispatched");
+    ASSERT_EQ(1, bt_smp_test_is_bonded(0), "bonded via OOB TK");
+    ASSERT_EQ(1, bt_smp_test_get_ltk(0, ltk), "LTK available");
+    ASSERT_TRUE(!memcmp(ltk, exp_ltk, 16), "OOB LTK matches reference");
+    bt_gatt_link_down();
+    PASS();
+}
+TEST(test_smp_sc_oob_pairing) {
+    /* SC OOB shuttle: no SMP Confirm/Random rounds — confirms arrive
+     * over the simulated OOB channel (hooks); nonce slots take the
+     * OOB randoms so f5/f6/g2 use Rb/Ra in place of Na/Nb. All wire
+     * values anchored to independent Python reference vectors. */
+    static const uint8_t Ra[16] = {0xc0,0xc1,0xc2,0xc3,0xc4,0xc5,0xc6,0xc7,
+                                   0xc8,0xc9,0xca,0xcb,0xcc,0xcd,0xce,0xcf};
+    static const uint8_t Rb[16] = {0xd0,0xd1,0xd2,0xd3,0xd4,0xd5,0xd6,0xd7,
+                                   0xd8,0xd9,0xda,0xdb,0xdc,0xdd,0xde,0xdf};
+    static const uint8_t Ca[16] = {0xa7,0xee,0x37,0xbc,0xe3,0x8c,0xf7,0xfd,
+                                   0x57,0x7f,0x55,0x4b,0xe4,0x3c,0xe7,0xca};
+    static const uint8_t Cb[16] = {0xd6,0xcf,0x1b,0xba,0x10,0xf2,0x38,0x8c,
+                                   0x76,0x74,0x8d,0xcf,0xd9,0xf6,0xbc,0x6d};
+    static const uint8_t ltk_exp[16] = {0xd3,0x43,0x60,0x33,0xb1,0x29,0x12,0x3b,
+                                       0x38,0x03,0x33,0xf0,0x9b,0x50,0x94,0x99};
+    static const uint8_t chkA[16] = {0x7a,0x7e,0xd0,0x11,0xa9,0x56,0xfa,0xc7,
+                                     0xf2,0x5e,0xc6,0xdf,0x5e,0x7c,0xff,0xbc};
+    static const uint8_t chkB[16] = {0x61,0x97,0xc1,0xc9,0x35,0xe9,0x85,0x9e,
+                                     0x62,0x96,0x01,0xec,0x28,0xf7,0xea,0x82};
+    uint8_t ltk0[16], ltk1[16];
+    uint32_t nc0 = 0, nc1 = 0;
+    const sc_cap_t *c;
+    sc_setup_two_links();
+    bt_smp_test_set_oob_random(0, Ra);
+    bt_smp_test_set_peer_oob_random(0, Rb);
+    bt_smp_test_set_peer_oob_confirm(0, Ca);
+    bt_smp_test_set_oob_random(1, Rb);
+    bt_smp_test_set_peer_oob_random(1, Ra);
+    bt_smp_test_set_peer_oob_confirm(1, Cb);
+    bt_smp_test_set_sc_requested(1, 1);
+    ASSERT_EQ(1, bt_smp_test_start_pairing(1), "SC OOB initiator started");
+    sc_shuttle_loop(400);
+    ASSERT_EQ(1, bt_smp_test_is_oob(0), "responder negotiated OOB");
+    ASSERT_EQ(1, bt_smp_test_is_oob(1), "initiator negotiated OOB");
+    ASSERT_EQ(1, bt_smp_test_is_bonded(0), "responder bonded");
+    ASSERT_EQ(1, bt_smp_test_is_bonded(1), "initiator bonded");
+    ASSERT_EQ(0, sc_count_cap(0, 0x03) + sc_count_cap(1, 0x03),
+              "no SMP Confirm PDUs in SC OOB");
+    ASSERT_EQ(0, sc_count_cap(0, 0x04) + sc_count_cap(1, 0x04),
+              "no SMP Random PDUs in SC OOB");
+    c = sc_find_cap(1, 0x0D, 0);
+    ASSERT_TRUE(c && !memcmp(c->pdu + 1, chkA, 16), "initiator DHKey Check (OOB R=Rb)");
+    c = sc_find_cap(0, 0x0D, 0);
+    ASSERT_TRUE(c && !memcmp(c->pdu + 1, chkB, 16), "responder DHKey Check (OOB R=Ra)");
+    ASSERT_EQ(1, bt_smp_test_get_ltk(0, ltk0), "responder LTK");
+    ASSERT_EQ(1, bt_smp_test_get_ltk(1, ltk1), "initiator LTK");
+    ASSERT_TRUE(!memcmp(ltk0, ltk_exp, 16) && !memcmp(ltk1, ltk_exp, 16),
+                "SC OOB LTK matches reference");
+    ASSERT_EQ(1, bt_smp_test_get_nc_value(0, &nc0), "responder NC");
+    ASSERT_EQ(1, bt_smp_test_get_nc_value(1, &nc1), "initiator NC");
+    ASSERT_EQ(572119u, nc0, "responder NC (OOB) matches");
+    ASSERT_EQ(572119u, nc1, "initiator NC (OOB) matches");
+    bt_gatt_link_down();
+    PASS();
+}
+TEST(test_smp_bond_file_persistence) {
+    /* File-backed bonds: pair, verify the bond file is written,
+     * clear the in-memory store, reload from file, and confirm the
+     * LTK is restored on reconnect; forget updates the file. */
+    static const char *path = "/tmp/opencode/picoemu-test-bonds.bin";
+    static const uint8_t peer_cfm[16] =
+        {0xc9,0x7e,0x46,0xe8,0x2c,0xa6,0xce,0xf8,
+         0x79,0x3e,0x85,0xf6,0xe8,0x25,0x9f,0x83};
+    static const uint8_t exp_ltk[16] =
+        {0x9a,0x99,0x9c,0xd8,0x10,0x27,0xc9,0xe0,
+         0x9f,0x4b,0xf6,0xfb,0x6b,0x26,0x2c,0x8b};
+    uint8_t out[128], ltk[16];
+    int n;
+    FILE *probe;
+    remove(path);
+    cyw43_init();
+    gpio_init();
+    {
+        uint8_t mac[6] = {0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE};
+        cyw43_set_mac(mac);
+    }
+    bt_smp_test_set_bond_file(path);
+    bt_smp_test_clear_bonds();
+    bt_smp_test_set_local_passcode(123456);
+    bt_gatt_link_up(test_gatt_peer);
+    do { n = bt_gatt_test_b2h_pop(out, sizeof(out)); } while (n > 0 && out[0] != 0x42);
+    uint8_t req[7] = {0x01, 0x03, 0x00, 0x01, 7, 0x00, 0x01};
+    ASSERT_EQ(1, bt_smp_test_dispatch(0, req, 7), "pairing request dispatched");
+    n = bt_gatt_test_b2h_pop(out, sizeof(out));
+    ASSERT_TRUE(n >= 8 + 7 && out[8] == 0x02, "pairing response queued");
+    uint8_t cfm[17];
+    cfm[0] = 0x03;
+    memcpy(cfm + 1, peer_cfm, 16);
+    ASSERT_EQ(1, bt_smp_test_dispatch(0, cfm, 17), "peer confirm dispatched");
+    while ((n = bt_gatt_test_b2h_pop(out, sizeof(out))) > 0 && out[8] != 0x04) { }
+    uint8_t rnd[17];
+    rnd[0] = 0x04;
+    for (int i = 0; i < 16; i++) rnd[1 + i] = (uint8_t)i;
+    ASSERT_EQ(1, bt_smp_test_dispatch(0, rnd, 17), "peer random dispatched");
+    ASSERT_EQ(1, bt_smp_test_is_bonded(0), "bonded after pairing");
+    probe = fopen(path, "rb");
+    ASSERT_TRUE(probe != NULL, "bond file written on store");
+    if (probe) fclose(probe);
+    /* Simulate a process restart: wipe RAM store, reload from file. */
+    bt_smp_test_clear_bonds();
+    ASSERT_EQ(0, bt_smp_test_has_bond(test_gatt_peer, 0), "store cleared");
+    ASSERT_EQ(1, bt_smp_test_load_bonds(), "one bond loaded from file");
+    ASSERT_EQ(1, bt_smp_test_has_bond(test_gatt_peer, 0), "bond restored from file");
+    bt_gatt_link_down();
+    while (bt_gatt_test_b2h_pop(out, sizeof(out)) > 0) { }
+    bt_gatt_link_up(test_gatt_peer);
+    ASSERT_EQ(1, bt_smp_test_is_bonded(0), "bonded restored on reconnect");
+    ASSERT_EQ(1, bt_smp_test_get_ltk(0, ltk), "LTK available");
+    ASSERT_TRUE(!memcmp(ltk, exp_ltk, 16), "file-restored LTK matches");
+    /* Forget updates the file too. */
+    bt_smp_test_forget_bond(test_gatt_peer, 0);
+    ASSERT_EQ(0, bt_smp_test_load_bonds(), "forget persisted (file empty)");
+    bt_smp_test_set_bond_file(NULL);
+    remove(path);
+    bt_gatt_link_down();
+    PASS();
+}
+
 TEST(test_smp_sc_pairing) {
     uint8_t ltk0[16], ltk1[16];
     uint32_t nc0 = 0, nc1 = 0;
@@ -6858,11 +7030,11 @@ TEST(test_smp_sc_rejects) {
     bt_gatt_link_up(SC_X);
     sc_drain_queue();
     {
-        uint8_t req[7] = {0x01, 0x03, 0x00, 0x24, 7, 0x00, 0x01};
+        uint8_t req[7] = {0x01, 0x03, 0x00, 0x09, 7, 0x00, 0x01};
         ASSERT_EQ(1, bt_smp_test_dispatch(0, req, 7), "SC pairing request");
     }
     n = bt_gatt_test_b2h_pop(out, sizeof(out));
-    ASSERT_TRUE(n >= 8 + 7 && out[8] == 0x02 && out[11] == 0x24,
+    ASSERT_TRUE(n >= 8 + 7 && out[8] == 0x02 && out[11] == 0x09,
                 "SC bit mirrored in response");
     n = sc_pop_until_opcode(0x0C, out, sizeof(out));
     ASSERT_TRUE(n >= 8 + 65 && !memcmp(out + 9, SC_PK_B, 64),
@@ -6894,7 +7066,7 @@ TEST(test_smp_sc_rejects) {
     bt_gatt_link_up(SC_X);
     sc_drain_queue();
     {
-        uint8_t req[7] = {0x01, 0x03, 0x00, 0x24, 7, 0x00, 0x01};
+        uint8_t req[7] = {0x01, 0x03, 0x00, 0x09, 7, 0x00, 0x01};
         ASSERT_EQ(1, bt_smp_test_dispatch(0, req, 7), "SC pairing request (2)");
     }
     n = sc_pop_until_opcode(0x0C, out, sizeof(out));
@@ -6913,7 +7085,7 @@ TEST(test_smp_sc_rejects) {
     bt_gatt_link_up(SC_X);
     sc_drain_queue();
     {
-        uint8_t req[7] = {0x01, 0x03, 0x00, 0x24, 7, 0x00, 0x01};
+        uint8_t req[7] = {0x01, 0x03, 0x00, 0x09, 7, 0x00, 0x01};
         ASSERT_EQ(1, bt_smp_test_dispatch(0, req, 7), "SC pairing request (3)");
     }
     n = sc_pop_until_opcode(0x0C, out, sizeof(out));
@@ -11694,6 +11866,9 @@ int main(void) {
     RUN_TEST(test_smp_sc_pairing);
     RUN_TEST(test_smp_sc_passkey);
     RUN_TEST(test_smp_sc_rejects);
+    RUN_TEST(test_smp_oob_legacy);
+    RUN_TEST(test_smp_sc_oob_pairing);
+    RUN_TEST(test_smp_bond_file_persistence);
     RUN_TEST(test_hci_phy_and_datalen);
     RUN_TEST(test_gatt_multi_link_isolation);
     RUN_TEST(test_gatt_att_new_opcodes);
