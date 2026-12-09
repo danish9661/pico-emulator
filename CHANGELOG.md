@@ -45,7 +45,12 @@ controllers app (`hci-socket:1`, `btmgmt power off`, bluetoothd
 stopped during test) both carry the RV32 BLE guest to
 `ADV-OK`/`LISTEN` with real SUCCESS completions. Fedora bluez
 ships no `btvirt`/`hciconfig`; Bumble transports used directly.
-NETWORKING.md backend table updated.
+NETWORKING.md backend table updated. Zephyr `native_sim`
+completed the same day as a controller backend via the
+`bluetooth/hci_virt` sample (LL_SW split controller, HCI over
+Unix socket) on BabbleSim (`bs_2G4_phy_v1` + handbrake):
+RV32 guest reaches `ADV-OK`/`LISTEN` through it; recipe in
+NETWORKING.md.
 Dead-server DHCP retransmit stall root-caused to the Arduino
 W6300lwIP library (timeouts processed only on INT/poll activity
 on INT-wired boards) — identical on real hardware, emulator
