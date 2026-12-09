@@ -6541,6 +6541,57 @@ TEST(test_smp_wrong_confirm_rejected) {
     PASS();
 }
 
+TEST(test_smp_random_addr_pairing) {
+    /* Same legacy exchange with random address types (iat=rat=1) and
+     * random-address identities on both sides. Constants recomputed
+     * independently (Python CMAC, RFC 4493). */
+    static const uint8_t peer_rand[6] = {0xC1, 0x22, 0x33, 0x44, 0x55, 0x66};
+    static const uint8_t our_rand[6]  = {0xD2, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE};
+    static const uint8_t peer_cfm[16] =
+        {0x53,0x3f,0xba,0x44,0xe8,0xe6,0x68,0x94,
+         0x72,0x45,0x51,0x0a,0xa3,0x3e,0xf4,0x4c};
+    static const uint8_t our_cfm[16] =
+        {0xe4,0xfc,0x01,0x96,0xbf,0x64,0xaa,0xd5,
+         0x5d,0x83,0xc0,0xeb,0xea,0xad,0xef,0xba};
+    static const uint8_t exp_ltk[16] =
+        {0x9a,0x99,0x9c,0xd8,0x10,0x27,0xc9,0xe0,
+         0x9f,0x4b,0xf6,0xfb,0x6b,0x26,0x2c,0x8b};
+    uint8_t out[128], ltk[16];
+    int n;
+    cyw43_init();
+    gpio_init();
+    bt_smp_test_set_local_passcode(123456);
+    bt_gatt_link_up(peer_rand);
+    bt_smp_test_set_peer_addr_type(0, 1);
+    bt_smp_test_set_local_random_addr(our_rand);
+    do { n = bt_gatt_test_b2h_pop(out, sizeof(out)); } while (n > 0 && out[0] != 0x42);
+
+    uint8_t req[7] = {0x01, 0x03, 0x00, 0x04, 7, 0x00, 0x01};
+    ASSERT_EQ(1, bt_smp_test_dispatch(0, req, 7), "pairing request dispatched");
+    n = bt_gatt_test_b2h_pop(out, sizeof(out));
+    ASSERT_TRUE(n >= 8 + 7 && out[8] == 0x02, "pairing response queued");
+
+    uint8_t cfm[17];
+    cfm[0] = 0x03;
+    memcpy(cfm + 1, peer_cfm, 16);
+    ASSERT_EQ(1, bt_smp_test_dispatch(0, cfm, 17), "peer confirm dispatched");
+    n = bt_gatt_test_b2h_pop(out, sizeof(out));
+    ASSERT_TRUE(n >= 8 + 17 && out[8] == 0x03, "our confirm queued");
+    ASSERT_TRUE(!memcmp(out + 9, our_cfm, 16), "random-addr confirm matches");
+    n = bt_gatt_test_b2h_pop(out, sizeof(out));
+    ASSERT_TRUE(n >= 8 + 17 && out[8] == 0x04, "our random queued");
+
+    uint8_t rnd[17];
+    rnd[0] = 0x04;
+    for (int i = 0; i < 16; i++) rnd[1 + i] = (uint8_t)i;
+    ASSERT_EQ(1, bt_smp_test_dispatch(0, rnd, 17), "peer random dispatched");
+    ASSERT_EQ(1, bt_smp_test_is_bonded(0), "bonded after random-addr exchange");
+    ASSERT_EQ(1, bt_smp_test_get_ltk(0, ltk), "LTK available");
+    ASSERT_TRUE(!memcmp(ltk, exp_ltk, 16), "random-addr LTK matches");
+    bt_gatt_link_down();
+    PASS();
+}
+
 TEST(test_gatt_multi_link_isolation) {
     static const uint8_t peerA[6] = {0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0x01};
     static const uint8_t peerB[6] = {0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0x02};
@@ -11204,6 +11255,7 @@ int main(void) {
     RUN_TEST(test_gatt_indicate_needs_confirm);
     RUN_TEST(test_smp_legacy_pairing);
     RUN_TEST(test_smp_wrong_confirm_rejected);
+    RUN_TEST(test_smp_random_addr_pairing);
     RUN_TEST(test_gatt_multi_link_isolation);
     RUN_TEST(test_gatt_att_new_opcodes);
     RUN_TEST(test_gatt_guest_db_bridge);

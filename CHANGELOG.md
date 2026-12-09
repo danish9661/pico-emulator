@@ -17,10 +17,13 @@ rejection (Pairing Failed 0x04), and the HCI side:
 Encryption Change, Pairing Complete. Transport: internal loopback
 (B2H), external H4 (JS uplink), and SMP PDUs tagged 0xF2 over the
 0x88B6 room bus. Still not claimed: Secure Connections (ECDH /
-Numeric Comparison / OOB), random/public address-type selection
-(public assumed), and true bonding persistence across hosts.
-Verified: `test_smp_legacy_pairing`, `test_smp_wrong_confirm_rejected`
-(521/521).
+Numeric Comparison / OOB) and true bonding persistence across hosts.
+Address types are now honored in c1: peer type from the LE Connection
+Complete (external H4), local type from the random-address state,
+snapshotted per link at connect (`smp_ia`/`smp_ra`/`smp_iat`/`smp_rat`,
+preserved across SMP resets). Verified:
+`test_smp_legacy_pairing`, `test_smp_wrong_confirm_rejected`,
+`test_smp_random_addr_pairing` (522/522).
 
 ### Added - HTTPS/TLS guest proof (BearSSL through the unified gateway)
 

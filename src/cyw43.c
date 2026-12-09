@@ -236,6 +236,7 @@ static void bt_gatt_handle_room_att(const uint8_t *att, int att_len,
 void bt_gatt_link_up(const uint8_t *peer);
 void bt_gatt_link_down(void);
 int bt_gatt_link_is_up(void);
+static void bt_gatt_link_up_ex(const uint8_t *peer, int peer_addr_type, int peer_addr_type_set);
 
 /* Interface-aware event (ifidx: 0=STA, 1=AP). ev.interface selects the
  * driver's STA join-state vs AP link-up path. */
@@ -558,6 +559,8 @@ struct bt_gatt_link_state {
     uint8_t prep_buf[BT_GATT_MAX_VALUE];
     uint16_t prep_handle;
     int prep_len;
+    uint8_t peer_addr_type;  /* LE Connection Complete peer addr type */
+    int peer_addr_type_set;
     /* SMP (legacy pairing) responder state. stage: 0=idle, 'r'=await
      * rand, 'k'=await key (passkey), 'd'=done/failed (reason in smp_err). */
     int smp_stage;
@@ -579,6 +582,8 @@ struct bt_gatt_link_state {
     int smp_have_peer_req;
     uint8_t smp_ia[6];
     uint8_t smp_ra[6];
+    uint8_t smp_iat;         /* initiator address type (0=public, 1=random) */
+    uint8_t smp_rat;         /* responder address type */
     uint32_t smp_passcode;
     int smp_have_passcode;
     int smp_role;          /* pair role we act in: 0=slave(responder), 1=master */
@@ -1923,7 +1928,7 @@ void cyw43_bt_hci_js_push(const uint8_t *h4, int h4len) {
             h4[3] == 0x01 && h4[4] == 0x00) {
             uint16_t handle = (uint16_t)(h4[5] | (h4[6] << 8));
             const uint8_t *peer = h4 + 9;
-            bt_gatt_link_up(peer);
+            bt_gatt_link_up_ex(peer, h4len >= 9 ? h4[8] : 0, h4len >= 9);
             int li = bt_gatt_link_by_peer(peer);
             if (li >= 0) {
                 bt_gatt_links[li].handle = handle & 0x0FFF;
@@ -2503,7 +2508,8 @@ void bt_gatt_link_up(const uint8_t *peer);
 void bt_gatt_link_down(void);
 int bt_gatt_link_is_up(void);
 
-void bt_gatt_link_up(const uint8_t *peer) {
+static void bt_gatt_link_up_ex(const uint8_t *peer, int peer_addr_type,
+                               int peer_addr_type_set) {
     int li = bt_gatt_link_alloc(peer);
     if (li < 0) return;  /* table full: refuse (no CC raised) */
     bt_smp_reset_link(li);
@@ -2514,8 +2520,25 @@ void bt_gatt_link_up(const uint8_t *peer) {
     bt_gatt_links[li].ntf_queued = 0;
     bt_gatt_links[li].prep_handle = 0; bt_gatt_links[li].prep_len = 0;
     bt_gatt_links[li].peer_mtu = CYW43_BT_ATT_MTU_DEFAULT;
+    /* Snapshot both identities now: pairing math must not observe a
+     * later FC01/random-address change mid-exchange. Local identity:
+     * bt_local_addr is the wire identity (device MAC unless FC01 set
+     * it); its type is random exactly when a random address is set. */
+    memcpy(bt_gatt_links[li].smp_ia, peer, 6);
+    memcpy(bt_gatt_links[li].smp_ra,
+           cyw43.bt_rand_addr_set ? cyw43.bt_rand_addr : cyw43.bt_local_addr, 6);
+    if (peer_addr_type_set) {
+        bt_gatt_links[li].peer_addr_type = (uint8_t)(peer_addr_type ? 1 : 0);
+        bt_gatt_links[li].peer_addr_type_set = 1;
+    }
+    bt_gatt_links[li].smp_iat = bt_gatt_links[li].peer_addr_type;
+    bt_gatt_links[li].smp_rat = cyw43.bt_rand_addr_set ? 1 : 0;
     bt_gatt_sync_link0();
     bt_gatt_link_raise_complete(li);
+}
+
+void bt_gatt_link_up(const uint8_t *peer) {
+    bt_gatt_link_up_ex(peer, 0, 0);
 }
 
 void bt_gatt_link_down(void) {
@@ -2924,13 +2947,19 @@ static void bt_smp_send_cid6_on(int li, const uint8_t *pdu, int len) {
 }
 
 static void bt_smp_reset_link(int li) {
-    /* The configured passcode is host/UI state, not pairing state:
-     * preserve it across resets/link-ups like a bonded identity. */
+    /* Passcode and address snapshot are host/link state, not pairing
+     * state: preserve both across resets (the Pairing Request handler
+     * resets mid-exchange, and the snapshot must survive it). */
     uint32_t pc = 0;
     int have = 0;
+    uint8_t ia[6], ra[6], iat = 0, rat = 0;
     if (li < 0 || li >= BT_GATT_MAX_LINKS) return;
     pc = bt_gatt_links[li].smp_passcode;
     have = bt_gatt_links[li].smp_have_passcode;
+    memcpy(ia, bt_gatt_links[li].smp_ia, 6);
+    memcpy(ra, bt_gatt_links[li].smp_ra, 6);
+    iat = bt_gatt_links[li].smp_iat;
+    rat = bt_gatt_links[li].smp_rat;
     memset(&bt_gatt_links[li].smp_stage, 0,
            offsetof(struct bt_gatt_link_state,
                     smp_role) - offsetof(struct bt_gatt_link_state,
@@ -2942,6 +2971,10 @@ static void bt_smp_reset_link(int li) {
     bt_gatt_links[li].smp_role = 0;
     bt_gatt_links[li].smp_passcode = pc;
     bt_gatt_links[li].smp_have_passcode = have;
+    memcpy(bt_gatt_links[li].smp_ia, ia, 6);
+    memcpy(bt_gatt_links[li].smp_ra, ra, 6);
+    bt_gatt_links[li].smp_iat = iat;
+    bt_gatt_links[li].smp_rat = rat;
 }
 
 static void bt_smp_send_pairing_failed(int li, uint8_t reason) {
@@ -3114,7 +3147,7 @@ static void bt_smp_handle_on(int li, const uint8_t *pdu, int len) {
             for (int k = 0; k < 16; k++)
                 L->smp_nc[k] = (uint8_t)(0xA0 + k);
             smp_c1(L->smp_tk, L->smp_nc, L->smp_preq, L->smp_presp,
-                   0, cyw43.bt_local_addr, 0, L->peer, exp);
+                   L->smp_iat, L->smp_ia, L->smp_rat, L->smp_ra, exp);
             cfm[0] = 0x03;
             memcpy(cfm + 1, exp, 16);
             bt_smp_send_cid6_on(li, cfm, 17);
@@ -3133,7 +3166,7 @@ static void bt_smp_handle_on(int li, const uint8_t *pdu, int len) {
             for (int k = 0; k < 16; k++)
                 L->smp_nr[k] = (uint8_t)(0xB0 + k);
             smp_c1(L->smp_tk, L->smp_nr, L->smp_preq, L->smp_presp,
-                   0, L->peer, 0, cyw43.bt_local_addr, exp);
+                   L->smp_iat, L->smp_ia, L->smp_rat, L->smp_ra, exp);
             cfm[0] = 0x03;
             memcpy(cfm + 1, exp, 16);
             bt_smp_send_cid6_on(li, cfm, 17);
@@ -3160,7 +3193,7 @@ static void bt_smp_handle_on(int li, const uint8_t *pdu, int len) {
             uint8_t exp[16], rnd_key[8];
             memcpy(L->smp_nc, pdu + 1, 16);
             smp_c1(L->smp_tk, L->smp_nc, L->smp_preq, L->smp_presp,
-                   0, L->peer, 0, cyw43.bt_local_addr, exp);
+                   L->smp_iat, L->smp_ia, L->smp_rat, L->smp_ra, exp);
             if (memcmp(exp, L->smp_peer_cfm, 16) != 0) {
                 bt_smp_send_pairing_failed(li, 0x04);
                 return;
@@ -3179,7 +3212,7 @@ static void bt_smp_handle_on(int li, const uint8_t *pdu, int len) {
             uint8_t exp[16], rnd[17];
             memcpy(L->smp_nr, pdu + 1, 16);
             smp_c1(L->smp_tk, L->smp_nr, L->smp_preq, L->smp_presp,
-                   0, cyw43.bt_local_addr, 0, L->peer, exp);
+                   L->smp_iat, L->smp_ia, L->smp_rat, L->smp_ra, exp);
             if (memcmp(exp, L->smp_peer_cfm, 16) != 0) {
                 bt_smp_send_pairing_failed(li, 0x04);
                 return;
@@ -3267,6 +3300,27 @@ void bt_smp_test_respond_ltk(int li, const uint8_t ltk[16]) {
     if (li < 0) li = 0;
     if (ltk && li < BT_GATT_MAX_LINKS && bt_gatt_links[li].smp_bonded)
         memcpy(bt_gatt_links[li].smp_ltk, ltk, 16);
+}
+/* Test hooks: address-type control for SMP c1 (the public link_up
+ * path infers peer type from the connection event; these let unit
+ * tests pin both sides). Must be called after link_up. */
+void bt_smp_test_set_peer_addr_type(int li, int peer_addr_type) {
+    if (li < 0) li = 0;
+    if (li >= BT_GATT_MAX_LINKS) return;
+    bt_gatt_links[li].peer_addr_type = peer_addr_type ? 1 : 0;
+    bt_gatt_links[li].peer_addr_type_set = 1;
+    bt_gatt_links[li].smp_iat = peer_addr_type ? 1 : 0;
+}
+void bt_smp_test_set_local_random_addr(const uint8_t addr[6]) {
+    if (!addr) return;
+    memcpy(cyw43.bt_rand_addr, addr, 6);
+    cyw43.bt_rand_addr_set = 1;
+    for (int i = 0; i < BT_GATT_MAX_LINKS; i++) {
+        if (bt_gatt_links[i].active) {
+            memcpy(bt_gatt_links[i].smp_ra, addr, 6);
+            bt_gatt_links[i].smp_rat = 1;
+        }
+    }
 }
 int bt_smp_test_dispatch(int li, const uint8_t *pdu, int len) {
     if (li < 0) li = 0;
