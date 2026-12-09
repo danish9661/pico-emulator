@@ -459,6 +459,9 @@ int bt_smp_test_get_ltk(int li, uint8_t out[16]);
 int bt_smp_test_stage(int li);
 int bt_smp_test_dispatch(int li, const uint8_t *pdu, int len);
 int bt_smp_test_start_pairing(int li);
+int bt_smp_test_bond_count(void);
+int bt_smp_test_has_bond(const uint8_t addr[6], int addr_type);
+void bt_smp_test_forget_bond(const uint8_t addr[6], int addr_type);
 void bt_smp_test_set_peer_addr_type(int li, int peer_addr_type);
 void bt_smp_test_set_local_random_addr(const uint8_t addr[6]);
 /* HCI init-path probes (unit tests): feed one H2B command PDU through the

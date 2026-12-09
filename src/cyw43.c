@@ -605,6 +605,49 @@ static void bt_smp_handle_on(int li, const uint8_t *pdu, int len);
 static void bt_smp_send_cid6_on(int li, const uint8_t *pdu, int len);
 static void bt_smp_reset_link(int li);
 extern struct bt_gatt_link_state bt_gatt_links[BT_GATT_MAX_LINKS];
+/* Bonding persistence: LTK/EDIV/LRAND keyed by peer identity address,
+ * surviving link teardown/reconnect within a host session. Keyed by
+ * identity address (not the connection's peer MAC alias). */
+#define BT_BOND_MAX 16
+typedef struct {
+    int valid;
+    uint8_t addr[6];
+    uint8_t addr_type;
+    uint8_t ltk[16];
+    uint8_t ediv[2];
+    uint8_t lrand[8];
+} bt_bond_t;
+static bt_bond_t bt_bonds[BT_BOND_MAX];
+static const bt_bond_t *bt_bond_find(const uint8_t addr[6], int addr_type) {
+    for (int i = 0; i < BT_BOND_MAX; i++)
+        if (bt_bonds[i].valid && bt_bonds[i].addr_type == (uint8_t)addr_type &&
+            !memcmp(bt_bonds[i].addr, addr, 6)) return &bt_bonds[i];
+    return NULL;
+}
+static void bt_bond_store(int li) {
+    struct bt_gatt_link_state *L = &bt_gatt_links[li];
+    bt_bond_t *slot = NULL;
+    if (!L->smp_bonded || !(L->smp_authreq & 0x04)) return;  /* bonding bit */
+    for (int i = 0; i < BT_BOND_MAX; i++)
+        if (bt_bonds[i].valid && bt_bonds[i].addr_type == L->smp_iat &&
+            !memcmp(bt_bonds[i].addr, L->smp_ia, 6)) { slot = &bt_bonds[i]; break; }
+    if (!slot)
+        for (int i = 0; i < BT_BOND_MAX; i++)
+            if (!bt_bonds[i].valid) { slot = &bt_bonds[i]; break; }
+    if (!slot) return;
+    slot->valid = 1;
+    memcpy(slot->addr, L->smp_ia, 6);
+    slot->addr_type = L->smp_iat;
+    memcpy(slot->ltk, L->smp_ltk, 16);
+    memcpy(slot->ediv, L->smp_ediv, 2);
+    memcpy(slot->lrand, L->smp_rand, 8);
+}
+static void bt_bond_forget_peer(const uint8_t addr[6], int addr_type) {
+    for (int i = 0; i < BT_BOND_MAX; i++)
+        if (bt_bonds[i].valid && bt_bonds[i].addr_type == (uint8_t)addr_type &&
+            !memcmp(bt_bonds[i].addr, addr, 6))
+            memset(&bt_bonds[i], 0, sizeof(bt_bonds[i]));
+}
 static void cyw43_vnet_rx(void *ctx, const uint8_t *frame, int len) {
     (void)ctx;
     /* BLE ADV share (ethertype 0x88B5): a scanning peer turns a room
@@ -2548,6 +2591,17 @@ void bt_gatt_link_up_ex(const uint8_t *peer, int peer_addr_type,
     bt_gatt_links[li].phy_rx = 1;
     bt_gatt_links[li].smp_iat = bt_gatt_links[li].peer_addr_type;
     bt_gatt_links[li].smp_rat = cyw43.bt_rand_addr_set ? 1 : 0;
+    {
+        const bt_bond_t *b = bt_bond_find(bt_gatt_links[li].smp_ia,
+                                         bt_gatt_links[li].smp_iat);
+        if (b) {
+            memcpy(bt_gatt_links[li].smp_ltk, b->ltk, 16);
+            memcpy(bt_gatt_links[li].smp_ediv, b->ediv, 2);
+            memcpy(bt_gatt_links[li].smp_rand, b->lrand, 8);
+            bt_gatt_links[li].smp_bonded = 1;
+            bt_gatt_links[li].smp_authreq = 0x04;
+        }
+    }
     bt_gatt_sync_link0();
     bt_gatt_link_raise_complete(li);
 }
@@ -3089,6 +3143,7 @@ static void bt_smp_finish(int li) {
     bt_smp_raise_pair_complete(li, 0x00);
     /* Ask the peer stack for the LTK to enable encryption. */
     bt_smp_raise_ltk_request(li);
+    bt_bond_store(li);
     if (CYW43_DBG)
         fprintf(stderr, "[CYW43] SMP paired li=%d role=%d bonded=%d\n",
                 li, L->smp_role, L->smp_bonded);
@@ -3255,6 +3310,7 @@ static void bt_smp_handle_on(int li, const uint8_t *pdu, int len) {
         memcpy(L->smp_ltk, pdu + 1, 16);
         memcpy(L->smp_ediv, pdu + 17, 2);
         L->smp_bonded = 1;
+        bt_bond_store(li);
         L->smp_stage = 'd';
         bt_smp_raise_pair_complete(li, 0x00);
         return;
@@ -3305,6 +3361,17 @@ int bt_smp_test_get_ltk(int li, uint8_t out[16]) {
         return 0;
     memcpy(out, bt_gatt_links[li].smp_ltk, 16);
     return 1;
+}
+int bt_smp_test_bond_count(void) {
+    int n = 0;
+    for (int i = 0; i < BT_BOND_MAX; i++) if (bt_bonds[i].valid) n++;
+    return n;
+}
+int bt_smp_test_has_bond(const uint8_t addr[6], int addr_type) {
+    return addr && bt_bond_find(addr, addr_type) ? 1 : 0;
+}
+void bt_smp_test_forget_bond(const uint8_t addr[6], int addr_type) {
+    if (addr) bt_bond_forget_peer(addr, addr_type);
 }
 int bt_smp_test_stage(int li) {
     if (li < 0) li = 0;

@@ -6592,6 +6592,63 @@ TEST(test_smp_random_addr_pairing) {
     PASS();
 }
 
+TEST(test_smp_bond_persistence) {
+    /* Pair once (public addresses, bonding AuthReq), disconnect, then
+     * reconnect: the LTK/EDIV/LRAND must be restored from the bond
+     * store with no re-pairing. Forgetting the bond clears it. */
+    static const uint8_t exp_ltk[16] =
+        {0x9a,0x99,0x9c,0xd8,0x10,0x27,0xc9,0xe0,
+         0x9f,0x4b,0xf6,0xfb,0x6b,0x26,0x2c,0x8b};
+    static const uint8_t peer_cfm[16] =
+        {0x2b,0xdb,0xde,0x2c,0x35,0x0a,0x17,0x2e,
+         0x8e,0xad,0xbe,0x56,0x68,0xc9,0x04,0x05};
+    uint8_t out[128], ltk[16];
+    int n;
+    cyw43_init();
+    gpio_init();
+    {
+        uint8_t mac[6] = {0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE};
+        cyw43_set_mac(mac);
+    }
+    bt_smp_test_set_local_passcode(123456);
+    bt_gatt_link_up(test_gatt_peer);
+    do { n = bt_gatt_test_b2h_pop(out, sizeof(out)); } while (n > 0 && out[0] != 0x42);
+
+    uint8_t req[7] = {0x01, 0x03, 0x00, 0x04, 7, 0x00, 0x01};  /* bonding bit set */
+    ASSERT_EQ(1, bt_smp_test_dispatch(0, req, 7), "pairing request dispatched");
+    n = bt_gatt_test_b2h_pop(out, sizeof(out));
+    ASSERT_TRUE(n >= 8 + 7 && out[8] == 0x02, "pairing response queued");
+    uint8_t cfm[17];
+    cfm[0] = 0x03;
+    memcpy(cfm + 1, peer_cfm, 16);
+    ASSERT_EQ(1, bt_smp_test_dispatch(0, cfm, 17), "peer confirm dispatched");
+    while ((n = bt_gatt_test_b2h_pop(out, sizeof(out))) > 0 && out[8] != 0x04) { }
+    uint8_t rnd[17];
+    rnd[0] = 0x04;
+    for (int i = 0; i < 16; i++) rnd[1 + i] = (uint8_t)i;
+    ASSERT_EQ(1, bt_smp_test_dispatch(0, rnd, 17), "peer random dispatched");
+    ASSERT_EQ(1, bt_smp_test_is_bonded(0), "bonded after pairing");
+    ASSERT_TRUE(bt_smp_test_has_bond(test_gatt_peer, 0), "bond stored for peer");
+    ASSERT_TRUE(bt_smp_test_bond_count() >= 1, "bond count >= 1");
+
+    /* Disconnect + reconnect: LTK restored without re-pairing. */
+    bt_gatt_link_down();
+    while (bt_gatt_test_b2h_pop(out, sizeof(out)) > 0) { }
+    bt_gatt_link_up(test_gatt_peer);
+    ASSERT_EQ(1, bt_smp_test_is_bonded(0), "bond restored on reconnect");
+    ASSERT_EQ(1, bt_smp_test_get_ltk(0, ltk), "LTK available after reconnect");
+    ASSERT_TRUE(!memcmp(ltk, exp_ltk, 16), "restored LTK matches");
+
+    /* Forget the bond: next reconnect starts unbonded. */
+    bt_gatt_link_down();
+    bt_smp_test_forget_bond(test_gatt_peer, 0);
+    ASSERT_TRUE(!bt_smp_test_has_bond(test_gatt_peer, 0), "bond forgotten");
+    bt_gatt_link_up(test_gatt_peer);
+    ASSERT_EQ(0, bt_smp_test_is_bonded(0), "unbonded after forget");
+    bt_gatt_link_down();
+    PASS();
+}
+
 TEST(test_hci_phy_and_datalen) {
     /* Per-connection PHY + data-length: defaults 1M, Set_Default_PHY
      * (ALL and per-link forms), invalid PHY rejected, Read_PHY echoes
@@ -11306,6 +11363,7 @@ int main(void) {
     RUN_TEST(test_smp_legacy_pairing);
     RUN_TEST(test_smp_wrong_confirm_rejected);
     RUN_TEST(test_smp_random_addr_pairing);
+    RUN_TEST(test_smp_bond_persistence);
     RUN_TEST(test_hci_phy_and_datalen);
     RUN_TEST(test_gatt_multi_link_isolation);
     RUN_TEST(test_gatt_att_new_opcodes);

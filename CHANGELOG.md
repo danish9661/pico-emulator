@@ -30,13 +30,16 @@ rejection (Pairing Failed 0x04), and the HCI side:
 Encryption Change, Pairing Complete. Transport: internal loopback
 (B2H), external H4 (JS uplink), and SMP PDUs tagged 0xF2 over the
 0x88B6 room bus. Still not claimed: Secure Connections (ECDH /
-Numeric Comparison / OOB) and true bonding persistence across hosts.
+Numeric Comparison / OOB) and cross-host bonding persistence
+(to a file/backend); in-session per-peer bond store is done.
 Address types are now honored in c1: peer type from the LE Connection
 Complete (external H4), local type from the random-address state,
 snapshotted per link at connect (`smp_ia`/`smp_ra`/`smp_iat`/`smp_rat`,
-preserved across SMP resets). Verified:
+preserved across SMP resets). Bonding now persists per peer identity
+address within a host session (LTK/EDIV/LRAND store, restored on
+reconnect; `test_smp_bond_persistence`). Verified:
 `test_smp_legacy_pairing`, `test_smp_wrong_confirm_rejected`,
-`test_smp_random_addr_pairing` (522/522).
+`test_smp_random_addr_pairing` (524/524).
 
 ### Added - HTTPS/TLS guest proof (BearSSL through the unified gateway)
 
