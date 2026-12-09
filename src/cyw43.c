@@ -627,17 +627,21 @@ static const bt_bond_t *bt_bond_find(const uint8_t addr[6], int addr_type) {
 static void bt_bond_store(int li) {
     struct bt_gatt_link_state *L = &bt_gatt_links[li];
     bt_bond_t *slot = NULL;
+    /* Key by the remote device identity on this connection
+     * (peer MAC + its address type), whichever SMP role we took. */
+    const uint8_t *raddr = L->peer;
+    uint8_t rtype = L->peer_addr_type;
     if (!L->smp_bonded || !(L->smp_authreq & 0x04)) return;  /* bonding bit */
     for (int i = 0; i < BT_BOND_MAX; i++)
-        if (bt_bonds[i].valid && bt_bonds[i].addr_type == L->smp_iat &&
-            !memcmp(bt_bonds[i].addr, L->smp_ia, 6)) { slot = &bt_bonds[i]; break; }
+        if (bt_bonds[i].valid && bt_bonds[i].addr_type == rtype &&
+            !memcmp(bt_bonds[i].addr, raddr, 6)) { slot = &bt_bonds[i]; break; }
     if (!slot)
         for (int i = 0; i < BT_BOND_MAX; i++)
             if (!bt_bonds[i].valid) { slot = &bt_bonds[i]; break; }
     if (!slot) return;
     slot->valid = 1;
-    memcpy(slot->addr, L->smp_ia, 6);
-    slot->addr_type = L->smp_iat;
+    memcpy(slot->addr, raddr, 6);
+    slot->addr_type = rtype;
     memcpy(slot->ltk, L->smp_ltk, 16);
     memcpy(slot->ediv, L->smp_ediv, 2);
     memcpy(slot->lrand, L->smp_rand, 8);
@@ -2592,8 +2596,8 @@ void bt_gatt_link_up_ex(const uint8_t *peer, int peer_addr_type,
     bt_gatt_links[li].smp_iat = bt_gatt_links[li].peer_addr_type;
     bt_gatt_links[li].smp_rat = cyw43.bt_rand_addr_set ? 1 : 0;
     {
-        const bt_bond_t *b = bt_bond_find(bt_gatt_links[li].smp_ia,
-                                         bt_gatt_links[li].smp_iat);
+        const bt_bond_t *b = bt_bond_find(bt_gatt_links[li].peer,
+                                         bt_gatt_links[li].peer_addr_type);
         if (b) {
             memcpy(bt_gatt_links[li].smp_ltk, b->ltk, 16);
             memcpy(bt_gatt_links[li].smp_ediv, b->ediv, 2);
