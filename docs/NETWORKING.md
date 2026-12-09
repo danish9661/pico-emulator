@@ -96,6 +96,7 @@ the classic offload behavior (host-stack or proxy sockets).
 | UDP | ✅ | M33 `UDPSEND=1`; DHCP (UDP/67) both directions; DNS-shaped datagrams flow (see DNS). |
 | TCP client/server | ✅ | Handshake + data + reply through 2 emulators + Go gateway; also AP STA↔AP. One flake noted: first data segment occasionally lost under tight timing (retransmit covers it when timers are pumped). |
 | HTTP client/server | ✅ | Client: `GET http://example.com/` → `HTTP/1.1 200 OK` via gateway NAT/internet. Server: Arduino-style static handler on :8080, peer GET → `200 OK` (verified emulator↔emulator). |
+| HTTPS (TLS client) | ✅ transport | Arduino-Pico BearSSL client (`test-firmware/arduino/tlshttps/`, FQBN `rp2040:rp2040:rpipicow`) through the unified gateway to `test-firmware/tls_server.py`: `TLS-IP=192.168.4.2` → `TLS-CONNECTED` → `TLS-DATA:...HTTPS` → `TLS-DONE`. Certificate validation skipped (`setInsecure()`), so this proves TLS transport, not PKI. Needs the live gateway+bridge+TLS server (not sweep-locked). |
 | DNS | ✅ | `example.com` → 104.20.23.154 and `test.mosquitto.org` → 54.36.178.49 via gateway NAT. Guest needs `setDNS(gw)` (fake DHCP is off with `-nodhcp`) and `sys_check_timeouts()` pumped. |
 | MQTT | ✅ | PubSubClient to `test.mosquitto.org:1883`: CONN + SUBSCRIBE + PUBLISH + received own `hello-mqtt` (full broker round-trip). |
 | CoAP / CoAP server | ✅ | coap-simple client GET ↔ server (`/test` → `ok-coap`, 7 B payload) over room UDP. Needs `coap.loop()` + `sys_check_timeouts()` pumped both ends. |
@@ -109,7 +110,7 @@ the classic offload behavior (host-stack or proxy sockets).
 |---|---|---|---|---|---|
 | RootCanal (`pip install rootcanal`) | standalone virtual controller (ex-Android CTS) | highest — MP init passes with zero shims | H4/TCP `:6402` (new connection = new controller) | pip package | ✅ default backend |
 | Bumble virtual controller (`bumble.apps.controllers`) | minimal test controller + rich apps | partial — needs bridge `--short-circuit fc01,0c63,0c6d,2017` + canned `2060`/encrypt replies | H4/TCP | `pip install bumble` | ✅ apps/peers (scan, GATT), controller needs shims |
-| Internal responder (`src/cyw43.c`) | ATT DB + loopback LE-U link | ADV + GATT (MTU/Read/Write, handles 0x0010–0x0012, link 0x0042) | in-emulator | nothing | ✅ offline default |
+| Internal responder (`src/cyw43.c`) | ATT DB + loopback LE-U link | ADV + GATT (MTU/Read/Write, handles 0x0010–0x0012, link 0x0042); 128-bit UUIDs, 251B extended advertising, real AES `LE_Encrypt` | in-emulator | nothing | ✅ offline default (SMP pairing still stubbed) |
 | Physical `hci0` via `bumble-hci-bridge` | real silicon (here: Realtek) | exact | `hci-socket:N` | adapter DOWN + root (EPERM verified as user) | 🟡 documented, needs root session |
 | BlueZ `btvirt` / VHCI attach | kernel virtual controllers | n/a here | VHCI `/dev/vhci` | not installed + root-only node | 🟡 deferred |
 | Zephyr `native_sim` | production controller, H4/TCP `--bt-dev=` | highest (spec-conformant) | bridge-compatible as-is | west + toolchain + build | 🟡 deferred backstop |

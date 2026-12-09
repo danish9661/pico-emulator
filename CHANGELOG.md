@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Added - HTTPS/TLS guest proof (BearSSL through the unified gateway)
+
+New Arduino-Pico sketch `test-firmware/arduino/tlshttps/` (FQBN
+`rp2040:rp2040:rpipicow` — the plain-`rpipico` build silently lacks the
+CYW43 driver and never joins; verified) plus a self-signed one-shot
+server `test-firmware/tls_server.py`. Verified live:
+`TLS-IP=192.168.4.2` → `TLS-CONNECTED` → `TLS-DATA:...HTTPS` →
+`TLS-DONE`, server saw `GET / HTTP/1.0`. Certificate validation is
+skipped (`setInsecure()`), so this proves end-to-end TLS transport
+(guest BearSSL/lwIP through gateway DHCP/NAT), not PKI validation.
+
 ### Added - ENC28J60 Ethernet module (pico-enc board)
 
 New register-level ENC28J60 model (`src/enc28j60.c`, `-board pico-enc`):
