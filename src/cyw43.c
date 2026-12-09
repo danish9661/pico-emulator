@@ -590,6 +590,28 @@ struct bt_gatt_link_state {
     uint32_t smp_passcode;
     int smp_have_passcode;
     int smp_role;          /* pair role we act in: 0=slave(responder), 1=master */
+    /* Secure Connections state. */
+    int smp_sc;              /* 1 = SC negotiated (AuthReq bit5 both) */
+    uint8_t smp_dhkey_priv[32];
+    uint8_t smp_ecdh_pub[64]; /* our public key (Ux||Uy, LE halves) */
+    uint8_t smp_ecdh_peer[64];
+    uint8_t smp_dhkey[32];
+    uint8_t smp_mackey[16];
+    uint8_t smp_ltk_sc[16];
+    uint8_t smp_t_sc[16];       /* f5 salt output T */
+    uint8_t smp_peer_dhcheck[16];
+    uint8_t smp_my_dhcheck[16];
+    int smp_sc_have_ecdh;
+    int smp_sc_dhkey_done;
+    int smp_sc_peer_key_done;
+    int smp_sc_my_dhcheck_done;
+    int smp_sc_peer_dhcheck_done;
+    int smp_sc_requested;    /* initiator: send SC bit in Pairing Request */
+    int smp_sc_peer_nonce_done;
+    int smp_sc_peer_round;   /* completed peer Confirm/Random rounds */
+    int smp_sc_my_sent;      /* Confirm/Random rounds sent */
+    int smp_sc_peer_cfm_done;
+    uint32_t smp_nc_value;   /* Numeric Comparison value (g2), 0 if n/a */
 };
 static int bt_gatt_link_by_peer(const uint8_t *peer);
 static int bt_gatt_link_by_handle(uint16_t h);
@@ -2889,7 +2911,11 @@ static void aes_cmac_chain(const uint8_t key[16], const uint8_t *msg, int mlen,
     aes128_expand(key, rk);
     memset(Y, 0, sizeof(Y));
     int full = mlen / 16;
-    for (int b = 0; b < full; b++) {
+    /* CBC every complete block except a complete final block, which
+     * is XORed with K1 below (encrypting it plain first would
+     * double-encrypt the tail). */
+    int cbc_blocks = (mlen % 16 == 0) ? full - 1 : full;
+    for (int b = 0; b < cbc_blocks; b++) {
         uint8_t blk[16];
         for (int i = 0; i < 16; i++) blk[i] = (uint8_t)(msg[b * 16 + i] ^ Y[i]);
         aes128_encrypt_block(rk, blk, Y);
@@ -2938,7 +2964,8 @@ static void aes_cmac_chain(const uint8_t key[16], const uint8_t *msg, int mlen,
             carry = (L[i] & 0x80) ? 1 : 0;
         }
         if (msb) K1[15] ^= 0x87;
-        for (int i = 0; i < 16; i++) Y[i] ^= K1[i];
+        for (int i = 0; i < 16; i++)
+            Y[i] = (uint8_t)(msg[(full - 1) * 16 + i] ^ K1[i] ^ Y[i]);
         aes128_encrypt_block(rk, Y, out16);
     }
 }
@@ -2986,11 +3013,11 @@ static void smp_c1(const uint8_t tk[16], const uint8_t randv[16],
  * 0x88B6 frame payload with CID tag 0xF2 (see room RX). */
 static void bt_smp_send_cid6_on(int li, const uint8_t *pdu, int len) {
     uint16_t conn;
-    uint8_t acl[4 + 4 + 64];
+    uint8_t acl[4 + 4 + 65];
     if (li < 0) li = 0;
     if (li >= BT_GATT_MAX_LINKS || !bt_gatt_links[li].active) return;
     conn = bt_gatt_links[li].handle;
-    if (len < 1 || len > 64) return;
+    if (len < 1 || len > 65) return;   /* 65 = SC Public Key PDU */
     acl[0] = conn & 0xFF; acl[1] = ((conn >> 8) & 0x0F) | 0x20;
     acl[2] = (uint8_t)((len + 2) & 0xFF); acl[3] = (uint8_t)((len + 2) >> 8);
     acl[4] = (uint8_t)(len & 0xFF); acl[5] = (uint8_t)(len >> 8);
@@ -3012,7 +3039,7 @@ static void bt_smp_send_cid6_on(int li, const uint8_t *pdu, int len) {
      * second instance's guest stack completes its side. Loopback
      * (peer == our MAC) is skipped by the RX echo guard. */
     {
-        uint8_t tagged[1 + 64];
+        uint8_t tagged[1 + 65];
         tagged[0] = 0xF2;
         memcpy(tagged + 1, pdu, (size_t)len);
         bt_gatt_route_room_att_on(li, tagged, len + 1);
@@ -3042,6 +3069,17 @@ static void bt_smp_reset_link(int li) {
     bt_gatt_links[li].smp_bonded = 0;
     bt_gatt_links[li].smp_have_peer_req = 0;
     bt_gatt_links[li].smp_role = 0;
+    bt_gatt_links[li].smp_sc = 0;
+    bt_gatt_links[li].smp_sc_have_ecdh = 0;
+    bt_gatt_links[li].smp_sc_dhkey_done = 0;
+    bt_gatt_links[li].smp_sc_peer_key_done = 0;
+    bt_gatt_links[li].smp_sc_my_dhcheck_done = 0;
+    bt_gatt_links[li].smp_sc_peer_dhcheck_done = 0;
+    bt_gatt_links[li].smp_sc_peer_cfm_done = 0;
+    bt_gatt_links[li].smp_sc_peer_nonce_done = 0;
+    bt_gatt_links[li].smp_sc_peer_round = 0;
+    bt_gatt_links[li].smp_sc_my_sent = 0;
+    bt_gatt_links[li].smp_nc_value = 0;
     bt_gatt_links[li].smp_passcode = pc;
     bt_gatt_links[li].smp_have_passcode = have;
     memcpy(bt_gatt_links[li].smp_ia, ia, 6);
@@ -3140,8 +3178,9 @@ static void bt_smp_raise_pair_complete(int li, uint8_t status) {
 static void bt_smp_finish(int li) {
     struct bt_gatt_link_state *L = &bt_gatt_links[li];
     L->smp_stage = 'd';
-    if (L->smp_role == 0) {
-        /* Responder distributes LTK in Encryption Info. */
+    if (L->smp_role == 0 && !L->smp_sc) {
+        /* Responder distributes LTK in Encryption Info (legacy only;
+         * SC derives the LTK via f5 on both sides). */
         bt_smp_send_encryption_info(li);
     }
     bt_smp_raise_pair_complete(li, 0x00);
@@ -3151,6 +3190,268 @@ static void bt_smp_finish(int li) {
     if (CYW43_DBG)
         fprintf(stderr, "[CYW43] SMP paired li=%d role=%d bonded=%d\n",
                 li, L->smp_role, L->smp_bonded);
+}
+
+static void p256_make_keypair(const uint8_t priv_le[32], uint8_t pub_le[64]);
+static int p256_validate_pubkey(const uint8_t pub_le[64]);
+static int p256_dhkey(const uint8_t priv_le[32], const uint8_t peer_pub_le[64],
+                      uint8_t out_x_le[32]);
+
+/* ---- Secure Connections helpers (Vol 3 Part H 3.5.5/3.5.6) ---- */
+/* f4(U,V,X,Z) = AES-CMAC_X(U || V || Z) truncated to 16B.
+ * Keys are stored in LE wire order; f4/g2 consume big-endian halves
+ * (btstack's internal ec_q order, verified against its debug key):
+ * reverse each 32B coordinate half when building the CMAC input. */
+static void smp_f4(const uint8_t *U, const uint8_t *V, const uint8_t X[16],
+                   uint8_t Z, uint8_t out[16]) {
+    uint8_t msg[65];
+    for (int i = 0; i < 32; i++) msg[i] = U[31 - i];
+    for (int i = 0; i < 32; i++) msg[32 + i] = V[31 - i];
+    msg[64] = Z;
+    aes_cmac_chain(X, msg, 65, out);
+}
+/* f5 salt step: T = AES-CMAC_salt(DHKey). */
+static void smp_f5_salt(const uint8_t dhkey[32], uint8_t t[16]) {
+    static const uint8_t salt[16] =
+        {0x6C,0x88,0x83,0x91,0xAA,0xF5,0xA5,0x38,0x60,0x37,0x0B,0xDB,0x5A,0x60,0x83,0xBE};
+    aes_cmac_chain(salt, dhkey, 32, t);
+}
+/* f5 MacKey/LTK step: counter 0 (MacKey) or 1 (LTK) sharing the tail. */
+static void smp_f5_key(const uint8_t T[16], const uint8_t N1[16],
+                       const uint8_t N2[16], const uint8_t A1[7],
+                       const uint8_t A2[7], int ltk, uint8_t out[16]) {
+    static const uint8_t keyid[4] = {0x62, 0x74, 0x6C, 0x65}; /* "btle" */
+    static const uint8_t len256[2] = {0x01, 0x00};
+    uint8_t msg[53];
+    msg[0] = ltk ? 1 : 0;
+    memcpy(msg + 1, keyid, 4);
+    memcpy(msg + 5, N1, 16);
+    memcpy(msg + 21, N2, 16);
+    memcpy(msg + 37, A1, 7);
+    memcpy(msg + 44, A2, 7);
+    memcpy(msg + 51, len256, 2);
+    aes_cmac_chain(T, msg, 53, out);
+}
+/* f6(N1,N2,R,IOCap,A1,A2) with MacKey W. IOCap = {AuthReq,OOB,IOCap}. */
+static void smp_f6(const uint8_t W[16], const uint8_t N1[16],
+                   const uint8_t N2[16], const uint8_t R[16],
+                   const uint8_t iocap[3], const uint8_t A1[7],
+                   const uint8_t A2[7], uint8_t out[16]) {
+    uint8_t msg[65];
+    memcpy(msg, N1, 16);
+    memcpy(msg + 16, N2, 16);
+    memcpy(msg + 32, R, 16);
+    memcpy(msg + 48, iocap, 3);
+    memcpy(msg + 51, A1, 7);
+    memcpy(msg + 58, A2, 7);
+    aes_cmac_chain(W, msg, 65, out);
+}
+/* g2 numeric comparison value: AES-CMAC_X(U||V||Y) mod 1000000. */
+static uint32_t smp_g2(const uint8_t *U, const uint8_t *V,
+                       const uint8_t X[16], const uint8_t Y[16]) {
+    uint8_t msg[80], out[16];
+    for (int i = 0; i < 32; i++) msg[i] = U[31 - i];
+    for (int i = 0; i < 32; i++) msg[32 + i] = V[31 - i];
+    memcpy(msg + 64, Y, 16);
+    aes_cmac_chain(X, msg, 80, out);
+    return ((uint32_t)out[12] << 24 | (uint32_t)out[13] << 16 |
+            (uint32_t)out[14] << 8 | out[15]) % 1000000u;
+}
+/* A1/A2 7-byte address+type blocks for f5/f6 (type first, then LE addr). */
+static void smp_addr7(uint8_t out[7], uint8_t atype, const uint8_t addr[6]) {
+    out[0] = atype;
+    memcpy(out + 1, addr, 6);
+}
+
+
+/* ---- Secure Connections exchange ---- */
+static void bt_smp_sc_generate_keypair(int li) {
+    struct bt_gatt_link_state *L = &bt_gatt_links[li];
+    /* Deterministic per-link keys for the harness (peer-visible only
+     * through the wire PDU); never zero (would be invalid pubkey). */
+    memset(L->smp_dhkey_priv, 0, sizeof(L->smp_dhkey_priv));
+    for (int i = 0; i < 32; i++)
+        L->smp_dhkey_priv[i] = (uint8_t)(0x30 + 7 * i + li);
+    L->smp_dhkey_priv[0] |= 0x01;
+    p256_make_keypair(L->smp_dhkey_priv, L->smp_ecdh_pub);
+    L->smp_sc_have_ecdh = 1;
+}
+static void bt_smp_sc_send_public_key(int li) {
+    struct bt_gatt_link_state *L = &bt_gatt_links[li];
+    uint8_t p[65];
+    p[0] = 0x0C;                          /* Pairing Public Key */
+    memcpy(p + 1, L->smp_ecdh_pub, 64);
+    bt_smp_send_cid6_on(li, p, 65);
+    L->smp_sc_peer_key_done = 0;
+}
+static int bt_smp_sc_compute_dhkey(int li) {
+    struct bt_gatt_link_state *L = &bt_gatt_links[li];
+    if (!L->smp_sc_have_ecdh) bt_smp_sc_generate_keypair(li);
+    if (memcmp(L->smp_ecdh_peer, L->smp_ecdh_pub, 64) == 0) return 0;
+    if (!p256_validate_pubkey(L->smp_ecdh_peer)) return 0;
+    /* p256_dhkey returns LE X; f5 consumes big-endian DHKey
+     * (btstack order), so store the reversed copy in smp_dhkey. */
+    {
+        uint8_t dh_le[32];
+        if (!p256_dhkey(L->smp_dhkey_priv, L->smp_ecdh_peer, dh_le)) return 0;
+        for (int i = 0; i < 32; i++) L->smp_dhkey[i] = dh_le[31 - i];
+    }
+    {
+        int allff = 1;
+        for (int i = 0; i < 32; i++) if (L->smp_dhkey[i] != 0xFF) allff = 0;
+        if (allff) return 0;              /* DHKey check failed (spec) */
+    }
+    /* f5 salt only here; MacKey/LTK are (re)derived in finish_keys
+     * once both nonces are known, in initiator-first order. */
+    smp_f5_salt(L->smp_dhkey, L->smp_t_sc);
+    L->smp_sc_dhkey_done = 1;
+    return 1;
+}
+static void bt_smp_sc_finish_keys(int li) {
+    /* Re-derive MacKey with correct nonce order now both nonces known:
+     * initiator: N1=Na (ours), N2=Nb (peer). responder: N1=Nb? Spec:
+     * f5 MacKey uses N1 = initiator nonce, N2 = responder nonce from
+     * either side's viewpoint -- i.e. always (Na, Nb). */
+    struct bt_gatt_link_state *L = &bt_gatt_links[li];
+    const uint8_t *Na = L->smp_nc;   /* initiator nonce */
+    const uint8_t *Nb = L->smp_nr;   /* responder nonce */
+    uint8_t A1[7], A2[7];
+    smp_addr7(A1, L->smp_iat, L->smp_ia);
+    smp_addr7(A2, L->smp_rat, L->smp_ra);
+    smp_f5_key(L->smp_t_sc, Na, Nb, A1, A2, 0, L->smp_mackey);
+    smp_f5_key(L->smp_t_sc, Na, Nb, A1, A2, 1, L->smp_ltk_sc);
+    memcpy(L->smp_ltk, L->smp_ltk_sc, 16);
+    L->smp_bonded = 1;
+    if (L->smp_sc_have_ecdh && L->smp_sc_peer_key_done) {
+        /* Both sides compute g2(PKa, PKb, Na, Nb): initiator keys and
+         * nonces first regardless of local role. */
+        const uint8_t *U = (L->smp_role == 1) ? L->smp_ecdh_pub : L->smp_ecdh_peer;
+        const uint8_t *V = (L->smp_role == 1) ? L->smp_ecdh_peer : L->smp_ecdh_pub;
+        const uint8_t *X = L->smp_nc;   /* Na (initiator nonce) */
+        const uint8_t *Y = L->smp_nr;   /* Nb (responder nonce) */
+        L->smp_nc_value = smp_g2(U, V, X, Y);
+    }
+}
+static void bt_smp_sc_send_dhkey_check(int li) {
+    struct bt_gatt_link_state *L = &bt_gatt_links[li];
+    uint8_t p[17], A1[7], A2[7], ioa[3], iob[3];
+    smp_addr7(A1, L->smp_iat, L->smp_ia);
+    smp_addr7(A2, L->smp_rat, L->smp_ra);
+    ioa[0] = L->smp_preq[3]; ioa[1] = L->smp_preq[2]; ioa[2] = L->smp_preq[1];
+    iob[0] = L->smp_presp[3]; iob[1] = L->smp_presp[2]; iob[2] = L->smp_presp[1];
+    /* R = 0^128 for non-OOB (btstack sm_ra/sm_rb remain zero). */
+    {
+        uint8_t r0[16] = {0};
+        if (L->smp_role == 0) /* responder: own = Nb, peer = Na */
+            smp_f6(L->smp_mackey, L->smp_nr, L->smp_nc, r0, iob, A2, A1, L->smp_my_dhcheck);
+        else                  /* initiator: own = Na, peer = Nb */
+            smp_f6(L->smp_mackey, L->smp_nc, L->smp_nr, r0, ioa, A1, A2, L->smp_my_dhcheck);
+    }
+    L->smp_sc_my_dhcheck_done = 1;
+    p[0] = 0x0D;                          /* DHKey Check */
+    memcpy(p + 1, L->smp_my_dhcheck, 16);
+    bt_smp_send_cid6_on(li, p, 17);
+}
+static int bt_smp_sc_verify_dhkey_check(int li) {
+    struct bt_gatt_link_state *L = &bt_gatt_links[li];
+    uint8_t calc[16], A1[7], A2[7], ioa[3], iob[3];
+    smp_addr7(A1, L->smp_iat, L->smp_ia);
+    smp_addr7(A2, L->smp_rat, L->smp_ra);
+    ioa[0] = L->smp_preq[3]; ioa[1] = L->smp_preq[2]; ioa[2] = L->smp_preq[1];
+    iob[0] = L->smp_presp[3]; iob[1] = L->smp_presp[2]; iob[2] = L->smp_presp[1];
+    {
+        uint8_t r0[16] = {0};
+        if (L->smp_role == 0)
+            smp_f6(L->smp_mackey, L->smp_nc, L->smp_nr, r0, ioa, A1, A2, calc);
+        else
+            smp_f6(L->smp_mackey, L->smp_nr, L->smp_nc, r0, iob, A2, A1, calc);
+    }
+    return memcmp(calc, L->smp_peer_dhcheck, 16) == 0;
+}
+
+/* ---- SC Confirm/Random round machinery ---- *
+ * btstack/spec order: both sides send Public Key, compute DHKey,
+ * then exchange Confirm+Random (1 round for Just Works / Numeric
+ * Comparison, 20 rounds of f4 for Passkey Entry, one passcode bit
+ * per round in Z). Peer Confirm/Random may arrive in either order;
+ * flags + advance() make the exchange order-insensitive. */
+static int smp_sc_total_rounds(int li) {
+    return bt_gatt_links[li].smp_have_passcode ? 20 : 1;
+}
+static uint8_t smp_sc_z(int li, int round) {
+    struct bt_gatt_link_state *L = &bt_gatt_links[li];
+    if (!L->smp_have_passcode) return 0;
+    uint32_t pc = L->smp_passcode % 1000000u;
+    return (uint8_t)(0x80u | ((pc >> round) & 1u));
+}
+static void bt_smp_sc_send_confirm_random(int li, int round) {
+    struct bt_gatt_link_state *L = &bt_gatt_links[li];
+    uint8_t cfm[17], rnd[17], out[16];
+    /* Local f4 = f4(own pub, peer pub, local nonce): initiator
+     * Na = A0..AF, responder Nb = B0..BF (fixed per link). */
+    uint8_t *my_nonce = (L->smp_role == 1) ? L->smp_nc : L->smp_nr;
+    uint8_t base = (L->smp_role == 1) ? 0xA0 : 0xB0;
+    for (int k = 0; k < 16; k++) my_nonce[k] = (uint8_t)(base + k);
+    smp_f4(L->smp_ecdh_pub, L->smp_ecdh_peer, my_nonce,
+           smp_sc_z(li, round), out);
+    cfm[0] = 0x03;
+    memcpy(cfm + 1, out, 16);
+    bt_smp_send_cid6_on(li, cfm, 17);
+    rnd[0] = 0x04;
+    memcpy(rnd + 1, my_nonce, 16);
+    bt_smp_send_cid6_on(li, rnd, 17);
+    L->smp_sc_my_sent = round + 1;
+}
+static int bt_smp_sc_verify_peer_confirm(int li, int round) {
+    struct bt_gatt_link_state *L = &bt_gatt_links[li];
+    /* Peer f4 = f4(peer pub, own pub, peer nonce). */
+    uint8_t *peer_nonce = (L->smp_role == 1) ? L->smp_nr : L->smp_nc;
+    uint8_t exp[16];
+    smp_f4(L->smp_ecdh_peer, L->smp_ecdh_pub, peer_nonce,
+           smp_sc_z(li, round), exp);
+    return memcmp(exp, L->smp_peer_cfm, 16) == 0;
+}
+static void bt_smp_sc_enter_dhcheck_phase(int li) {
+    struct bt_gatt_link_state *L = &bt_gatt_links[li];
+    bt_smp_sc_finish_keys(li);
+    L->smp_stage = 'k';
+    if (L->smp_role == 1) {
+        /* Initiator sends its DHKey Check first. */
+        bt_smp_sc_send_dhkey_check(li);
+        if (L->smp_sc_peer_dhcheck_done) {
+            if (!bt_smp_sc_verify_dhkey_check(li)) {
+                bt_smp_send_pairing_failed(li, 0x04);
+                return;
+            }
+            bt_smp_finish(li);
+        }
+    } else if (L->smp_sc_peer_dhcheck_done) {
+        if (!bt_smp_sc_verify_dhkey_check(li)) {
+            bt_smp_send_pairing_failed(li, 0x04);
+            return;
+        }
+        bt_smp_sc_send_dhkey_check(li);
+        bt_smp_finish(li);
+    }
+}
+static void bt_smp_sc_advance(int li) {
+    struct bt_gatt_link_state *L = &bt_gatt_links[li];
+    if (L->smp_stage == 'k' || L->smp_stage == 'd') return;
+    if (!L->smp_sc_peer_key_done || !L->smp_sc_dhkey_done) return;
+    if (!L->smp_sc_peer_cfm_done || !L->smp_sc_peer_nonce_done) return;
+    if (!bt_smp_sc_verify_peer_confirm(li, L->smp_sc_peer_round)) {
+        bt_smp_send_pairing_failed(li, 0x04);
+        return;
+    }
+    L->smp_sc_peer_round++;
+    L->smp_sc_peer_cfm_done = 0;
+    L->smp_sc_peer_nonce_done = 0;
+    if (L->smp_sc_peer_round < smp_sc_total_rounds(li)) {
+        if (L->smp_sc_my_sent <= L->smp_sc_peer_round)
+            bt_smp_sc_send_confirm_random(li, L->smp_sc_peer_round);
+    } else {
+        bt_smp_sc_enter_dhcheck_phase(li);
+    }
 }
 
 /* TK selection (legacy): passkey -> 16B LE passcode; else all-zero. */
@@ -3191,12 +3492,21 @@ static void bt_smp_handle_on(int li, const uint8_t *pdu, int len) {
         L->smp_presp[0] = 0x02;
         L->smp_presp[1] = 0x03;                 /* NoInputNoOutput */
         L->smp_presp[2] = 0x00;
-        L->smp_presp[3] = (uint8_t)(0x04 | (L->smp_authreq & 0x08));
+        L->smp_presp[3] = (uint8_t)(0x04 | (L->smp_authreq & 0x08) |
+                                   ((L->smp_authreq & 0x20) ? 0x20 : 0x00));
         L->smp_presp[4] = L->smp_have_passcode ? 16 : 7;
         L->smp_presp[5] = 0x00;
         L->smp_presp[6] = 0x01;                 /* responder LTK key */
         bt_smp_send_cid6_on(li, L->smp_presp, 7);
-        L->smp_stage = 'a';                     /* await peer Confirm */
+        L->smp_sc = (L->smp_authreq & 0x20) && (L->smp_presp[3] & 0x20);
+        if (L->smp_sc) {
+            /* Secure Connections: responder sends its Public Key next. */
+            bt_smp_sc_generate_keypair(li);
+            bt_smp_sc_send_public_key(li);
+            L->smp_stage = 'p';                 /* await peer Public Key */
+        } else {
+            L->smp_stage = 'a';                 /* await peer Confirm */
+        }
         return;
     }
     case 0x02: { /* Pairing Response: peer is responder, we initiated. */
@@ -3208,12 +3518,30 @@ static void bt_smp_handle_on(int li, const uint8_t *pdu, int len) {
          * A stray response with no state is a protocol error. */
         if (L->smp_stage != 'i') { bt_smp_send_pairing_failed(li, 0x04); return; }
         L->smp_role = 1;
+        /* Snapshot was taken as (peer, local) at link_up; as initiator
+         * the effective pair is (local, peer): swap to role order. */
+        {
+            uint8_t t6[6], tt;
+            memcpy(t6, L->smp_ia, 6);
+            memcpy(L->smp_ia, L->smp_ra, 6);
+            memcpy(L->smp_ra, t6, 6);
+            tt = L->smp_iat; L->smp_iat = L->smp_rat; L->smp_rat = tt;
+        }
         L->smp_have_peer_req = 1;
         L->smp_io_m = pdu[1];
         L->smp_authreq = pdu[3];
         memset(L->smp_presp, 0, sizeof(L->smp_presp));
         memcpy(L->smp_presp, pdu, len < 16 ? (size_t)len : 16);
         bt_smp_derive_tk(li);
+        L->smp_sc = (L->smp_preq[3] & 0x20) && (L->smp_presp[3] & 0x20);
+        if (L->smp_sc) {
+            /* SC initiator: send Public Key, await responder's. */
+            bt_smp_sc_generate_keypair(li);
+            bt_smp_sc_send_public_key(li);
+            L->smp_stage = 'p';
+            (void)our_req;
+            return;
+        }
         /* Initiator sends Confirm(Nc) first. */
         {
 
@@ -3232,6 +3560,16 @@ static void bt_smp_handle_on(int li, const uint8_t *pdu, int len) {
     }
     case 0x03: { /* Confirm */
         if (len < 17) { bt_smp_send_pairing_failed(li, 0x04); return; }
+        if (L->smp_sc) {
+            if (L->smp_stage == 'k' || L->smp_stage == 'd') {
+                bt_smp_send_pairing_failed(li, 0x04);
+                return;
+            }
+            memcpy(L->smp_peer_cfm, pdu + 1, 16);
+            L->smp_sc_peer_cfm_done = 1;
+            bt_smp_sc_advance(li);
+            return;
+        }
         if (L->smp_stage == 'a' && L->smp_role == 0) {
             /* Responder: remember peer confirm, answer with ours. */
 
@@ -3262,6 +3600,19 @@ static void bt_smp_handle_on(int li, const uint8_t *pdu, int len) {
     }
     case 0x04: { /* Random */
         if (len < 17) { bt_smp_send_pairing_failed(li, 0x04); return; }
+        if (L->smp_sc) {
+            if (L->smp_stage == 'k' || L->smp_stage == 'd') {
+                bt_smp_send_pairing_failed(li, 0x04);
+                return;
+            }
+            /* Peer nonce lands in the initiator/responder slot by
+             * peer role, not by ours: initiator peer is responder. */
+            if (L->smp_role == 1) memcpy(L->smp_nr, pdu + 1, 16);
+            else                  memcpy(L->smp_nc, pdu + 1, 16);
+            L->smp_sc_peer_nonce_done = 1;
+            bt_smp_sc_advance(li);
+            return;
+        }
         if (L->smp_stage == 'r' && L->smp_role == 0) {
 
             uint8_t exp[16], rnd_key[8];
@@ -3304,6 +3655,35 @@ static void bt_smp_handle_on(int li, const uint8_t *pdu, int len) {
         bt_smp_send_pairing_failed(li, 0x04);
         return;
     }
+    case 0x0C: { /* Pairing Public Key (Secure Connections) */
+        if (!L->smp_sc) { bt_smp_send_pairing_failed(li, 0x04); return; }
+        if (len < 65) { bt_smp_send_pairing_failed(li, 0x04); return; }
+        memcpy(L->smp_ecdh_peer, pdu + 1, 64);
+        L->smp_sc_peer_key_done = 1;
+        if (!bt_smp_sc_compute_dhkey(li)) {
+            bt_smp_send_pairing_failed(li, 0x04);
+            return;
+        }
+        /* Both roles answer peer Public Key with Confirm+Random
+         * round 0 (responder's own PK went out after Response). */
+        bt_smp_sc_send_confirm_random(li, 0);
+        L->smp_stage = 'a';
+        bt_smp_sc_advance(li);
+        return;
+    }
+    case 0x0D: { /* DHKey Check (Secure Connections) */
+        if (!L->smp_sc || len < 17) { bt_smp_send_pairing_failed(li, 0x04); return; }
+        memcpy(L->smp_peer_dhcheck, pdu + 1, 16);
+        L->smp_sc_peer_dhcheck_done = 1;
+        if (L->smp_stage != 'k') return;  /* verified on phase entry */
+        if (!bt_smp_sc_verify_dhkey_check(li)) {
+            bt_smp_send_pairing_failed(li, 0x04);
+            return;
+        }
+        if (L->smp_role == 0) bt_smp_sc_send_dhkey_check(li);
+        bt_smp_finish(li);
+        return;
+    }
     case 0x05: /* Pairing Failed */
         L->smp_err = (len >= 2) ? pdu[1] : 0x04;
         L->smp_stage = 0;
@@ -3337,10 +3717,14 @@ static void bt_smp_handle_on(int li, const uint8_t *pdu, int len) {
 /* Initiator entry point (tests / a future guest-drive hook): send
  * Pairing Request on CID 6 and arm the initiator state machine. */
 int bt_smp_test_start_pairing(int li) {
-    static const uint8_t req[7] = {0x01, 0x03, 0x00, 0x04, 7, 0x00, 0x01};
+    static const uint8_t req_base[7] = {0x01, 0x03, 0x00, 0x04, 7, 0x00, 0x01};
+    uint8_t req[7];
+    memcpy(req, req_base, 7);
     if (li < 0) li = 0;
     if (li >= BT_GATT_MAX_LINKS || !bt_gatt_links[li].active) return 0;
+    if (bt_gatt_links[li].smp_sc_requested) req[3] |= 0x20;  /* SC bit */
     bt_smp_reset_link(li);
+    bt_gatt_links[li].smp_sc_requested = (req[3] & 0x20) ? 1 : 0;
     bt_gatt_links[li].smp_role = 1;
     bt_gatt_links[li].smp_stage = 'i';
     memset(bt_gatt_links[li].smp_preq, 0, sizeof(bt_gatt_links[li].smp_preq));
@@ -3408,11 +3792,329 @@ void bt_smp_test_set_local_random_addr(const uint8_t addr[6]) {
         }
     }
 }
+void bt_smp_test_set_sc_requested(int li, int on) {
+    if (li < 0) li = 0;
+    if (li < BT_GATT_MAX_LINKS) bt_gatt_links[li].smp_sc_requested = on ? 1 : 0;
+}
+int bt_smp_test_get_nc_value(int li, uint32_t *out) {
+    if (li < 0) li = 0;
+    if (!out || li >= BT_GATT_MAX_LINKS) return 0;
+    *out = bt_gatt_links[li].smp_nc_value;
+    return 1;
+}
+int bt_smp_test_is_sc(int li) {
+    if (li < 0) li = 0;
+    if (li >= BT_GATT_MAX_LINKS) return -1;
+    return bt_gatt_links[li].smp_sc;
+}
+void bt_smp_test_clear_passcode_link(int li) {
+    if (li < 0) li = 0;
+    if (li < BT_GATT_MAX_LINKS) bt_gatt_links[li].smp_have_passcode = 0;
+}
+void bt_smp_test_set_passcode_link(int li, uint32_t passcode) {
+    if (li < 0) li = 0;
+    if (li >= BT_GATT_MAX_LINKS) return;
+    bt_gatt_links[li].smp_passcode = passcode % 1000000u;
+    bt_gatt_links[li].smp_have_passcode = 1;
+}
+/* Pin the role-effective SMP address snapshot for a link (the stored
+ * slots are initiator/responder order). Unit tests use this to give
+ * two shuttle links one consistent device pair. */
+void bt_smp_test_set_smp_addrs(int li, const uint8_t ia[6], int iat,
+                               const uint8_t ra[6], int rat) {
+    if (li < 0) li = 0;
+    if (li >= BT_GATT_MAX_LINKS || !ia || !ra) return;
+    memcpy(bt_gatt_links[li].smp_ia, ia, 6);
+    bt_gatt_links[li].smp_iat = iat ? 1 : 0;
+    memcpy(bt_gatt_links[li].smp_ra, ra, 6);
+    bt_gatt_links[li].smp_rat = rat ? 1 : 0;
+}
 int bt_smp_test_dispatch(int li, const uint8_t *pdu, int len) {
     if (li < 0) li = 0;
     if (li >= BT_GATT_MAX_LINKS || !bt_gatt_links[li].active) return 0;
     bt_smp_handle_on(li, pdu, len);
     return 1;
+}
+
+
+/* =====================================================================
+ * P-256 (secp256r1) for SMP Secure Connections.
+ * Field arithmetic follows the public-domain µECC vli_* structure
+ * (32-bit words): schoolbook multiply + vli_mmod_fast reduction
+ * (NSA Suite-B routines), affine double-and-add scalar multiplication.
+ * Verified against NIST vectors in test_p256_ecdh.
+ * ===================================================================== */
+typedef uint32_t p256w_t;
+typedef struct { p256w_t v[8]; } p256_t;
+
+static const p256_t P256_P = {{0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0x00000000u,
+                               0x00000000u, 0x00000000u, 0x00000001u, 0xFFFFFFFFu}};
+static const p256_t P256_A = {{0xFFFFFFFCu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0x00000000u,
+                               0x00000000u, 0x00000000u, 0x00000001u, 0xFFFFFFFFu}};
+static const p256_t P256_B = {{0x27D2604Bu, 0x3BCE3C3Eu, 0xCC53B0F6u, 0x651D06B0u,
+                               0x769886BCu, 0xB3EBBD55u, 0xAA3A93E7u, 0x5AC635D8u}};
+static const p256_t P256_GX = {{0xD898C296u, 0xF4A13945u, 0x2DEB33A0u, 0x77037D81u,
+                                0x63A440F2u, 0xF8BCE6E5u, 0xE12C4247u, 0x6B17D1F2u}};
+static const p256_t P256_GY = {{0x37BF51F5u, 0xCBB64068u, 0x6B315ECEu, 0x2BCE3357u,
+                                0x7C0F9E16u, 0x8EE7EB4Au, 0xFE1A7F9Bu, 0x4FE342E2u}};
+
+static int p256_is_zero(const p256_t *a) {
+    uint32_t z = 0;
+    for (int i = 0; i < 8; i++) z |= a->v[i];
+    return z == 0;
+}
+static int p256_equal(const p256_t *a, const p256_t *b) {
+    uint32_t d = 0;
+    for (int i = 0; i < 8; i++) d |= a->v[i] ^ b->v[i];
+    return d == 0;
+}
+static void p256_from_le(p256_t *out, const uint8_t in[32]) {
+    for (int i = 0; i < 8; i++)
+        out->v[i] = (uint32_t)in[4*i] | ((uint32_t)in[4*i+1] << 8) |
+                    ((uint32_t)in[4*i+2] << 16) | ((uint32_t)in[4*i+3] << 24);
+}
+static void p256_to_le(const p256_t *a, uint8_t out[32]) {
+    for (int i = 0; i < 8; i++) {
+        out[4*i]   = (uint8_t)(a->v[i] & 0xFF);
+        out[4*i+1] = (uint8_t)((a->v[i] >> 8) & 0xFF);
+        out[4*i+2] = (uint8_t)((a->v[i] >> 16) & 0xFF);
+        out[4*i+3] = (uint8_t)((a->v[i] >> 24) & 0xFF);
+    }
+}
+static int p256_cmp(const p256_t *a, const p256_t *b) {
+    for (int i = 7; i >= 0; i--) {
+        if (a->v[i] < b->v[i]) return -1;
+        if (a->v[i] > b->v[i]) return 1;
+    }
+    return 0;
+}
+/* vli_add/vli_sub returning carry/borrow (µECC semantics). */
+static uint32_t p256_vadd(p256_t *r, const p256_t *a, const p256_t *b) {
+    uint64_t c = 0;
+    for (int i = 0; i < 8; i++) {
+        uint64_t t = (uint64_t)a->v[i] + b->v[i] + c;
+        r->v[i] = (uint32_t)t;
+        c = t >> 32;
+    }
+    return (uint32_t)c;
+}
+static uint32_t p256_vsub(p256_t *r, const p256_t *a, const p256_t *b) {
+    uint64_t borrow = 0;
+    for (int i = 0; i < 8; i++) {
+        uint64_t t = (uint64_t)a->v[i] - b->v[i] - borrow;
+        r->v[i] = (uint32_t)t;
+        borrow = (t >> 63) & 1;
+    }
+    return (uint32_t)borrow;
+}
+static void p256_addmod(const p256_t *a, const p256_t *b, p256_t *out) {
+    p256_t r;
+    uint32_t c = p256_vadd(&r, a, b);
+    if (c || p256_cmp(&r, &P256_P) >= 0) p256_vsub(&r, &r, &P256_P);
+    *out = r;
+}
+static void p256_submod(const p256_t *a, const p256_t *b, p256_t *out) {
+    p256_t r;
+    uint32_t borrow = p256_vsub(&r, a, b);
+    if (borrow) p256_vadd(&r, &r, &P256_P);
+    *out = r;
+}
+/* vli_mmod_fast (word-size-4 form), transcribed from µECC. */
+static void p256_reduce512(const uint32_t product[16], p256_t *out) {
+    p256_t result, tmp;
+    int carry;
+    for (int i = 0; i < 8; i++) result.v[i] = product[i];
+    /* s1 */
+    tmp.v[0] = tmp.v[1] = tmp.v[2] = 0;
+    tmp.v[3] = product[11]; tmp.v[4] = product[12];
+    tmp.v[5] = product[13]; tmp.v[6] = product[14];
+    tmp.v[7] = product[15];
+    carry = (int)p256_vadd(&tmp, &tmp, &tmp);
+    carry += (int)p256_vadd(&result, &result, &tmp);
+    /* s2 */
+    tmp.v[3] = product[12]; tmp.v[4] = product[13];
+    tmp.v[5] = product[14]; tmp.v[6] = product[15];
+    tmp.v[7] = 0;
+    carry += (int)p256_vadd(&tmp, &tmp, &tmp);
+    carry += (int)p256_vadd(&result, &result, &tmp);
+    /* s3 */
+    tmp.v[0] = product[8]; tmp.v[1] = product[9]; tmp.v[2] = product[10];
+    tmp.v[3] = tmp.v[4] = tmp.v[5] = 0;
+    tmp.v[6] = product[14]; tmp.v[7] = product[15];
+    carry += (int)p256_vadd(&result, &result, &tmp);
+    /* s4 */
+    tmp.v[0] = product[9]; tmp.v[1] = product[10]; tmp.v[2] = product[11];
+    tmp.v[3] = product[13]; tmp.v[4] = product[14]; tmp.v[5] = product[15];
+    tmp.v[6] = product[13]; tmp.v[7] = product[8];
+    carry += (int)p256_vadd(&result, &result, &tmp);
+    /* d1 */
+    tmp.v[0] = product[11]; tmp.v[1] = product[12]; tmp.v[2] = product[13];
+    tmp.v[3] = tmp.v[4] = tmp.v[5] = 0;
+    tmp.v[6] = product[8]; tmp.v[7] = product[10];
+    carry -= (int)p256_vsub(&result, &result, &tmp);
+    /* d2 */
+    tmp.v[0] = product[12]; tmp.v[1] = product[13];
+    tmp.v[2] = product[14]; tmp.v[3] = product[15];
+    tmp.v[4] = tmp.v[5] = 0;
+    tmp.v[6] = product[9]; tmp.v[7] = product[11];
+    carry -= (int)p256_vsub(&result, &result, &tmp);
+    /* d3 */
+    tmp.v[0] = product[13]; tmp.v[1] = product[14]; tmp.v[2] = product[15];
+    tmp.v[3] = product[8]; tmp.v[4] = product[9]; tmp.v[5] = product[10];
+    tmp.v[6] = 0; tmp.v[7] = product[12];
+    carry -= (int)p256_vsub(&result, &result, &tmp);
+    /* d4 */
+    tmp.v[0] = product[14]; tmp.v[1] = product[15]; tmp.v[2] = 0;
+    tmp.v[3] = product[9]; tmp.v[4] = product[10]; tmp.v[5] = product[11];
+    tmp.v[6] = 0; tmp.v[7] = product[13];
+    carry -= (int)p256_vsub(&result, &result, &tmp);
+
+    if (carry < 0) {
+        do { carry += (int)p256_vadd(&result, &result, &P256_P); } while (carry < 0);
+    } else {
+        while (carry || p256_cmp(&P256_P, &result) != 1) {
+            carry -= (int)p256_vsub(&result, &result, &P256_P);
+        }
+    }
+    *out = result;
+}
+static void p256_mul(const p256_t *a, const p256_t *b, p256_t *out) {
+    uint32_t prod[16] = {0};
+    for (int i = 0; i < 8; i++) {
+        uint64_t carry = 0;
+        for (int j = 0; j < 8; j++) {
+            uint64_t t = (uint64_t)a->v[i] * b->v[j] + prod[i + j] + carry;
+            prod[i + j] = (uint32_t)t;
+            carry = t >> 32;
+        }
+        {
+            uint64_t t = (uint64_t)prod[i + 8] + carry;
+            prod[i + 8] = (uint32_t)t;
+            /* carry out of the top limb folds into prod[i+9] the same
+             * way the next row's inner loop will pick it up only if
+             * i+9 < 16; for i=7 the overflow beyond 512 bits is dropped
+             * here and handled correctly because the true carry out of
+             * limb 15 is zero for inputs < p (product < p^2 < 2^512). */
+            (void)t;
+        }
+    }
+    p256_reduce512(prod, out);
+}
+static void p256_sqr(const p256_t *a, p256_t *out) { p256_mul(a, a, out); }
+static void p256_mod_inv(const p256_t *a, p256_t *out) {
+    static const uint32_t exp_l[8] = {0xFFFFFFFDu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0x00000000u,
+                                      0x00000000u, 0x00000000u, 0x00000001u, 0xFFFFFFFFu};
+    p256_t result = {{1,0,0,0,0,0,0,0}};
+    p256_t base = *a;
+    for (int i = 0; i < 256; i++) {
+        int limb = i / 32, bit = i % 32;
+        if ((exp_l[limb] >> bit) & 1u) {
+            p256_t t; p256_mul(&result, &base, &t); result = t;
+        }
+        if (i != 255) { p256_t t; p256_mul(&base, &base, &t); base = t; }
+    }
+    *out = result;
+}
+typedef struct { p256_t x, y; int inf; } p256_point_t;
+static void p256_point_add(const p256_point_t *P, const p256_point_t *Q,
+                           p256_point_t *R) {
+    p256_t num, den, m, t1, t2;
+    if (P->inf) { *R = *Q; return; }
+    if (Q->inf) { *R = *P; return; }
+    if (p256_equal(&P->x, &Q->x)) {
+        p256_addmod(&P->y, &Q->y, &t2);
+        if (p256_is_zero(&t2)) { R->inf = 1; return; }
+        p256_sqr(&P->x, &t1);                    /* x^2 */
+        p256_addmod(&t1, &t1, &num);             /* 2x^2 */
+        p256_addmod(&num, &t1, &num);            /* 3x^2 */
+        p256_addmod(&num, &P256_A, &num);        /* 3x^2 + a */
+        p256_addmod(&P->y, &P->y, &den);         /* 2y */
+    } else {
+        p256_submod(&Q->y, &P->y, &num);
+        p256_submod(&Q->x, &P->x, &den);
+    }
+    p256_mod_inv(&den, &t2);
+    p256_mul(&num, &t2, &m);
+    p256_sqr(&m, &t1);
+    p256_submod(&t1, &P->x, &t1);
+    p256_submod(&t1, &Q->x, &R->x);
+    p256_submod(&P->x, &R->x, &t2);
+    p256_mul(&m, &t2, &t1);
+    p256_submod(&t1, &P->y, &R->y);
+    R->inf = 0;
+}
+static void p256_point_mul(const uint8_t k_le[32], const p256_point_t *P,
+                           p256_point_t *R) {
+    p256_point_t acc = { .inf = 1 };
+    p256_point_t cur = *P;
+    for (int i = 0; i < 256; i++) {
+        int bit = (k_le[i / 8] >> (i % 8)) & 1;
+        if (bit) {
+            p256_point_t t; p256_point_add(&acc, &cur, &t); acc = t;
+        }
+        if (i != 255) {
+            p256_point_t t; p256_point_add(&cur, &cur, &t); cur = t;
+        }
+    }
+    *R = acc;
+}
+static int p256_validate_pubkey(const uint8_t pub_le[64]) {
+    p256_t x, y, x2, x3, ax, rhs;
+    p256_from_le(&x, pub_le);
+    p256_from_le(&y, pub_le + 32);
+    if (p256_cmp(&x, &P256_P) >= 0 || p256_cmp(&y, &P256_P) >= 0) return 0;
+    if (p256_is_zero(&x) && p256_is_zero(&y)) return 0;
+    p256_sqr(&x, &x2);
+    p256_mul(&x2, &x, &x3);
+    p256_mul(&P256_A, &x, &ax);
+    p256_addmod(&x3, &ax, &rhs);
+    p256_addmod(&rhs, &P256_B, &rhs);
+    p256_sqr(&y, &x2);
+    return p256_equal(&x2, &rhs);
+}
+static void p256_make_keypair(const uint8_t priv_le[32], uint8_t pub_le[64]) {
+    p256_point_t G = { P256_GX, P256_GY, 0 };
+    p256_point_t Q;
+    p256_point_mul(priv_le, &G, &Q);
+    p256_to_le(&Q.x, pub_le);
+    p256_to_le(&Q.y, pub_le + 32);
+}
+static int p256_dhkey(const uint8_t priv_le[32], const uint8_t peer_pub_le[64],
+                      uint8_t out_x_le[32]) {
+    p256_point_t P, R;
+    if (!p256_validate_pubkey(peer_pub_le)) return 0;
+    p256_from_le(&P.x, peer_pub_le);
+    p256_from_le(&P.y, peer_pub_le + 32);
+    P.inf = 0;
+    p256_point_mul(priv_le, &P, &R);
+    if (R.inf) return 0;
+    p256_to_le(&R.x, out_x_le);
+    return 1;
+}
+
+/* Test hook: multi-block AES-CMAC chain (f4/f5/f6 input lengths). */
+int bt_cmac_test_chain(const uint8_t key[16], const uint8_t *msg, int len,
+                       uint8_t out[16]) {
+    if (!key || !msg || !out || len < 0 || len > 65535) return 0;
+    aes_cmac_chain(key, msg, len, out);
+    return 1;
+}
+
+/* Test hooks for the P-256 primitive (unit coverage without
+ * widening the public header). */
+int bt_p256_test_make_keypair(uint8_t priv_byte, uint8_t pub[64]) {
+    uint8_t priv[32] = {0};
+    priv[0] = priv_byte;
+    if (!pub || priv_byte == 0) return 0;
+    p256_make_keypair(priv, pub);
+    return 1;
+}
+int bt_p256_test_dhkey(uint8_t priv_byte, const uint8_t peer_pub[64],
+                       uint8_t out_x[32]) {
+    uint8_t priv[32] = {0};
+    priv[0] = priv_byte;
+    if (!peer_pub || !out_x || priv_byte == 0) return 0;
+    return p256_dhkey(priv, peer_pub, out_x);
 }
 
 /* ATT Error Response helper. */
@@ -3931,7 +4633,7 @@ static int bt_gatt_handle_local_acl_on(int li, const uint8_t *h4payload, int h4l
     if (att_len <= 0 || att_len > h4len - 8) return 0;
     if (cid == 6) {
         /* Guest-stack SMP (it acts as peripheral): forward tagged. */
-        uint8_t tagged[1 + 64];
+        uint8_t tagged[1 + 65];
         if (att_len > 64) return 0;
         tagged[0] = 0xF2;
         memcpy(tagged + 1, h4payload + 8, (size_t)att_len);

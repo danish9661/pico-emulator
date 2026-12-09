@@ -2,6 +2,33 @@
 
 ## [Unreleased]
 
+### Added - SMP Secure Connections pairing (P-256 ECDH)
+
+The CYW43 BT responder now also terminates LE Secure Connections
+pairing on CID 6: P-256 ECDH (µECC-style field arithmetic in
+`src/cyw43.c`, NIST-vector verified), Public Key exchange (0x0C),
+Confirm/Random via f4 (Just Works / Numeric Comparison, one round;
+Passkey Entry, 20 rounds of f4 with per-round passcode bits in Z),
+DHKey Check (0x0D) via f6, and MacKey/LTK derivation via f5 — all
+with real multi-block AES-CMAC (`aes_cmac_chain`, RFC 4493 vectors
+at the 32B/53B/65B input lengths). SC is negotiated only when the
+AuthReq Secure-Connections bit (0x20) is set on both sides; legacy
+pairing is unchanged otherwise. Byte orders follow btstack's
+internal representation (big-endian key halves into f4/g2, BE
+DHKey into f5, R = 0^128 in f6 non-OOB), cross-checked against
+btstack's `sm.c` and independent Python reference vectors
+(cryptography + CMAC): wire Confirms, DHKey Checks, LTK and the
+Numeric Comparison value (g2) all match exactly. Invalid peer
+public keys (off-curve, zero, echo of our own — CVE-2020-26558)
+and bad Confirms/DHKey Checks are rejected with Pairing Failed.
+The Numeric Comparison value is exposed to tests via
+`bt_smp_test_get_nc_value`. Also fixes a real bug the multi-block
+CMAC exposed: a complete final block was double-encrypted instead
+of XOR-K1-then-encrypt (f5 salt is exactly 32B). Verified:
+`test_smp_cmac_chain`, `test_smp_sc_pairing`,
+`test_smp_sc_passkey`, `test_smp_sc_rejects` (529/529).
+
+
 ### Fixed - HCI Command Complete status byte + per-link PHY handling
 
 `cyw43_bt_cmd_complete()` hardcoded status 0 and placed caller bytes
@@ -29,8 +56,8 @@ rejection (Pairing Failed 0x04), and the HCI side:
 `LE_Start_Encryption`, `LE_Long_Term_Key_Request_Reply/Negative_Reply`,
 Encryption Change, Pairing Complete. Transport: internal loopback
 (B2H), external H4 (JS uplink), and SMP PDUs tagged 0xF2 over the
-0x88B6 room bus. Still not claimed: Secure Connections (ECDH /
-Numeric Comparison / OOB) and cross-host bonding persistence
+0x88B6 room bus. Secure Connections is claimed separately below;
+still not claimed: SMP OOB and cross-host bonding persistence
 (to a file/backend); in-session per-peer bond store is done.
 Address types are now honored in c1: peer type from the LE Connection
 Complete (external H4), local type from the random-address state,

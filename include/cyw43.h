@@ -459,6 +459,13 @@ int bt_smp_test_get_ltk(int li, uint8_t out[16]);
 int bt_smp_test_stage(int li);
 int bt_smp_test_dispatch(int li, const uint8_t *pdu, int len);
 int bt_smp_test_start_pairing(int li);
+void bt_smp_test_set_sc_requested(int li, int on);
+int bt_smp_test_get_nc_value(int li, uint32_t *out);
+int bt_smp_test_is_sc(int li);
+void bt_smp_test_set_passcode_link(int li, uint32_t passcode);
+void bt_smp_test_clear_passcode_link(int li);
+void bt_smp_test_set_smp_addrs(int li, const uint8_t ia[6], int iat,
+                               const uint8_t ra[6], int rat);
 int bt_smp_test_bond_count(void);
 int bt_smp_test_has_bond(const uint8_t addr[6], int addr_type);
 void bt_smp_test_forget_bond(const uint8_t addr[6], int addr_type);

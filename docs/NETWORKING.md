@@ -110,7 +110,7 @@ the classic offload behavior (host-stack or proxy sockets).
 |---|---|---|---|---|---|
 | RootCanal (`pip install rootcanal`) | standalone virtual controller (ex-Android CTS) | highest — MP init passes with zero shims | H4/TCP `:6402` (new connection = new controller) | pip package | ✅ default backend |
 | Bumble virtual controller (`bumble.apps.controllers`) | minimal test controller + rich apps | partial — needs bridge `--short-circuit fc01,0c63,0c6d,2017` + canned `2060`/encrypt replies | H4/TCP | `pip install bumble` | ✅ apps/peers (scan, GATT), controller needs shims |
-| Internal responder (`src/cyw43.c`) | ATT DB + loopback LE-U link | ADV + GATT (MTU/Read/Write, handles 0x0010–0x0012, link 0x0042); 128-bit UUIDs, 251B extended advertising, real AES `LE_Encrypt` | in-emulator | nothing | ✅ offline default (legacy SMP pairing + LTK derivation) |
+| Internal responder (`src/cyw43.c`) | ATT DB + loopback LE-U link | ADV + GATT (MTU/Read/Write, handles 0x0010–0x0012, link 0x0042); 128-bit UUIDs, 251B extended advertising, real AES `LE_Encrypt` | in-emulator | nothing | ✅ offline default (legacy + Secure Connections SMP pairing, LTK derivation) |
 | Physical `hci0` via `bumble-hci-bridge` | real silicon (here: Realtek) | exact | `hci-socket:N` | adapter DOWN + root (EPERM verified as user) | 🟡 documented, needs root session |
 | BlueZ `btvirt` / VHCI attach | kernel virtual controllers | n/a here | VHCI `/dev/vhci` | not installed + root-only node | 🟡 deferred |
 | Zephyr `native_sim` | production controller, H4/TCP `--bt-dev=` | highest (spec-conformant) | bridge-compatible as-is | west + toolchain + build | 🟡 deferred backstop |

@@ -6649,6 +6649,331 @@ TEST(test_smp_bond_persistence) {
     PASS();
 }
 
+
+/* ---- SMP Secure Connections (P-256 ECDH, f4/f5/f6, g2) ----
+ * Two-link shuttle: link0 engine acts responder, link1 initiator;
+ * CID6 PDUs are forwarded between them through the B2H queue and
+ * captured for comparison against independent Python reference
+ * values (cryptography + RFC4493 CMAC). Fixed per-link private keys
+ * (li formula in bt_smp_sc_generate_keypair), fixed nonces
+ * Na=A0..AF / Nb=B0..BF, initiator addr X, responder addr Y. */
+typedef struct { int src; int len; uint8_t pdu[65]; } sc_cap_t;
+static sc_cap_t sc_caps[160];
+static int sc_cap_n;
+static void sc_shuttle_loop(int max_iter) {
+    uint8_t out[128];
+    int it = 0;
+    while (it++ < max_iter) {
+        int n = bt_gatt_test_b2h_pop(out, sizeof(out));
+        if (n <= 0) break;
+        if (n < 10) continue;
+        if (!(out[6] == 0x06 && out[7] == 0x00)) continue;
+        if ((out[1] & 0xF0) != 0x20) continue;
+        int h = out[0] | ((out[1] & 0x0F) << 8);
+        int src = (h == bt_gatt_test_link_handle(0)) ? 0 :
+                  (h == bt_gatt_test_link_handle(1)) ? 1 : -1;
+        if (src < 0) continue;
+        int plen = out[4] | (out[5] << 8);  /* queue L2CAP len = SMP len */
+        if (plen < 1 || plen > 65 || 8 + plen > n) continue;
+        if (sc_cap_n < 160) {
+            sc_caps[sc_cap_n].src = src;
+            sc_caps[sc_cap_n].len = plen;
+            memcpy(sc_caps[sc_cap_n].pdu, out + 8, (size_t)plen);
+            sc_cap_n++;
+        }
+        bt_smp_test_dispatch(1 - src, out + 8, plen);
+    }
+}
+static const sc_cap_t *sc_find_cap(int src, uint8_t op, int skip) {
+    int seen = 0;
+    for (int i = 0; i < sc_cap_n; i++)
+        if (sc_caps[i].src == src && sc_caps[i].pdu[0] == op) {
+            if (seen == skip) return &sc_caps[i];
+            seen++;
+        }
+    return NULL;
+}
+static int sc_count_cap(int src, uint8_t op) {
+    int c = 0;
+    for (int i = 0; i < sc_cap_n; i++)
+        if (sc_caps[i].src == src && sc_caps[i].pdu[0] == op) c++;
+    return c;
+}
+static const uint8_t SC_X[6] = {0x11,0x22,0x33,0x44,0x55,0x66};
+static const uint8_t SC_Y[6] = {0xDE,0xAD,0xBE,0xEF,0xCA,0xFE};
+static const uint8_t SC_PK_A[64] = {
+    0xa6,0x8d,0x89,0x21,0xb2,0x67,0x9a,0x03,0xa5,0x32,0xc2,0xc0,0x27,0x49,0x2f,0x81,
+    0xfe,0x03,0x77,0xf3,0xc4,0xb1,0x29,0x7d,0xb2,0x7f,0x4a,0xe3,0x10,0xbb,0xeb,0x1a,
+    0x34,0x36,0x74,0xd2,0x41,0x3e,0x4c,0x0e,0x0c,0x0d,0x4d,0xa2,0x84,0xb3,0x76,0xf0,
+    0x0f,0x1c,0xb6,0xac,0xdb,0xc3,0x96,0xa9,0x66,0x02,0xd2,0x30,0xd4,0xde,0xe6,0x49};
+static const uint8_t SC_PK_B[64] = {
+    0x44,0x16,0x53,0x12,0x55,0x55,0x17,0xfe,0x20,0x84,0x6a,0xe9,0x39,0xa9,0x16,0x3f,
+    0xcd,0x5c,0xdd,0x80,0xef,0x34,0x28,0x04,0x43,0x71,0xf0,0xc0,0x0d,0x1c,0xe3,0xcb,
+    0x4f,0xae,0x84,0xe4,0x35,0xa9,0x47,0xfe,0xf9,0x3c,0xfe,0xe3,0x0c,0xea,0xa2,0xa4,
+    0x55,0x4b,0x6f,0x2e,0x2b,0xad,0x72,0xe9,0xfc,0x98,0xe3,0xd7,0xde,0xff,0xa6,0x78};
+static const uint8_t SC_CA[16] = {0xb5,0x07,0xec,0x3a,0xf2,0x7c,0xb5,0xea,
+                                 0x09,0x28,0x34,0x88,0x56,0x9f,0xd8,0x0c};
+static const uint8_t SC_CB[16] = {0xf6,0xe9,0x2c,0x26,0x46,0x48,0xa1,0xe6,
+                                 0x40,0x56,0x3d,0xab,0x7f,0xa2,0xf1,0xa2};
+static const uint8_t SC_LTK[16] = {0xd8,0x15,0x42,0x4c,0xee,0xfc,0x07,0x3c,
+                                  0x92,0xef,0xc9,0xc6,0x4f,0x4a,0xcf,0x96};
+static const uint8_t SC_CHK_A[16] = {0x73,0x83,0xbd,0x63,0x53,0xc4,0x5e,0x3f,
+                                    0x0c,0x1e,0xec,0x23,0x37,0xfc,0x8f,0xb7};
+static const uint8_t SC_CHK_B[16] = {0x60,0xbd,0xb3,0x1e,0xe6,0x7c,0xeb,0x8e,
+                                    0xbe,0xe6,0x60,0x64,0xcf,0xf2,0x87,0x4f};
+static const uint8_t SC_CA0[16] = {0x04,0x45,0x8d,0x5a,0xc1,0x41,0x80,0xb1,
+                                 0x20,0x6a,0xcb,0x1b,0x2a,0x3b,0xa8,0xe8};
+static const uint8_t SC_CB0[16] = {0x16,0xdd,0x1a,0x2a,0x77,0x4c,0x1d,0x2c,
+                                 0x9c,0xd7,0xc0,0x4b,0xa4,0x5e,0xe2,0x88};
+static const uint8_t SC_CA19[16] = {0x2b,0x4b,0x6a,0x50,0x76,0x43,0xe8,0xfb,
+                                 0xf1,0xe8,0xbb,0x14,0x4a,0xfe,0x3c,0x3c};
+static const uint8_t SC_CB19[16] = {0xcf,0xcf,0x1e,0x74,0xa3,0x11,0x96,0x88,
+                                 0x7d,0x4d,0x21,0x8b,0xdb,0xab,0xf9,0x34};
+#define SC_EXP_NC 307669u
+static void sc_setup_two_links(void) {
+    cyw43_init();
+    gpio_init();
+    cyw43_set_mac(SC_Y);
+    bt_gatt_link_up(SC_X);
+    bt_gatt_link_up(SC_Y);
+    /* Link1 snapshot is (peer=Y, local=Y); handler swaps on Pairing
+     * Response, so pre-load swapped slots to land at ia=X, ra=Y. */
+    bt_smp_test_set_smp_addrs(1, SC_Y, 0, SC_X, 0);
+    bt_smp_test_clear_passcode_link(0);
+    bt_smp_test_clear_passcode_link(1);
+    sc_cap_n = 0;
+}
+
+TEST(test_smp_cmac_chain) {
+    /* Multi-block AES-CMAC vs independent reference (Python
+     * cryptography): lengths exercise the f5 salt (32B, complete
+     * final block), f5 key (53B) and f4/f6 (65B) tail paths. */
+    extern int bt_cmac_test_chain(const uint8_t key[16], const uint8_t *msg,
+                                  int len, uint8_t out[16]);
+    static const uint8_t exp32[16] = {0xd9,0x25,0x54,0xcf,0xec,0x93,0x2f,0x26,
+                                      0x29,0x3b,0xca,0xf2,0xa1,0x3f,0x9e,0xf6};
+    static const uint8_t exp53[16] = {0xfc,0xbc,0xab,0xc3,0xf9,0xa7,0x41,0xf3,
+                                      0x44,0x67,0x49,0x35,0x2b,0xc9,0xc3,0x7e};
+    static const uint8_t exp65[16] = {0x3f,0xb2,0x34,0x18,0x21,0xe6,0x10,0xf1,
+                                      0x6d,0xee,0x30,0xb1,0x02,0x16,0x4e,0xda};
+    uint8_t key[16], msg[65], out[16];
+    for (int i = 0; i < 16; i++) key[i] = (uint8_t)i;
+    for (int i = 0; i < 65; i++) msg[i] = (uint8_t)(i * 7 + 3);
+    ASSERT_TRUE(bt_cmac_test_chain(key, msg, 32, out), "cmac32");
+    ASSERT_TRUE(!memcmp(out, exp32, 16), "cmac 32B matches");
+    ASSERT_TRUE(bt_cmac_test_chain(key, msg, 53, out), "cmac53");
+    ASSERT_TRUE(!memcmp(out, exp53, 16), "cmac 53B matches");
+    ASSERT_TRUE(bt_cmac_test_chain(key, msg, 65, out), "cmac65");
+    ASSERT_TRUE(!memcmp(out, exp65, 16), "cmac 65B matches");
+    PASS();
+}
+TEST(test_smp_sc_pairing) {
+    uint8_t ltk0[16], ltk1[16];
+    uint32_t nc0 = 0, nc1 = 0;
+    const sc_cap_t *c;
+    sc_setup_two_links();
+    bt_smp_test_set_sc_requested(1, 1);
+    ASSERT_EQ(1, bt_smp_test_start_pairing(1), "SC initiator started");
+    sc_shuttle_loop(400);
+    ASSERT_EQ(1, bt_smp_test_is_sc(0), "responder negotiated SC");
+    ASSERT_EQ(1, bt_smp_test_is_sc(1), "initiator negotiated SC");
+    ASSERT_EQ(1, bt_smp_test_is_bonded(0), "responder bonded");
+    ASSERT_EQ(1, bt_smp_test_is_bonded(1), "initiator bonded");
+    ASSERT_EQ(1, bt_smp_test_get_ltk(0, ltk0), "responder LTK");
+    ASSERT_EQ(1, bt_smp_test_get_ltk(1, ltk1), "initiator LTK");
+    ASSERT_TRUE(!memcmp(ltk0, SC_LTK, 16), "responder LTK == reference");
+    ASSERT_TRUE(!memcmp(ltk1, SC_LTK, 16), "initiator LTK == reference");
+    ASSERT_EQ(1, bt_smp_test_get_nc_value(0, &nc0), "responder NC value");
+    ASSERT_EQ(1, bt_smp_test_get_nc_value(1, &nc1), "initiator NC value");
+    ASSERT_EQ(SC_EXP_NC, nc0, "responder NC == reference");
+    ASSERT_EQ(SC_EXP_NC, nc1, "initiator NC == reference");
+    c = sc_find_cap(1, 0x0C, 0);
+    ASSERT_TRUE(c && c->len == 65 && !memcmp(c->pdu + 1, SC_PK_A, 64),
+                "initiator PK == reference");
+    c = sc_find_cap(0, 0x0C, 0);
+    ASSERT_TRUE(c && c->len == 65 && !memcmp(c->pdu + 1, SC_PK_B, 64),
+                "responder PK == reference");
+    c = sc_find_cap(1, 0x03, 0);
+    ASSERT_TRUE(c && !memcmp(c->pdu + 1, SC_CA, 16), "initiator Confirm == reference");
+    c = sc_find_cap(0, 0x03, 0);
+    ASSERT_TRUE(c && !memcmp(c->pdu + 1, SC_CB, 16), "responder Confirm == reference");
+    c = sc_find_cap(1, 0x0D, 0);
+    ASSERT_TRUE(c && !memcmp(c->pdu + 1, SC_CHK_A, 16), "initiator DHKey Check == reference");
+    c = sc_find_cap(0, 0x0D, 0);
+    ASSERT_TRUE(c && !memcmp(c->pdu + 1, SC_CHK_B, 16), "responder DHKey Check == reference");
+    ASSERT_EQ(0, sc_count_cap(0, 0x06) + sc_count_cap(1, 0x06),
+              "no Encryption Information in SC");
+    bt_gatt_link_down();
+    PASS();
+}
+TEST(test_smp_sc_passkey) {
+    uint8_t ltk0[16], ltk1[16];
+    const sc_cap_t *c;
+    sc_setup_two_links();
+    bt_smp_test_set_passcode_link(0, 123457);
+    bt_smp_test_set_passcode_link(1, 123457);
+    bt_smp_test_set_sc_requested(1, 1);
+    ASSERT_EQ(1, bt_smp_test_start_pairing(1), "SC initiator started");
+    sc_shuttle_loop(800);
+    ASSERT_EQ(1, bt_smp_test_is_bonded(0), "responder bonded");
+    ASSERT_EQ(1, bt_smp_test_is_bonded(1), "initiator bonded");
+    ASSERT_EQ(20, sc_count_cap(1, 0x03), "initiator sent 20 confirms");
+    ASSERT_EQ(20, sc_count_cap(0, 0x03), "responder sent 20 confirms");
+    c = sc_find_cap(1, 0x03, 0);
+    ASSERT_TRUE(c && !memcmp(c->pdu + 1, SC_CA0, 16), "round0 initiator Confirm");
+    c = sc_find_cap(0, 0x03, 0);
+    ASSERT_TRUE(c && !memcmp(c->pdu + 1, SC_CB0, 16), "round0 responder Confirm");
+    c = sc_find_cap(1, 0x03, 19);
+    ASSERT_TRUE(c && !memcmp(c->pdu + 1, SC_CA19, 16), "round19 initiator Confirm");
+    c = sc_find_cap(0, 0x03, 19);
+    ASSERT_TRUE(c && !memcmp(c->pdu + 1, SC_CB19, 16), "round19 responder Confirm");
+    ASSERT_EQ(1, bt_smp_test_get_ltk(0, ltk0), "responder LTK");
+    ASSERT_EQ(1, bt_smp_test_get_ltk(1, ltk1), "initiator LTK");
+    ASSERT_TRUE(!memcmp(ltk0, SC_LTK, 16) && !memcmp(ltk1, SC_LTK, 16),
+                "passkey LTK == JW reference (DHKey independent)");
+    bt_gatt_link_down();
+    PASS();
+}
+static void sc_drain_queue(void) {
+    uint8_t out[128];
+    while (bt_gatt_test_b2h_pop(out, sizeof(out)) > 0) { }
+}
+static int sc_pop_until_opcode(uint8_t op, uint8_t *out, int cap) {
+    int n, tries = 0;
+    while (tries++ < 8) {
+        n = bt_gatt_test_b2h_pop(out, cap);
+        if (n <= 8) return -1;
+        if (out[8] == op) return n;
+    }
+    return -1;
+}
+TEST(test_smp_sc_rejects) {
+    uint8_t out[128];
+    int n;
+    cyw43_init();
+    gpio_init();
+    cyw43_set_mac(SC_Y);
+    bt_smp_test_clear_passcode_link(0);
+    /* Bad peer Confirm rejected after peer Random. */
+    bt_gatt_link_up(SC_X);
+    sc_drain_queue();
+    {
+        uint8_t req[7] = {0x01, 0x03, 0x00, 0x24, 7, 0x00, 0x01};
+        ASSERT_EQ(1, bt_smp_test_dispatch(0, req, 7), "SC pairing request");
+    }
+    n = bt_gatt_test_b2h_pop(out, sizeof(out));
+    ASSERT_TRUE(n >= 8 + 7 && out[8] == 0x02 && out[11] == 0x24,
+                "SC bit mirrored in response");
+    n = sc_pop_until_opcode(0x0C, out, sizeof(out));
+    ASSERT_TRUE(n >= 8 + 65 && !memcmp(out + 9, SC_PK_B, 64),
+                "responder PK == reference");
+    {
+        uint8_t pk[65];
+        pk[0] = 0x0C;
+        memcpy(pk + 1, SC_PK_A, 64);
+        ASSERT_EQ(1, bt_smp_test_dispatch(0, pk, 65), "peer PK dispatched");
+    }
+    n = sc_pop_until_opcode(0x03, out, sizeof(out));
+    ASSERT_TRUE(n >= 8 + 17 && !memcmp(out + 9, SC_CB, 16),
+                "responder Confirm == reference");
+    {
+        uint8_t bad[17], rnd[17];
+        bad[0] = 0x03;
+        memcpy(bad + 1, SC_CA, 16);
+        bad[1] ^= 0xFF;
+        ASSERT_EQ(1, bt_smp_test_dispatch(0, bad, 17), "bad confirm dispatched");
+        rnd[0] = 0x04;
+        for (int i = 0; i < 16; i++) rnd[1 + i] = (uint8_t)(0xA0 + i);
+        ASSERT_EQ(1, bt_smp_test_dispatch(0, rnd, 17), "peer random dispatched");
+    }
+    n = sc_pop_until_opcode(0x05, out, sizeof(out));
+    ASSERT_TRUE(n >= 8 + 2 && out[9] == 0x04, "bad confirm -> Pairing Failed");
+    ASSERT_EQ(0, bt_smp_test_is_bonded(0), "not bonded after bad confirm");
+    bt_gatt_link_down();
+    /* Invalid (zero) peer public key rejected at PK exchange. */
+    bt_gatt_link_up(SC_X);
+    sc_drain_queue();
+    {
+        uint8_t req[7] = {0x01, 0x03, 0x00, 0x24, 7, 0x00, 0x01};
+        ASSERT_EQ(1, bt_smp_test_dispatch(0, req, 7), "SC pairing request (2)");
+    }
+    n = sc_pop_until_opcode(0x0C, out, sizeof(out));
+    ASSERT_TRUE(n >= 8 + 65, "responder PK queued (2)");
+    {
+        uint8_t zpk[65];
+        memset(zpk, 0, sizeof(zpk));
+        zpk[0] = 0x0C;
+        ASSERT_EQ(1, bt_smp_test_dispatch(0, zpk, 65), "zero PK dispatched");
+    }
+    n = sc_pop_until_opcode(0x05, out, sizeof(out));
+    ASSERT_TRUE(n >= 8 + 2 && out[9] == 0x04, "zero PK -> Pairing Failed");
+    ASSERT_EQ(0, bt_smp_test_is_bonded(0), "not bonded after zero PK");
+    bt_gatt_link_down();
+    /* Peer echoing our own public key rejected (CVE-2020-26558). */
+    bt_gatt_link_up(SC_X);
+    sc_drain_queue();
+    {
+        uint8_t req[7] = {0x01, 0x03, 0x00, 0x24, 7, 0x00, 0x01};
+        ASSERT_EQ(1, bt_smp_test_dispatch(0, req, 7), "SC pairing request (3)");
+    }
+    n = sc_pop_until_opcode(0x0C, out, sizeof(out));
+    ASSERT_TRUE(n >= 8 + 65, "responder PK queued (3)");
+    {
+        uint8_t echo[65];
+        echo[0] = 0x0C;
+        memcpy(echo + 1, SC_PK_B, 64);
+        ASSERT_EQ(1, bt_smp_test_dispatch(0, echo, 65), "echo PK dispatched");
+    }
+    n = sc_pop_until_opcode(0x05, out, sizeof(out));
+    ASSERT_TRUE(n >= 8 + 2 && out[9] == 0x04, "echo PK -> Pairing Failed");
+    ASSERT_EQ(0, bt_smp_test_is_bonded(0), "not bonded after echo PK");
+    bt_gatt_link_down();
+    PASS();
+}
+
+TEST(test_p256_ecdh) {
+    /* P-256 keygen/DH against NIST reference values (SEC2):
+     * priv=1,2,3 -> pubkeys; DH(priv=3, peer=5G) -> shared X. */
+    extern int bt_p256_test_make_keypair(uint8_t priv, uint8_t pub[64]);
+    extern int bt_p256_test_dhkey(uint8_t priv, const uint8_t peer_pub[64],
+                                  uint8_t out_x[32]);
+    static const uint8_t exp1[64] = {
+        0x96,0xc2,0x98,0xd8,0x45,0x39,0xa1,0xf4,0xa0,0x33,0xeb,0x2d,0x81,0x7d,0x03,0x77,
+        0xf2,0x40,0xa4,0x63,0xe5,0xe6,0xbc,0xf8,0x47,0x42,0x2c,0xe1,0xf2,0xd1,0x17,0x6b,
+        0xf5,0x51,0xbf,0x37,0x68,0x40,0xb6,0xcb,0xce,0x5e,0x31,0x6b,0x57,0x33,0xce,0x2b,
+        0x16,0x9e,0x0f,0x7c,0x4a,0xeb,0xe7,0x8e,0x9b,0x7f,0x1a,0xfe,0xe2,0x42,0xe3,0x4f};
+    static const uint8_t exp2[64] = {
+        0x78,0x99,0x66,0x47,0xfc,0x48,0x0b,0xa6,
+        0x35,0x1b,0xf2,0x77,0xe2,0x69,0x89,0xc0,
+        0xc3,0x1a,0xb5,0x04,0x03,0x38,0x52,0x8a,
+        0x7e,0x4f,0x03,0x8d,0x18,0x7b,0xf2,0x7c,
+        0xd1,0x73,0x78,0x22,0x9d,0xb7,0x04,0x9e,
+        0x29,0x82,0xe9,0x3c,0xe6,0xad,0x7d,0xba,
+        0xdb,0x30,0x74,0x9f,0xc6,0x9a,0x3d,0x29,
+        0x40,0xd0,0x8e,0xdb,0x10,0x55,0x77,0x07,
+        };
+    static const uint8_t exp_dh_x[32] = {
+        0x5f,0x9d,0x9b,0xe5,0x63,0x8c,0x66,0x63,0xf1,0x0e,0x3a,0xde,0x92,0xaf,0x03,0xae,
+        0x65,0x82,0x88,0x99,0x89,0x37,0xfb,0xad,0xe7,0xba,0x1a,0x97,0xc6,0x4d,0x45,0xf0};
+    uint8_t pub[64], x[32];
+    uint8_t priv1[32] = {1}, priv2[32] = {2}, priv3[32] = {3}, priv5[32] = {5};
+    uint8_t pub5[64];
+    ASSERT_TRUE(bt_p256_test_make_keypair(priv1[0], pub), "keygen d=1 ok");
+    ASSERT_TRUE(!memcmp(pub, exp1, 64), "pubkey(1) == G");
+    ASSERT_TRUE(bt_p256_test_make_keypair(priv2[0], pub), "keygen d=2 ok");
+    ASSERT_TRUE(!memcmp(pub, exp2, 64), "pubkey(2) == 2G");
+    ASSERT_TRUE(bt_p256_test_make_keypair(priv5[0], pub5), "keygen d=5 ok");
+    ASSERT_TRUE(bt_p256_test_dhkey(priv3[0], pub5, x), "DH(3,5G) ok");
+    ASSERT_TRUE(!memcmp(x, exp_dh_x, 32), "DH shared X matches");
+    /* Invalid peer key (infinity) must be rejected. */
+    {
+        uint8_t zero_pub[64] = {0};
+        ASSERT_TRUE(!bt_p256_test_dhkey(priv3[0], zero_pub, x), "infinity rejected");
+    }
+    (void)priv1; (void)priv2;
+    PASS();
+}
+
 TEST(test_hci_phy_and_datalen) {
     /* Per-connection PHY + data-length: defaults 1M, Set_Default_PHY
      * (ALL and per-link forms), invalid PHY rejected, Read_PHY echoes
@@ -11364,6 +11689,11 @@ int main(void) {
     RUN_TEST(test_smp_wrong_confirm_rejected);
     RUN_TEST(test_smp_random_addr_pairing);
     RUN_TEST(test_smp_bond_persistence);
+    RUN_TEST(test_p256_ecdh);
+    RUN_TEST(test_smp_cmac_chain);
+    RUN_TEST(test_smp_sc_pairing);
+    RUN_TEST(test_smp_sc_passkey);
+    RUN_TEST(test_smp_sc_rejects);
     RUN_TEST(test_hci_phy_and_datalen);
     RUN_TEST(test_gatt_multi_link_isolation);
     RUN_TEST(test_gatt_att_new_opcodes);

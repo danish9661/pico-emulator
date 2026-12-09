@@ -32,7 +32,7 @@ USB (`src/usb.c`): WASM CDC OUT via `putchar` (serial monitor), IN via `usb_cdc_
 
 ## Chips Verified (Arduino CLI `rp2040:rp2040@6.0.0`)
 
-- RP2040 M0+ `hello_world` `Hello from Pico-emu RP2040 Emulator!` `gpio_test` `LED ON/OFF` `timer_test` `Timer Test Complete` `littleos` shell, `hello_usb` TinyUSB CDC, MicroPython REPL banner+eval, `524/524` native tests, 71-firmware native sweep (`test-firmware/sweep_all.sh`) all archs.
+- RP2040 M0+ `hello_world` `Hello from Pico-emu RP2040 Emulator!` `gpio_test` `LED ON/OFF` `timer_test` `Timer Test Complete` `littleos` shell, `hello_usb` TinyUSB CDC, MicroPython REPL banner+eval, `529/529` native tests, 73-firmware native sweep (`test-firmware/sweep_all.sh`) all archs.
 - RP2350 RV32 18 demos incl. CLINT timer trap (`interrupt_rv32`) and dual-hart launch (`dualcore_rv32`), `littleos_pico2_riscv` shell + Sage eval `print(6*7)` → `42.0000`.
 - RP2350 M33 `littleos_pico2` shell + Sage eval, 13 `*_pico2` demos.
 - MicroPython `micropython_rp2040.uf2`/`micropython_rp2350.uf2`: REPL banner + `6*7==42` eval (USB CDC).
