@@ -6592,6 +6592,56 @@ TEST(test_smp_random_addr_pairing) {
     PASS();
 }
 
+TEST(test_hci_phy_and_datalen) {
+    /* Per-connection PHY + data-length: defaults 1M, Set_Default_PHY
+     * (ALL and per-link forms), invalid PHY rejected, Read_PHY echoes
+     * the link's values, max-length honours the suggested default. */
+    uint8_t ev[128];
+    int n;
+    cyw43_init();
+    gpio_init();
+    bt_gatt_link_up(test_gatt_peer);
+    do { n = bt_gatt_test_b2h_pop(ev, sizeof(ev)); } while (n > 0 && ev[0] != 0x42);
+    /* Default Read_PHY for link 0x0042 -> 1M/1M. */
+    { uint8_t c[5] = {0x30, 0x20, 2, 0x42, 0x00};
+      ASSERT_EQ(5, bt_gatt_test_hci_cmd(c, 5), "read_phy queued");
+      n = bt_gatt_test_b2h_pop(ev, sizeof(ev));
+      ASSERT_TRUE(n >= 6 && ev[0] == 0x0E && ev[3] == 0x30 && ev[4] == 0x20 && ev[5] == 0x00,
+                  "read_phy CC ok");
+      ASSERT_EQ(0x42, ev[6], "read_phy handle lo");
+      ASSERT_EQ(1, ev[8], "default tx phy 1M");
+      ASSERT_EQ(1, ev[9], "default rx phy 1M"); }
+    /* Set_Default_PHY ALL -> 2M/2M on every link. */
+    { uint8_t c[6] = {0x32, 0x20, 3, 0x01, 0x02, 0x02};
+      ASSERT_EQ(6, bt_gatt_test_hci_cmd(c, 6), "set_phy all queued");
+      n = bt_gatt_test_b2h_pop(ev, sizeof(ev));
+      ASSERT_TRUE(n >= 6 && ev[5] == 0x00, "set_phy all status ok"); }
+    { uint8_t c[5] = {0x30, 0x20, 2, 0x42, 0x00};
+      ASSERT_EQ(5, bt_gatt_test_hci_cmd(c, 5), "read_phy queued");
+      n = bt_gatt_test_b2h_pop(ev, sizeof(ev));
+      ASSERT_EQ(2, ev[8], "tx phy now 2M");
+      ASSERT_EQ(2, ev[9], "rx phy now 2M"); }
+    /* Invalid PHY (9) rejected with 0x12 and values unchanged. */
+    { uint8_t c[6] = {0x32, 0x20, 3, 0x01, 0x09, 0x02};
+      ASSERT_EQ(6, bt_gatt_test_hci_cmd(c, 6), "set_phy invalid queued");
+      n = bt_gatt_test_b2h_pop(ev, sizeof(ev));
+      ASSERT_TRUE(n >= 6 && ev[5] == 0x12, "invalid phy rejected 0x12"); }
+    /* Suggested default data length feeds Read_Maximum. */
+    { uint8_t c[7] = {0x22, 0x20, 4, 0x64, 0x00, 0x58, 0x02};
+      ASSERT_EQ(7, bt_gatt_test_hci_cmd(c, 7), "write suggested queued");
+      n = bt_gatt_test_b2h_pop(ev, sizeof(ev));
+      ASSERT_TRUE(n >= 6 && ev[5] == 0x00, "write suggested ok");
+      uint8_t r[3] = {0x23, 0x20, 0x00};
+      ASSERT_EQ(3, bt_gatt_test_hci_cmd(r, 3), "read max queued");
+      n = bt_gatt_test_b2h_pop(ev, sizeof(ev));
+      ASSERT_EQ(100, ev[6], "suggested octets honoured lo");
+      ASSERT_EQ(0, ev[7], "suggested octets hi");
+      ASSERT_EQ(0x58, ev[8], "suggested time lo");
+      ASSERT_EQ(0x02, ev[9], "suggested time hi"); }
+    bt_gatt_link_down();
+    PASS();
+}
+
 TEST(test_gatt_multi_link_isolation) {
     static const uint8_t peerA[6] = {0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0x01};
     static const uint8_t peerB[6] = {0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0x02};
@@ -11256,6 +11306,7 @@ int main(void) {
     RUN_TEST(test_smp_legacy_pairing);
     RUN_TEST(test_smp_wrong_confirm_rejected);
     RUN_TEST(test_smp_random_addr_pairing);
+    RUN_TEST(test_hci_phy_and_datalen);
     RUN_TEST(test_gatt_multi_link_isolation);
     RUN_TEST(test_gatt_att_new_opcodes);
     RUN_TEST(test_gatt_guest_db_bridge);

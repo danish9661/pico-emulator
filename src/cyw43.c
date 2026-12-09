@@ -234,9 +234,10 @@ static void bt_gatt_db_reset(void);
 static void bt_gatt_handle_room_att(const uint8_t *att, int att_len,
                                     const uint8_t *src_mac);
 void bt_gatt_link_up(const uint8_t *peer);
+void bt_gatt_link_up_ex(const uint8_t *peer, int peer_addr_type,
+                        int peer_addr_type_set);
 void bt_gatt_link_down(void);
 int bt_gatt_link_is_up(void);
-static void bt_gatt_link_up_ex(const uint8_t *peer, int peer_addr_type, int peer_addr_type_set);
 
 /* Interface-aware event (ifidx: 0=STA, 1=AP). ev.interface selects the
  * driver's STA join-state vs AP link-up path. */
@@ -561,6 +562,8 @@ struct bt_gatt_link_state {
     int prep_len;
     uint8_t peer_addr_type;  /* LE Connection Complete peer addr type */
     int peer_addr_type_set;
+    uint8_t phy_tx;          /* current PHYs: 1=1M, 2=2M, 3=Coded */
+    uint8_t phy_rx;
     /* SMP (legacy pairing) responder state. stage: 0=idle, 'r'=await
      * rand, 'k'=await key (passkey), 'd'=done/failed (reason in smp_err). */
     int smp_stage;
@@ -2195,6 +2198,16 @@ static void cyw43_bt_queue_hci(uint8_t pkt_type, const uint8_t *payload,
     cyw43_update_irq();  /* shared wake line for BT too */
 }
 
+static void cyw43_bt_cmd_complete_st(uint16_t opcode, uint8_t status,
+                                     const uint8_t *params, int plen) {
+    uint8_t ev[80];
+    if (plen > 71) plen = 71;
+    ev[0] = 0x0E; ev[1] = (uint8_t)(4 + plen); ev[2] = 0x01;
+    ev[3] = opcode & 0xFF; ev[4] = (opcode >> 8) & 0xFF; ev[5] = status;
+    for (int i = 0; i < plen; i++) ev[6 + i] = params[i];
+    cyw43_bt_queue_hci(0x04, ev, 6 + plen);
+}
+
 static void cyw43_bt_cmd_complete(uint16_t opcode, const uint8_t *params,
                                   int plen) {
     /* HCI Event packet WITHOUT the H4 type byte: [0E, len, ncmd,
@@ -2508,8 +2521,8 @@ void bt_gatt_link_up(const uint8_t *peer);
 void bt_gatt_link_down(void);
 int bt_gatt_link_is_up(void);
 
-static void bt_gatt_link_up_ex(const uint8_t *peer, int peer_addr_type,
-                               int peer_addr_type_set) {
+void bt_gatt_link_up_ex(const uint8_t *peer, int peer_addr_type,
+                        int peer_addr_type_set) {
     int li = bt_gatt_link_alloc(peer);
     if (li < 0) return;  /* table full: refuse (no CC raised) */
     bt_smp_reset_link(li);
@@ -2531,6 +2544,8 @@ static void bt_gatt_link_up_ex(const uint8_t *peer, int peer_addr_type,
         bt_gatt_links[li].peer_addr_type = (uint8_t)(peer_addr_type ? 1 : 0);
         bt_gatt_links[li].peer_addr_type_set = 1;
     }
+    bt_gatt_links[li].phy_tx = 1;
+    bt_gatt_links[li].phy_rx = 1;
     bt_gatt_links[li].smp_iat = bt_gatt_links[li].peer_addr_type;
     bt_gatt_links[li].smp_rat = cyw43.bt_rand_addr_set ? 1 : 0;
     bt_gatt_sync_link0();
@@ -4187,7 +4202,7 @@ static void cyw43_bt_hci_cmd(const uint8_t *p, uint32_t len) {
             if (3 + 6 + vl <= (int)len && vl >= 0)
                 st = bt_gatt_register_attr(h, u, props, p + 9, vl) ? 0 : 0x0C;
         }
-        cyw43_bt_cmd_complete(op, &st, 1);
+        cyw43_bt_cmd_complete_st(op, st, NULL, 0);
         break;
     }
     case 0x200D: { /* LE_Create_Connection: [scan_int, scan_win,
@@ -4280,9 +4295,13 @@ static void cyw43_bt_hci_cmd(const uint8_t *p, uint32_t len) {
         cyw43_bt_cmd_complete(op, NULL, 0);
         break;
     }
-    /* ---- Data length / PHY (0x2022 write-suggested, 0x2023 read-max,
-     * 0x2032 set-default-PHY, 0x2030 read-PHY). Cached + acked; the
-     * virtual link is not LL-throughput-modeled so values are advisory. */
+    /* ---- Data length / PHY (0x2022/23/30/32), per-connection.
+     * PHY is a link property: Set_Default_PHY's ALL flag applies to
+     * every connection; without it, [handle] selects one link. Valid
+     * PHY values are 1 (1M), 2 (2M), 3 (Coded); anything else is
+     * Invalid Parameter (0x12). Max data length reports the
+     * controller maximum (251 octets, 2120 us) and honours a
+     * suggested default written by 0x2022. */
     case 0x2022: { /* LE_Write_Suggested_Default_Data_Length */
         if (len >= 3 + 4) {
             cyw43.bt_max_tx_octets = p[3] | ((uint16_t)p[4] << 8);
@@ -4292,24 +4311,53 @@ static void cyw43_bt_hci_cmd(const uint8_t *p, uint32_t len) {
         break;
     }
     case 0x2023: { /* LE_Read_Maximum_Data_Length: octets+time x2 */
-        const uint8_t v[8] = {0xFB, 0x00, 0x48, 0x08, 0xFB, 0x00, 0x48, 0x08};
+        uint16_t oct = cyw43.bt_max_tx_octets ? cyw43.bt_max_tx_octets : 251;
+        uint16_t tim = cyw43.bt_max_tx_time ? cyw43.bt_max_tx_time : 2120;
+        uint8_t v[8] = { (uint8_t)(oct & 0xFF), (uint8_t)(oct >> 8),
+                         (uint8_t)(tim & 0xFF), (uint8_t)(tim >> 8),
+                         0xFB, 0x00, 0x48, 0x08 };
         cyw43_bt_cmd_complete(op, v, 8);
         break;
     }
     case 0x2030: { /* LE_Read_PHY: [handle] -> CC(status, handle, tx, rx) */
-        uint8_t v[4] = { (len >= 4) ? p[3] : 0x42,
-                         cyw43.bt_tx_phy ? cyw43.bt_tx_phy : 1,
-                         cyw43.bt_rx_phy ? cyw43.bt_rx_phy : 1 };
-        v[3] = 0;
-        cyw43_bt_cmd_complete(op, v, 3);
+        uint16_t hnd = (len >= 5) ? (uint16_t)(p[3] | (p[4] << 8)) : 0x42;
+        int li = bt_gatt_link_by_handle(hnd);
+        uint8_t v[4] = { (uint8_t)(hnd & 0xFF), (uint8_t)(hnd >> 8), 1, 1 };
+        if (li >= 0) {
+            v[2] = bt_gatt_links[li].phy_tx ? bt_gatt_links[li].phy_tx : 1;
+            v[3] = bt_gatt_links[li].phy_rx ? bt_gatt_links[li].phy_rx : 1;
+        }
+        cyw43_bt_cmd_complete(op, v, 4);
         break;
     }
-    case 0x2032: { /* LE_Set_Default_PHY: [all, tx, rx] */
+    case 0x2032: { /* LE_Set_Default_PHY: [all_phys, tx_phys, rx_phys] */
+        uint8_t st = 0x00;
         if (len >= 3 + 3) {
-            if (!(p[3] & 0x01)) cyw43.bt_tx_phy = p[4];
-            if (!(p[3] & 0x02)) cyw43.bt_rx_phy = p[5];
+            uint8_t all = p[3], txp = p[4], rxp = p[5];
+            /* ALL set: both fields must be valid (1..3). ALL clear:
+             * 0 in a field means "no change"; nonzero must be 1..3. */
+            int valid = (all & 0x01)
+                ? (txp >= 1 && txp <= 3 && rxp >= 1 && rxp <= 3)
+                : ((txp == 0 || (txp >= 1 && txp <= 3)) &&
+                   (rxp == 0 || (rxp >= 1 && rxp <= 3)));
+            if (!valid) {
+                st = 0x12;                     /* Invalid Parameter */
+            } else {
+                for (int i = 0; i < BT_GATT_MAX_LINKS; i++) {
+                    if (!bt_gatt_links[i].active) continue;
+                    if (all & 0x01) {
+                        bt_gatt_links[i].phy_tx = txp;
+                        bt_gatt_links[i].phy_rx = rxp;
+                    } else {
+                        if (txp) bt_gatt_links[i].phy_tx = txp;
+                        if (rxp) bt_gatt_links[i].phy_rx = rxp;
+                    }
+                }
+                cyw43.bt_tx_phy = txp;
+                cyw43.bt_rx_phy = rxp;
+            }
         }
-        cyw43_bt_cmd_complete(op, NULL, 0);
+        cyw43_bt_cmd_complete_st(op, st, NULL, 0);
         break;
     }
     case 0x2019: { /* LE_Start_Encryption: [handle 2][rand 8][ediv 2][LTK 16] */

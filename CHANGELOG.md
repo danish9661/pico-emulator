@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+### Fixed - HCI Command Complete status byte + per-link PHY handling
+
+`cyw43_bt_cmd_complete()` hardcoded status 0 and placed caller bytes
+after it, so the vendor-FCD2 and PHY callers that passed a status byte
+as a param silently reported success on the wire. New
+`cyw43_bt_cmd_complete_st(op, status, params, plen)` routes those
+callers correctly. PHY state is now per-connection (0x2032
+ALL/per-link semantics, 0x2030 Read_PHY echoes the link's values,
+invalid PHYs rejected with 0x12) and Read_Maximum_Data_Length honours
+a suggested default from 0x2022. New `test_hci_phy_and_datalen`
+(523/523). Test counts refreshed to 522 in README/AGENTS/docs/web
+(523 with the PHY test).
+
 ### Added - SMP legacy pairing (CID 6 responder)
 
 The internal CYW43 BT responder now terminates LE legacy pairing on

@@ -439,6 +439,8 @@ int bt_gatt_register_attr(uint16_t handle, uint16_t uuid, uint8_t props,
                           const uint8_t *val, int vlen);
 /* GATT link lifecycle (also raised from the vnet 0x88B6 room path). */
 void bt_gatt_link_up(const uint8_t *peer);
+void bt_gatt_link_up_ex(const uint8_t *peer, int peer_addr_type,
+                        int peer_addr_type_set);
 void bt_gatt_link_down(void);
 int bt_gatt_link_is_up(void);
 /* Test hook (unit tests only): write the scratch CCCD directly. */
