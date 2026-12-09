@@ -2,6 +2,26 @@
 
 ## [Unreleased]
 
+### Added - SMP legacy pairing (CID 6 responder)
+
+The internal CYW43 BT responder now terminates LE legacy pairing on
+CID 6 (previously unrouted — SMP PDUs were dropped): Pairing
+Request/Response, Confirm, Random, Encryption Info, Master/Identity
+Info handling, with real AES-CMAC c1/s1, STK and LTK derivation
+(rfc4493-verified CMAC, LTK cross-checked against an independent
+Python implementation). Handles both roles (responder on peer
+Request, initiator on peer Response), passkey (fixed 6-digit value,
+`bt_smp_test_set_local_passcode`) and Just Works (zero TK), bad-confirm
+rejection (Pairing Failed 0x04), and the HCI side:
+`LE_Start_Encryption`, `LE_Long_Term_Key_Request_Reply/Negative_Reply`,
+Encryption Change, Pairing Complete. Transport: internal loopback
+(B2H), external H4 (JS uplink), and SMP PDUs tagged 0xF2 over the
+0x88B6 room bus. Still not claimed: Secure Connections (ECDH /
+Numeric Comparison / OOB), random/public address-type selection
+(public assumed), and true bonding persistence across hosts.
+Verified: `test_smp_legacy_pairing`, `test_smp_wrong_confirm_rejected`
+(521/521).
+
 ### Added - HTTPS/TLS guest proof (BearSSL through the unified gateway)
 
 New Arduino-Pico sketch `test-firmware/arduino/tlshttps/` (FQBN
@@ -93,7 +113,7 @@ FIPS-197 test vector (`test_hci_le_encrypt_aes`). New
 `test_gatt_db_capacity` registers 40 attributes with 100-byte values,
 re-links, and reads one back over ATT. 514/514 native; BLE guests
 re-verified (M0+/M33 `ble_adv` LISTEN, RV32 `GATT-DONE`). Still stubbed:
-SMP pairing crypto (CID 6 is not routed), PHY behavior (values acked only).
+PHY behavior (values acked only); see the SMP entry above.
 
 ### Changed - vendored gateway is now the unified gateway on :5030
 

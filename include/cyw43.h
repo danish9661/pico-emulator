@@ -293,7 +293,7 @@ typedef struct {
     uint16_t bt_max_tx_time;
     uint8_t bt_tx_phy;
     uint8_t bt_rx_phy;
-    /* SMP stub: pairing state for 0x0C56/0x0430-class flows. */
+    /* SMP legacy pairing: 1 while a PIN-code flow is in progress. */
     int bt_smp_pairing;
 
     /* WiFi state */
@@ -449,6 +449,14 @@ int bt_gatt_test_link_handle(int li);
 void bt_gatt_test_set_mtu(int li, uint16_t mtu);
 int bt_gatt_test_get_mtu(int li);
 int bt_gatt_test_att(const uint8_t *pdu, int len);
+/* SMP pairing (unit tests): fixed passcode, bond/LTK probes, raw
+ * CID-6 dispatch, and the initiator entry point. */
+void bt_smp_test_set_local_passcode(uint32_t passcode);
+int bt_smp_test_is_bonded(int li);
+int bt_smp_test_get_ltk(int li, uint8_t out[16]);
+int bt_smp_test_stage(int li);
+int bt_smp_test_dispatch(int li, const uint8_t *pdu, int len);
+int bt_smp_test_start_pairing(int li);
 /* HCI init-path probes (unit tests): feed one H2B command PDU through the
  * internal responder, then pop one B2H event payload. Returns lengths. */
 int bt_gatt_test_hci_cmd(const uint8_t *pdu, int len);

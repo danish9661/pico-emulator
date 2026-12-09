@@ -6404,6 +6404,143 @@ TEST(test_gatt_indicate_needs_confirm) {
     PASS();
 }
 
+TEST(test_smp_legacy_pairing) {
+    /* Legacy passkey pairing as responder: peer Pairing Request ->
+     * our Pairing Response -> peer Confirm -> our Confirm+Random ->
+     * peer Random -> LTK derived + Encryption Info + Pairing Complete
+     * + LTK Request events. Expected c1/STK/LTK constants were computed
+     * independently (Python cryptography, RFC 4493 CMAC verified). */
+    static const uint8_t peer_cfm[16] =
+        {0x2b,0xdb,0xde,0x2c,0x35,0x0a,0x17,0x2e,
+         0x8e,0xad,0xbe,0x56,0x68,0xc9,0x04,0x05};
+    static const uint8_t our_cfm[16] =
+        {0x33,0x9a,0xbc,0xac,0x9a,0xcb,0x77,0x79,
+         0x42,0x31,0x33,0x8a,0x57,0xd4,0xa7,0x43};
+    static const uint8_t exp_ltk[16] =
+        {0x9a,0x99,0x9c,0xd8,0x10,0x27,0xc9,0xe0,
+         0x9f,0x4b,0xf6,0xfb,0x6b,0x26,0x2c,0x8b};
+    uint8_t out[128];
+    uint8_t ltk[16];
+    int n;
+    cyw43_init();
+    gpio_init();
+    {
+        uint8_t mac[6] = {0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE};
+        cyw43_set_mac(mac);
+    }
+    bt_smp_test_set_local_passcode(123456);
+    bt_gatt_link_up(test_gatt_peer);
+    /* Drain LE Connection Complete. */
+    do { n = bt_gatt_test_b2h_pop(out, sizeof(out)); } while (n > 0 && out[0] != 0x42);
+    ASSERT_EQ(0, bt_smp_test_is_bonded(0), "not bonded before pairing");
+
+    /* 1) Pairing Request (NoInputNoOutput, bonding, no MITM in authreq,
+     *    key size 7, key dist 0x01) — responder replies 0x02. */
+    uint8_t req[7] = {0x01, 0x03, 0x00, 0x04, 7, 0x00, 0x01};
+    ASSERT_EQ(1, bt_smp_test_dispatch(0, req, 7), "pairing request dispatched");
+    n = bt_gatt_test_b2h_pop(out, sizeof(out));
+    ASSERT_TRUE(n >= 8 + 7, "pairing response queued");
+    ASSERT_EQ(0x02, out[8], "Pairing Response opcode");
+    ASSERT_EQ(0x03, out[9], "response IO cap NoInputNoOutput");
+    ASSERT_EQ(16, out[12], "response key size 16 (passcode set)");
+    ASSERT_EQ('a', bt_smp_test_stage(0), "awaiting peer confirm");
+
+    /* 2) Peer Confirm (c1 for Nc=00..0f) -> our Confirm + Random. */
+    uint8_t cfm[17];
+    cfm[0] = 0x03;
+    memcpy(cfm + 1, peer_cfm, 16);
+    ASSERT_EQ(1, bt_smp_test_dispatch(0, cfm, 17), "peer confirm dispatched");
+    n = bt_gatt_test_b2h_pop(out, sizeof(out));
+    ASSERT_TRUE(n >= 8 + 17, "our confirm queued");
+    ASSERT_EQ(0x03, out[8], "our Confirm opcode");
+    ASSERT_TRUE(!memcmp(out + 9, our_cfm, 16), "our confirm value matches");
+    n = bt_gatt_test_b2h_pop(out, sizeof(out));
+    ASSERT_TRUE(n >= 8 + 17, "our random queued");
+    ASSERT_EQ(0x04, out[8], "our Random opcode");
+    ASSERT_EQ(0xB0, out[9], "responder nonce first byte");
+    ASSERT_EQ('r', bt_smp_test_stage(0), "awaiting peer random");
+
+    /* 3) Peer Random (Nc) -> derive, Encryption Info, events. */
+    uint8_t rnd[17];
+    rnd[0] = 0x04;
+    for (int i = 0; i < 16; i++) rnd[1 + i] = (uint8_t)i;
+    ASSERT_EQ(1, bt_smp_test_dispatch(0, rnd, 17), "peer random dispatched");
+    ASSERT_EQ(1, bt_smp_test_is_bonded(0), "bonded after random");
+    ASSERT_EQ('d', bt_smp_test_stage(0), "pairing done");
+    ASSERT_EQ(1, bt_smp_test_get_ltk(0, ltk), "LTK available");
+    ASSERT_TRUE(!memcmp(ltk, exp_ltk, 16), "derived LTK matches independent value");
+
+    /* Encryption Information (CID 6, opcode 0x06) queued to peer. */
+    n = bt_gatt_test_b2h_pop(out, sizeof(out));
+    ASSERT_TRUE(n >= 8 + 19, "encryption info queued");
+    ASSERT_EQ(0x06, out[8], "Encryption Information opcode");
+    ASSERT_TRUE(!memcmp(out + 9, exp_ltk, 16), "distributed LTK matches");
+    ASSERT_EQ(0x00, out[25], "EDIV lo = Nc[0]");
+    ASSERT_EQ(0x01, out[26], "EDIV hi = Nc[1]");
+
+    /* Pairing Complete (0x3E/0x05) then LTK Request (0x3E/0x05-family
+     * LE_Long_Term_Key_Request is LE Meta 0x05 too — distinguish by
+     * length: pairing-complete is 7B, LTK-request is 15B). */
+    n = bt_gatt_test_b2h_pop(out, sizeof(out));
+    ASSERT_TRUE(n > 0 && out[0] == 0x3E, "meta event queued");
+    if (n == 7) {
+        ASSERT_EQ(0x05, out[2], "pairing complete subevent");
+        ASSERT_EQ(0x00, out[3], "pairing complete status ok");
+        n = bt_gatt_test_b2h_pop(out, sizeof(out));
+    }
+    ASSERT_TRUE(n == 15 && out[0] == 0x3E && out[2] == 0x05,
+                "LTK request event queued");
+
+    /* HCI LE_Long_Term_Key_Request_Reply supplies LTK -> Encryption Change. */
+    {
+        uint8_t cmd[3 + 2 + 16];
+        cmd[0] = 0x1A; cmd[1] = 0x20; cmd[2] = 18;   /* 0x201A */
+        cmd[3] = 0x42; cmd[4] = 0x00;
+        memcpy(cmd + 5, exp_ltk, 16);
+        ASSERT_EQ(21, bt_gatt_test_hci_cmd(cmd, 21), "LTK reply queued");
+    }
+    n = bt_gatt_test_b2h_pop(out, sizeof(out));     /* command complete */
+    ASSERT_TRUE(n >= 6 && out[0] == 0x0E, "LTK reply CC");
+    n = bt_gatt_test_b2h_pop(out, sizeof(out));     /* encryption change */
+    ASSERT_TRUE(n == 5 && out[0] == 0x08 && out[4] == 0x01,
+                "encryption change encrypted=1");
+
+    bt_gatt_link_down();
+    PASS();
+}
+
+TEST(test_smp_wrong_confirm_rejected) {
+    /* A bad peer Confirm must fail pairing (reason 0x04) and not bond. */
+    uint8_t out[128];
+    int n;
+    cyw43_init();
+    gpio_init();
+    bt_gatt_link_up(test_gatt_peer);
+    do { n = bt_gatt_test_b2h_pop(out, sizeof(out)); } while (n > 0 && out[0] != 0x42);
+    uint8_t req[7] = {0x01, 0x03, 0x00, 0x04, 7, 0x00, 0x01};
+    ASSERT_EQ(1, bt_smp_test_dispatch(0, req, 7), "pairing request dispatched");
+    n = bt_gatt_test_b2h_pop(out, sizeof(out));
+    ASSERT_TRUE(n >= 8 + 7, "pairing response queued");
+    uint8_t bad[17];
+    bad[0] = 0x03;
+    memset(bad + 1, 0xFF, 16);
+    ASSERT_EQ(1, bt_smp_test_dispatch(0, bad, 17), "bad confirm dispatched");
+    /* Our engine answers Confirm+Random regardless (verify happens at
+     * Random); feed a Random so verification runs and fails. */
+    while ((n = bt_gatt_test_b2h_pop(out, sizeof(out))) > 0) { }
+    uint8_t rnd[17];
+    rnd[0] = 0x04;
+    for (int i = 0; i < 16; i++) rnd[1 + i] = (uint8_t)i;
+    ASSERT_EQ(1, bt_smp_test_dispatch(0, rnd, 17), "random dispatched");
+    ASSERT_EQ(0, bt_smp_test_is_bonded(0), "not bonded after bad confirm");
+    n = bt_gatt_test_b2h_pop(out, sizeof(out));
+    ASSERT_TRUE(n >= 8 + 2, "pairing failed queued");
+    ASSERT_EQ(0x05, out[8], "Pairing Failed opcode");
+    ASSERT_EQ(0x04, out[9], "reason Confirm_Failed");
+    bt_gatt_link_down();
+    PASS();
+}
+
 TEST(test_gatt_multi_link_isolation) {
     static const uint8_t peerA[6] = {0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0x01};
     static const uint8_t peerB[6] = {0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0x02};
@@ -11065,6 +11202,8 @@ int main(void) {
     RUN_TEST(test_gatt_cccd_gates_notify);
     RUN_TEST(test_gatt_notify_needs_link);
     RUN_TEST(test_gatt_indicate_needs_confirm);
+    RUN_TEST(test_smp_legacy_pairing);
+    RUN_TEST(test_smp_wrong_confirm_rejected);
     RUN_TEST(test_gatt_multi_link_isolation);
     RUN_TEST(test_gatt_att_new_opcodes);
     RUN_TEST(test_gatt_guest_db_bridge);

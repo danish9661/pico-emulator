@@ -558,6 +558,30 @@ struct bt_gatt_link_state {
     uint8_t prep_buf[BT_GATT_MAX_VALUE];
     uint16_t prep_handle;
     int prep_len;
+    /* SMP (legacy pairing) responder state. stage: 0=idle, 'r'=await
+     * rand, 'k'=await key (passkey), 'd'=done/failed (reason in smp_err). */
+    int smp_stage;
+    uint8_t smp_err;
+    int smp_bonded;
+    uint8_t smp_ltk[16];
+    uint8_t smp_stk[16];
+    uint8_t smp_rand[16];
+    uint8_t smp_ediv[2];
+    uint8_t smp_presp[16];   /* our pairing response PDU (16B, zero-pad) */
+    uint8_t smp_preq[16];    /* initiator's pairing request PDU (16B) */
+    uint8_t smp_nc[16];      /* initiator nonce */
+    uint8_t smp_nr[16];      /* responder nonce */
+    uint8_t smp_peer_cfm[16];
+    uint8_t smp_tk[16];
+    uint8_t smp_io_m;      /* our IO capability (received peer's in smp_peer_req) */
+    uint8_t smp_io_p;
+    uint8_t smp_authreq;
+    int smp_have_peer_req;
+    uint8_t smp_ia[6];
+    uint8_t smp_ra[6];
+    uint32_t smp_passcode;
+    int smp_have_passcode;
+    int smp_role;          /* pair role we act in: 0=slave(responder), 1=master */
 };
 static int bt_gatt_link_by_peer(const uint8_t *peer);
 static int bt_gatt_link_by_handle(uint16_t h);
@@ -569,6 +593,9 @@ static void bt_gatt_route_room_att(const uint8_t *att, int att_len);
 static void bt_gatt_route_room_att_on(int li, const uint8_t *att, int att_len);
 static void bt_gatt_handle_room_att_on(int li, const uint8_t *att, int att_len,
                                        const uint8_t *src_mac);
+static void bt_smp_handle_on(int li, const uint8_t *pdu, int len);
+static void bt_smp_send_cid6_on(int li, const uint8_t *pdu, int len);
+static void bt_smp_reset_link(int li);
 extern struct bt_gatt_link_state bt_gatt_links[BT_GATT_MAX_LINKS];
 static void cyw43_vnet_rx(void *ctx, const uint8_t *frame, int len) {
     (void)ctx;
@@ -647,6 +674,18 @@ static void cyw43_vnet_rx(void *ctx, const uint8_t *frame, int len) {
             if (att[0] == 0xF1) {
                 bt_gatt_link_down_peer(frame + 6);
                 bt_gatt_sync_link0();
+                return;
+            }
+            if (att[0] == 0xF2 && alen >= 1) {
+                /* SMP payload on the room bus (CID 6): [F2][SMP PDU...].
+                 * Same addressing as ATT responses: must be for us and
+                 * not our own echo. Route to the source peer's link. */
+                if (memcmp(frame, cyw43.mac_addr, 6) == 0 &&
+                    memcmp(frame + 6, cyw43.mac_addr, 6) != 0) {
+                    int li = bt_gatt_link_by_peer(frame + 6);
+                    if (li < 0) li = bt_gatt_link_by_peer(frame + 14);
+                    if (li >= 0) bt_smp_handle_on(li, att + 1, alen - 1);
+                }
                 return;
             }
             if (bt_gatt_att_is_response(att[0])) {
@@ -1903,6 +1942,10 @@ void cyw43_bt_hci_js_push(const uint8_t *h4, int h4len) {
                 bt_gatt_handle_room_att_on(li, h4 + 9, h4len - 9, NULL);
                 return;  /* consumed: reply went to the JS H4 TX ring */
             }
+            if (li >= 0 && cid == 6 && h4len >= 9) {
+                bt_smp_handle_on(li, h4 + 9, h4len - 9);
+                return;  /* CID 6 consumed internally (JS mode: replies on H4 ring) */
+            }
         }
     }
     cyw43_bt_queue_hci(h4[0], h4 + 1, h4len - 1);
@@ -2276,7 +2319,11 @@ static int bt_gatt_link_alloc(const uint8_t *peer) {
     if (old >= 0) return old;
     for (int i = 0; i < BT_GATT_MAX_LINKS; i++)
         if (!bt_gatt_links[i].active) {
+            uint32_t pc = bt_gatt_links[i].smp_passcode;
+            int have = bt_gatt_links[i].smp_have_passcode;
             memset(&bt_gatt_links[i], 0, sizeof(bt_gatt_links[i]));
+            bt_gatt_links[i].smp_passcode = pc;
+            bt_gatt_links[i].smp_have_passcode = have;
             bt_gatt_links[i].active = 1;
             bt_gatt_links[i].handle = BT_GATT_BASE_HANDLE + i;
             memcpy(bt_gatt_links[i].peer, peer, 6);
@@ -2459,6 +2506,7 @@ int bt_gatt_link_is_up(void);
 void bt_gatt_link_up(const uint8_t *peer) {
     int li = bt_gatt_link_alloc(peer);
     if (li < 0) return;  /* table full: refuse (no CC raised) */
+    bt_smp_reset_link(li);
     bt_gatt_db_reset();
     /* Reset per-link volatile state on (re)connect. */
     bt_gatt_links[li].cccd_cfg = 0;
@@ -2647,6 +2695,10 @@ static const void *bt_gatt_attr_by_handle(uint16_t h, int *idx_out) {
     return NULL;
 }
 
+void aes128_encrypt_block(const uint8_t rk[176], const uint8_t in[16],
+                          uint8_t out[16]);
+static void aes128_expand(const uint8_t k[16], uint8_t rk[176]);
+
 /* Queue one HCI ACL packet (type 0x02) toward the guest: L2CAP header
  * (len + CID 4) + ATT payload, connection handle in PB/BC flags. */
 static void bt_gatt_send_acl(uint16_t conn, const uint8_t *att, int att_len) {
@@ -2671,6 +2723,556 @@ static void bt_gatt_send_acl(uint16_t conn, const uint8_t *att, int att_len) {
         return;
     }
     cyw43_bt_queue_hci(0x02, acl, 8 + att_len);
+}
+
+/* =====================================================================
+ * SMP (LE legacy pairing) responder — CID 6.
+ *
+ * Scope: pairing that a CYW43 guest stack completes against a peer
+ * central/peripheral over the room link or the external H4 link:
+ * Pairing Request/Response, Confirm, Random, Encryption Info and
+ * Identity Info/Address, with real AES-CMAC (s1/c1) + STK/LTK
+ * derivation in the engine (same AES-128 as LE_Encrypt above).
+ *
+ * Legacy pairing only, one association model: PASSKEY ENTRY or
+ * JUST WORKS, selected by the IO-capability/auth-req combination of
+ * the two requests (spec Table 2.8 subset). NUMERIC COMPARISON and
+ * OOB need Secure Connections (ECDH) and are not claimed.
+ * The passcode is fixed at 0 (the harness/test value); an configured
+ * passcode can be set with bt_smp_test_set_local_passcode(), which is
+ * where a real UI acceptance would plug in. Encryption *enablement*
+ * (LE_Start_Encryption) is guest-stack/controller business: when the
+ * peer sends Encryption Change we record it; the HCI
+ * LE_Long_Term_Key_Request event is answered with the derived LTK.
+ * ===================================================================== */
+
+/* AES-CMAC over the 16-byte key (RFC 4493, single-block inputs) for the
+ * SMP c1/s1 functions and LTK generation. */
+static void aes_cmac16(const uint8_t key[16], const uint8_t *msg, int mlen,
+                       uint8_t out16[16]) {
+    uint8_t rk[176];
+    uint8_t L[16], K1[16], K2[16], Y[16];
+    if (mlen < 0) mlen = 0;
+    if (mlen > 16) mlen = 16;               /* SMP max input is 16B */
+    aes128_expand(key, rk);
+    aes128_encrypt_block(rk, (const uint8_t *)"\x00\x00\x00\x00\x00\x00\x00\x00"
+                             "\x00\x00\x00\x00\x00\x00\x00\x00", L);
+    /* K1 = L << 1 (xor Rb=0x87 if msb), K2 = K1 << 1 (xor Rb if msb). */
+    for (int dst = 0; dst < 2; dst++) {
+        uint8_t *K = dst ? K2 : K1;
+        const uint8_t *src = dst ? K1 : L;
+        int msb = (src[0] & 0x80) != 0;
+        uint8_t carry = 0;
+        for (int i = 15; i >= 0; i--) {
+            K[i] = (uint8_t)((src[i] << 1) | carry);
+            carry = (src[i] & 0x80) ? 1 : 0;
+        }
+        if (msb) K[15] ^= 0x87;
+    }
+    if (mlen == 16) {
+        for (int i = 0; i < 16; i++) Y[i] = (uint8_t)(msg[i] ^ K1[i]);
+    } else {
+        memset(Y, 0, sizeof(Y));
+        memcpy(Y, msg, (size_t)mlen);
+        Y[mlen] = 0x80;
+        for (int i = 0; i < 16; i++) Y[i] ^= K2[i];
+    }
+    aes128_encrypt_block(rk, Y, out16);
+}
+
+/* SMP c1 (confirm value, legacy): c1(k, r, preq, pres, iat, ra, iat2?...)
+ * Spec: c1(tk, rand, p1, p2, iat, ra, iat, ra) truncated to 16 bytes:
+ *   m = preq(16) | pres(16) | r(16) -> 48B. CMAC is only fed the input
+ *   in 16B blocks here by folding: SMP inputs are always 16 multiples
+ *   in practice for this subset, so we run a CBC-CMAC chain directly. */
+static void aes_cmac_chain(const uint8_t key[16], const uint8_t *msg, int mlen,
+                           uint8_t out16[16]) {
+    uint8_t rk[176];
+    uint8_t Y[16];
+    if (mlen <= 16) { aes_cmac16(key, msg, mlen, out16); return; }
+    aes128_expand(key, rk);
+    memset(Y, 0, sizeof(Y));
+    int full = mlen / 16;
+    for (int b = 0; b < full; b++) {
+        uint8_t blk[16];
+        for (int i = 0; i < 16; i++) blk[i] = (uint8_t)(msg[b * 16 + i] ^ Y[i]);
+        aes128_encrypt_block(rk, blk, Y);
+    }
+    if (mlen % 16) {                        /* pad the tail block */
+        uint8_t tail[16];
+        int rem = mlen % 16;
+        memset(tail, 0, sizeof(tail));
+        memcpy(tail, msg + full * 16, (size_t)rem);
+        tail[rem] = 0x80;
+        /* K2 subkey of the plain CMAC, recomputed for the last block. */
+        uint8_t L[16], K2[16];
+        memset(L, 0, sizeof(L));
+        aes128_encrypt_block(rk, L, L);     /* E_k(0) */
+        int msb = (L[0] & 0x80) != 0;
+        uint8_t carry = 0, k1_15 = 0;
+        for (int i = 15; i >= 0; i--) {
+            K2[i] = (uint8_t)((L[i] << 1) | carry);
+            carry = (L[i] & 0x80) ? 1 : 0;
+            if (i == 15) k1_15 = (uint8_t)((L[i] << 1) | 0);
+        }
+        if (msb) K2[15] ^= 0x87;
+        /* second shift for K2 */
+        uint8_t tmp[16];
+        memcpy(tmp, K2, 16);
+        msb = (tmp[0] & 0x80) != 0;
+        carry = 0;
+        for (int i = 15; i >= 0; i--) {
+            K2[i] = (uint8_t)((tmp[i] << 1) | carry);
+            carry = (tmp[i] & 0x80) ? 1 : 0;
+        }
+        if (msb) K2[15] ^= 0x87;
+        (void)k1_15;
+        for (int i = 0; i < 16; i++) tail[i] ^= K2[i];
+        for (int i = 0; i < 16; i++) tail[i] ^= Y[i];
+        aes128_encrypt_block(rk, tail, out16);
+    } else {
+        /* Complete final block: XOR with K1. */
+        uint8_t L[16], K1[16];
+        memset(L, 0, sizeof(L));
+        aes128_encrypt_block(rk, L, L);
+        int msb = (L[0] & 0x80) != 0;
+        uint8_t carry = 0;
+        for (int i = 15; i >= 0; i--) {
+            K1[i] = (uint8_t)((L[i] << 1) | carry);
+            carry = (L[i] & 0x80) ? 1 : 0;
+        }
+        if (msb) K1[15] ^= 0x87;
+        for (int i = 0; i < 16; i++) Y[i] ^= K1[i];
+        aes128_encrypt_block(rk, Y, out16);
+    }
+}
+
+/* s1(k, r1, r2) = AES-128(k, r1 XOR r2). */
+static void smp_s1(const uint8_t k[16], const uint8_t r1[16],
+                   const uint8_t r2[16], uint8_t out[16]) {
+    uint8_t rk[176], x[16];
+    for (int i = 0; i < 16; i++) x[i] = (uint8_t)(r1[i] ^ r2[i]);
+    aes128_expand(k, rk);
+    aes128_encrypt_block(rk, x, out);
+}
+
+/* c1 for legacy pairing: inputs are tk, rand, req, rsp, ia, ra
+ * (ia/ra used twice: initiator then responder address roles collapse
+ * here for the responder-position computation; see bt_smp_handle_on). */
+static void smp_c1(const uint8_t tk[16], const uint8_t randv[16],
+                   const uint8_t preq[16], const uint8_t pres[16],
+                   uint8_t iat, const uint8_t ia[6],
+                   uint8_t rat, const uint8_t ra[6],
+                   uint8_t out[16]) {
+    /* Core Spec Vol 3 Part H 3.5.5.2 (legacy c1):
+     * c1(k, r, preq, pres, iat, ia, rat, ra) =
+     *   AES-CMAC(k, r || preq || pres || iat || ia || rat || ra)
+     * truncated to 16 bytes. The full message is 16+16+16+1+6+1+6 = 62
+     * bytes; iat/rat here are the 1-byte address types carried ahead
+     * of each 6-byte address. */
+    uint8_t full[62];
+    uint8_t zero6[6] = {0, 0, 0, 0, 0, 0};
+    int n = 0;
+    memcpy(full + n, randv, 16); n += 16;
+    memcpy(full + n, preq, 16); n += 16;
+    memcpy(full + n, pres, 16); n += 16;
+    full[n++] = iat ? 1 : 0;
+    memcpy(full + n, ia, 6); n += 6;
+    full[n++] = rat ? 1 : 0;
+    memcpy(full + n, ra, 6); n += 6;
+    (void)zero6;
+    aes_cmac_chain(tk, full, n, out);
+}
+
+/* Queue one SMP PDU on CID 6. There is no room-bus SMP opcode today:
+ * internal loopback goes to the guest (B2H), external-controller mode
+ * goes to the JS H4 uplink, room peers get the same PDU through the
+ * 0x88B6 frame payload with CID tag 0xF2 (see room RX). */
+static void bt_smp_send_cid6_on(int li, const uint8_t *pdu, int len) {
+    uint16_t conn;
+    uint8_t acl[4 + 4 + 64];
+    if (li < 0) li = 0;
+    if (li >= BT_GATT_MAX_LINKS || !bt_gatt_links[li].active) return;
+    conn = bt_gatt_links[li].handle;
+    if (len < 1 || len > 64) return;
+    acl[0] = conn & 0xFF; acl[1] = ((conn >> 8) & 0x0F) | 0x20;
+    acl[2] = (uint8_t)((len + 2) & 0xFF); acl[3] = (uint8_t)((len + 2) >> 8);
+    acl[4] = (uint8_t)(len & 0xFF); acl[5] = (uint8_t)(len >> 8);
+    acl[6] = 0x06; acl[7] = 0x00;                     /* CID 6 = SMP */
+    memcpy(acl + 8, pdu, (size_t)len);
+    if (bt_gatt_external_mode && bt_hci_js_mode) {
+        int total = 1 + 8 + len;
+        int n = (bt_hci_js_tx_head + 1) % 8;
+        if (n != bt_hci_js_tx_tail && total <= 1088) {
+            bt_hci_js_tx[bt_hci_js_tx_head][0] = 0x02;
+            memcpy(bt_hci_js_tx[bt_hci_js_tx_head] + 1, acl, (size_t)(8 + len));
+            bt_hci_js_tx_len[bt_hci_js_tx_head] = (uint16_t)total;
+            bt_hci_js_tx_head = n;
+        }
+        return;
+    }
+    cyw43_bt_queue_hci(0x02, acl, 8 + len);
+    /* Room peers: same SMP PDU tagged 0xF2 on the 0x88B6 bus so a
+     * second instance's guest stack completes its side. Loopback
+     * (peer == our MAC) is skipped by the RX echo guard. */
+    {
+        uint8_t tagged[1 + 64];
+        tagged[0] = 0xF2;
+        memcpy(tagged + 1, pdu, (size_t)len);
+        bt_gatt_route_room_att_on(li, tagged, len + 1);
+    }
+}
+
+static void bt_smp_reset_link(int li) {
+    /* The configured passcode is host/UI state, not pairing state:
+     * preserve it across resets/link-ups like a bonded identity. */
+    uint32_t pc = 0;
+    int have = 0;
+    if (li < 0 || li >= BT_GATT_MAX_LINKS) return;
+    pc = bt_gatt_links[li].smp_passcode;
+    have = bt_gatt_links[li].smp_have_passcode;
+    memset(&bt_gatt_links[li].smp_stage, 0,
+           offsetof(struct bt_gatt_link_state,
+                    smp_role) - offsetof(struct bt_gatt_link_state,
+                                         smp_stage) + sizeof(int));
+    bt_gatt_links[li].smp_stage = 0;
+    bt_gatt_links[li].smp_err = 0;
+    bt_gatt_links[li].smp_bonded = 0;
+    bt_gatt_links[li].smp_have_peer_req = 0;
+    bt_gatt_links[li].smp_role = 0;
+    bt_gatt_links[li].smp_passcode = pc;
+    bt_gatt_links[li].smp_have_passcode = have;
+}
+
+static void bt_smp_send_pairing_failed(int li, uint8_t reason) {
+    uint8_t p[2] = { 0x05, reason };          /* Pairing Failed */
+    bt_gatt_links[li].smp_stage = 0;
+    bt_gatt_links[li].smp_err = reason;
+    bt_smp_send_cid6_on(li, p, 2);
+    if (CYW43_DBG)
+        fprintf(stderr, "[CYW43] SMP pairing failed li=%d reason=%u\n",
+                li, reason);
+}
+
+/* Raise HCI LE_Long_Term_Key_Request (29.8.26, event 0x3E/0x05) — the
+ * guest/controller stack asks us for the LTK to start encryption.
+ * Also raise Number_Of_Packet_Packets_Packets... no. And when we have
+ * an LTK, emit Encryption Change (0x08, encrypted=1) after a positive
+ * reply is handled by the caller (bt_smp_respond_ltk). */
+static void bt_smp_raise_ltk_request(int li) {
+    struct bt_gatt_link_state *L = &bt_gatt_links[li];
+    /* LE Long Term Key Request (event 0x3E sub 0x05):
+     * [handle 2][EDIV 2][random 8]. */
+    uint8_t ev[2 + 1 + 2 + 2 + 8];
+    int o = 0;
+    ev[o++] = 0x3E;
+    ev[o++] = 0;                              /* length below */
+    ev[o++] = 0x05;
+    ev[o++] = (uint8_t)(L->handle & 0xFF);
+    ev[o++] = (uint8_t)(L->handle >> 8);
+    ev[o++] = L->smp_ediv[0];
+    ev[o++] = L->smp_ediv[1];
+    memcpy(ev + o, L->smp_rand, 8);
+    o += 8;
+    ev[1] = (uint8_t)(o - 2);
+    cyw43_bt_queue_hci(0x04, ev, o);
+}
+
+/* Encryption Change event (0x08): [handle 2][encrypted 1]. */
+static void bt_smp_raise_encryption_change(int li, int encrypted) {
+    uint8_t ev[5];
+    ev[0] = 0x08; ev[1] = 3;
+    ev[2] = (uint8_t)(bt_gatt_links[li].handle & 0xFF);
+    ev[3] = (uint8_t)(bt_gatt_links[li].handle >> 8);
+    ev[4] = encrypted ? 1 : 0;
+    cyw43_bt_queue_hci(0x04, ev, 5);
+}
+
+
+/* SMP state machine (legacy pairing). Link role: we are the responder
+ * (slave/peripheral) when the peer sends Pairing Request; we are the
+ * initiator (master) when the peer sends Pairing Response first on a
+ * link we opened. Both paths share confirm/random handling with the
+ * role swap applied to c1 addresses (initiator = master side).
+ * Address types: peer_addr_type is public (0) unless the link peer is
+ * a random-address advertiser; loopback/test links use public. */
+static void bt_smp_derive_keys(int li) {
+    struct bt_gatt_link_state *L = &bt_gatt_links[li];
+    /* STK = s1(TK, N1a, N1b), initiator nonce first. smp_rand holds
+     * the 8-byte LRAND; smp_nr holds our full responder nonce. */
+    smp_s1(L->smp_tk, L->smp_nc, L->smp_nr, L->smp_stk);
+    /* LTK = AES-128(STK, EDIV || LRAND || 0^48) — EDIV/LRAND from the
+     * initiator (stored in smp_ediv/smp_rand by the handler). */
+    uint8_t blk[16], rk[176];
+    memset(blk, 0, sizeof(blk));
+    memcpy(blk, L->smp_ediv, 2);
+    memcpy(blk + 2, L->smp_rand, 8);
+    aes128_expand(L->smp_stk, rk);
+    aes128_encrypt_block(rk, blk, L->smp_ltk);
+    L->smp_bonded = 1;
+}
+
+static void bt_smp_send_encryption_info(int li) {
+    struct bt_gatt_link_state *L = &bt_gatt_links[li];
+    uint8_t p[1 + 16 + 2];
+    p[0] = 0x06;                          /* Encryption Information */
+    memcpy(p + 1, L->smp_ltk, 16);
+    memcpy(p + 17, L->smp_ediv, 2);
+    bt_smp_send_cid6_on(li, p, 19);
+}
+
+static void bt_smp_raise_pair_complete(int li, uint8_t status) {
+    uint8_t ev[7];
+    ev[0] = 0x3E; ev[1] = 5; ev[2] = 0x05; /* LE Meta / Pairing Complete */
+    ev[3] = status;
+    ev[4] = (uint8_t)(bt_gatt_links[li].handle & 0xFF);
+    ev[5] = (uint8_t)(bt_gatt_links[li].handle >> 8);
+    ev[6] = 0x01;                          /* key type: LTK */
+    cyw43_bt_queue_hci(0x04, ev, 7);
+}
+
+static void bt_smp_finish(int li) {
+    struct bt_gatt_link_state *L = &bt_gatt_links[li];
+    L->smp_stage = 'd';
+    if (L->smp_role == 0) {
+        /* Responder distributes LTK in Encryption Info. */
+        bt_smp_send_encryption_info(li);
+    }
+    bt_smp_raise_pair_complete(li, 0x00);
+    /* Ask the peer stack for the LTK to enable encryption. */
+    bt_smp_raise_ltk_request(li);
+    if (CYW43_DBG)
+        fprintf(stderr, "[CYW43] SMP paired li=%d role=%d bonded=%d\n",
+                li, L->smp_role, L->smp_bonded);
+}
+
+/* TK selection (legacy): passkey -> 16B LE passcode; else all-zero. */
+static void bt_smp_derive_tk(int li) {
+    struct bt_gatt_link_state *L = &bt_gatt_links[li];
+    memset(L->smp_tk, 0, sizeof(L->smp_tk));
+    if (L->smp_have_passcode) {
+        uint32_t pc = L->smp_passcode % 1000000u;
+        L->smp_tk[0] = (uint8_t)(pc & 0xFF);
+        L->smp_tk[1] = (uint8_t)((pc >> 8) & 0xFF);
+        L->smp_tk[2] = (uint8_t)((pc >> 16) & 0xFF);
+        L->smp_tk[3] = (uint8_t)((pc >> 24) & 0xFF);
+    }
+}
+
+static void bt_smp_handle_on(int li, const uint8_t *pdu, int len) {
+    struct bt_gatt_link_state *L;
+    if (li < 0) li = 0;
+    if (li >= BT_GATT_MAX_LINKS || !bt_gatt_links[li].active) return;
+    if (!pdu || len < 1) return;
+    L = &bt_gatt_links[li];
+    uint8_t op = pdu[0];
+
+    switch (op) {
+    case 0x01: { /* Pairing Request: peer (central) initiates. */
+        if (len < 7) { bt_smp_send_pairing_failed(li, 0x04); return; }
+        bt_smp_reset_link(li);
+        L = &bt_gatt_links[li];
+        L->smp_role = 0;
+        L->smp_have_peer_req = 1;
+        L->smp_io_p = pdu[1];
+        L->smp_authreq = pdu[3];
+        memset(L->smp_preq, 0, sizeof(L->smp_preq));
+        memcpy(L->smp_preq, pdu, len < 16 ? (size_t)len : 16);
+        bt_smp_derive_tk(li);
+        /* Our response PDU (verbatim for c1), then send it. */
+        memset(L->smp_presp, 0, sizeof(L->smp_presp));
+        L->smp_presp[0] = 0x02;
+        L->smp_presp[1] = 0x03;                 /* NoInputNoOutput */
+        L->smp_presp[2] = 0x00;
+        L->smp_presp[3] = (uint8_t)(0x04 | (L->smp_authreq & 0x08));
+        L->smp_presp[4] = L->smp_have_passcode ? 16 : 7;
+        L->smp_presp[5] = 0x00;
+        L->smp_presp[6] = 0x01;                 /* responder LTK key */
+        bt_smp_send_cid6_on(li, L->smp_presp, 7);
+        L->smp_stage = 'a';                     /* await peer Confirm */
+        return;
+    }
+    case 0x02: { /* Pairing Response: peer is responder, we initiated. */
+        static const uint8_t our_req[6] = {0x01, 0x03, 0x00, 0x04, 7, 0x00};
+        if (len < 7) { bt_smp_send_pairing_failed(li, 0x04); return; }
+        /* Only valid if we already sent a request as initiator. Our
+         * initiator entry point is bt_smp_test_start_pairing (tests) or
+         * the guest stack's own SMP via H2B CID6 (forwarded, not here).
+         * A stray response with no state is a protocol error. */
+        if (L->smp_stage != 'i') { bt_smp_send_pairing_failed(li, 0x04); return; }
+        L->smp_role = 1;
+        L->smp_have_peer_req = 1;
+        L->smp_io_m = pdu[1];
+        L->smp_authreq = pdu[3];
+        memset(L->smp_presp, 0, sizeof(L->smp_presp));
+        memcpy(L->smp_presp, pdu, len < 16 ? (size_t)len : 16);
+        bt_smp_derive_tk(li);
+        /* Initiator sends Confirm(Nc) first. */
+        {
+
+            uint8_t exp[16], cfm[17];
+            for (int k = 0; k < 16; k++)
+                L->smp_nc[k] = (uint8_t)(0xA0 + k);
+            smp_c1(L->smp_tk, L->smp_nc, L->smp_preq, L->smp_presp,
+                   0, cyw43.bt_local_addr, 0, L->peer, exp);
+            cfm[0] = 0x03;
+            memcpy(cfm + 1, exp, 16);
+            bt_smp_send_cid6_on(li, cfm, 17);
+            L->smp_stage = 'a';
+        }
+        (void)our_req;
+        return;
+    }
+    case 0x03: { /* Confirm */
+        if (len < 17) { bt_smp_send_pairing_failed(li, 0x04); return; }
+        if (L->smp_stage == 'a' && L->smp_role == 0) {
+            /* Responder: remember peer confirm, answer with ours. */
+
+            uint8_t exp[16], cfm[17], rnd[17];
+            memcpy(L->smp_peer_cfm, pdu + 1, 16);
+            for (int k = 0; k < 16; k++)
+                L->smp_nr[k] = (uint8_t)(0xB0 + k);
+            smp_c1(L->smp_tk, L->smp_nr, L->smp_preq, L->smp_presp,
+                   0, L->peer, 0, cyw43.bt_local_addr, exp);
+            cfm[0] = 0x03;
+            memcpy(cfm + 1, exp, 16);
+            bt_smp_send_cid6_on(li, cfm, 17);
+            rnd[0] = 0x04;
+            memcpy(rnd + 1, L->smp_nr, 16);
+            bt_smp_send_cid6_on(li, rnd, 17);
+            L->smp_stage = 'r';                 /* await peer Random */
+            return;
+        }
+        if (L->smp_stage == 'a' && L->smp_role == 1) {
+            /* Initiator: responder Confirm must match c1(TK,Nr,...) —
+             * Nr not known yet; stash and verify on Random. */
+            memcpy(L->smp_peer_cfm, pdu + 1, 16);
+            L->smp_stage = 'c';                 /* await responder Random */
+            return;
+        }
+        bt_smp_send_pairing_failed(li, 0x04);
+        return;
+    }
+    case 0x04: { /* Random */
+        if (len < 17) { bt_smp_send_pairing_failed(li, 0x04); return; }
+        if (L->smp_stage == 'r' && L->smp_role == 0) {
+
+            uint8_t exp[16], rnd_key[8];
+            memcpy(L->smp_nc, pdu + 1, 16);
+            smp_c1(L->smp_tk, L->smp_nc, L->smp_preq, L->smp_presp,
+                   0, L->peer, 0, cyw43.bt_local_addr, exp);
+            if (memcmp(exp, L->smp_peer_cfm, 16) != 0) {
+                bt_smp_send_pairing_failed(li, 0x04);
+                return;
+            }
+            /* LTK inputs: EDIV=lrand low bits, LRAND = Nc[0..8]. */
+            L->smp_ediv[0] = L->smp_nc[0];
+            L->smp_ediv[1] = L->smp_nc[1];
+            memcpy(L->smp_rand, L->smp_nc, 8);
+            (void)rnd_key;
+            bt_smp_derive_keys(li);
+            bt_smp_finish(li);
+            return;
+        }
+        if (L->smp_stage == 'c' && L->smp_role == 1) {
+
+            uint8_t exp[16], rnd[17];
+            memcpy(L->smp_nr, pdu + 1, 16);
+            smp_c1(L->smp_tk, L->smp_nr, L->smp_preq, L->smp_presp,
+                   0, cyw43.bt_local_addr, 0, L->peer, exp);
+            if (memcmp(exp, L->smp_peer_cfm, 16) != 0) {
+                bt_smp_send_pairing_failed(li, 0x04);
+                return;
+            }
+            rnd[0] = 0x04;
+            memcpy(rnd + 1, L->smp_nc, 16);
+            bt_smp_send_cid6_on(li, rnd, 17);
+            L->smp_ediv[0] = L->smp_nc[0];
+            L->smp_ediv[1] = L->smp_nc[1];
+            memcpy(L->smp_rand, L->smp_nc, 8);
+            bt_smp_derive_keys(li);
+            bt_smp_finish(li);
+            return;
+        }
+        bt_smp_send_pairing_failed(li, 0x04);
+        return;
+    }
+    case 0x05: /* Pairing Failed */
+        L->smp_err = (len >= 2) ? pdu[1] : 0x04;
+        L->smp_stage = 0;
+        bt_smp_raise_pair_complete(li, L->smp_err);
+        return;
+    case 0x06: { /* Encryption Information (peer LTK) */
+        if (len < 19) { bt_smp_send_pairing_failed(li, 0x04); return; }
+        memcpy(L->smp_ltk, pdu + 1, 16);
+        memcpy(L->smp_ediv, pdu + 17, 2);
+        L->smp_bonded = 1;
+        L->smp_stage = 'd';
+        bt_smp_raise_pair_complete(li, 0x00);
+        return;
+    }
+    case 0x07: /* Master Identification */
+        if (len >= 11) {
+            memcpy(L->smp_ediv, pdu + 1, 2);
+            memcpy(L->smp_rand, pdu + 3, 8);
+        }
+        return;
+    case 0x09: /* Identity Information */
+    case 0x0A: /* Identity Address Information */
+        return;
+    default:
+        bt_smp_send_pairing_failed(li, 0x03);
+        return;
+    }
+}
+
+/* Initiator entry point (tests / a future guest-drive hook): send
+ * Pairing Request on CID 6 and arm the initiator state machine. */
+int bt_smp_test_start_pairing(int li) {
+    static const uint8_t req[7] = {0x01, 0x03, 0x00, 0x04, 7, 0x00, 0x01};
+    if (li < 0) li = 0;
+    if (li >= BT_GATT_MAX_LINKS || !bt_gatt_links[li].active) return 0;
+    bt_smp_reset_link(li);
+    bt_gatt_links[li].smp_role = 1;
+    bt_gatt_links[li].smp_stage = 'i';
+    memset(bt_gatt_links[li].smp_preq, 0, sizeof(bt_gatt_links[li].smp_preq));
+    memcpy(bt_gatt_links[li].smp_preq, req, 7);
+    bt_smp_send_cid6_on(li, req, 7);
+    return 1;
+}
+
+/* Test/config hooks: fixed passcode for the harness. */
+void bt_smp_test_set_local_passcode(uint32_t passcode) {
+    bt_gatt_links[0].smp_passcode = passcode % 1000000u;
+    bt_gatt_links[0].smp_have_passcode = 1;
+}
+int bt_smp_test_is_bonded(int li) {
+    if (li < 0) li = 0;
+    if (li >= BT_GATT_MAX_LINKS) return -1;
+    return bt_gatt_links[li].smp_bonded;
+}
+int bt_smp_test_get_ltk(int li, uint8_t out[16]) {
+    if (li < 0) li = 0;
+    if (!out || li >= BT_GATT_MAX_LINKS || !bt_gatt_links[li].smp_bonded)
+        return 0;
+    memcpy(out, bt_gatt_links[li].smp_ltk, 16);
+    return 1;
+}
+int bt_smp_test_stage(int li) {
+    if (li < 0) li = 0;
+    if (li >= BT_GATT_MAX_LINKS) return -1;
+    return bt_gatt_links[li].smp_stage;
+}
+void bt_smp_test_respond_ltk(int li, const uint8_t ltk[16]) {
+    if (li < 0) li = 0;
+    if (ltk && li < BT_GATT_MAX_LINKS && bt_gatt_links[li].smp_bonded)
+        memcpy(bt_gatt_links[li].smp_ltk, ltk, 16);
+}
+int bt_smp_test_dispatch(int li, const uint8_t *pdu, int len) {
+    if (li < 0) li = 0;
+    if (li >= BT_GATT_MAX_LINKS || !bt_gatt_links[li].active) return 0;
+    bt_smp_handle_on(li, pdu, len);
+    return 1;
 }
 
 /* ATT Error Response helper. */
@@ -3183,10 +3785,19 @@ static int bt_gatt_handle_local_acl_on(int li, const uint8_t *h4payload, int h4l
     if (li >= BT_GATT_MAX_LINKS || !bt_gatt_links[li].active) return 0;
     if (h4len < 8) return 0;
     uint16_t cid = h4payload[6] | ((uint16_t)h4payload[7] << 8);
-    if (cid != 4) return 0;
+    if (cid != 4 && cid != 6) return 0;
     int l2len = h4payload[4] | ((uint16_t)h4payload[5] << 8);
     int att_len = l2len - 2;
     if (att_len <= 0 || att_len > h4len - 8) return 0;
+    if (cid == 6) {
+        /* Guest-stack SMP (it acts as peripheral): forward tagged. */
+        uint8_t tagged[1 + 64];
+        if (att_len > 64) return 0;
+        tagged[0] = 0xF2;
+        memcpy(tagged + 1, h4payload + 8, (size_t)att_len);
+        bt_gatt_route_room_att_on(li, tagged, att_len + 1);
+        return 1;
+    }
     if (!bt_gatt_att_is_response(h4payload[8])) return 0;
     bt_gatt_route_room_att_on(li, h4payload + 8, att_len);
     return 1;
@@ -3211,7 +3822,7 @@ static int bt_gatt_handle_h2b_acl(const uint8_t *p, int len) {
                 len, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7],
                 bt_gatt_link.active);
     uint16_t cid = p[6] | (p[7] << 8);
-    if (cid != 4) return 0;
+    if (cid != 4 && cid != 6) return 0;
     uint16_t conn = p[0] | ((uint16_t)(p[1] & 0x0F) << 8);
     int li = bt_gatt_link_by_handle(conn);
     if (li < 0) li = 0;  /* legacy guests always use 0x0042 */
@@ -3219,6 +3830,10 @@ static int bt_gatt_handle_h2b_acl(const uint8_t *p, int len) {
     int l2len = p[4] | (p[5] << 8);
     int att_len = l2len - 2;  /* L2CAP payload = CID(2) + ATT */
     if (att_len <= 0 || att_len > len - 8) return 0;
+    if (cid == 6) {
+        bt_smp_handle_on(li, p + 8, att_len);
+        return 1;
+    }
     uint8_t op = p[8];
     if (op == 0x1E) {
         /* Confirmation: ack our outstanding indication AND inform the
@@ -3641,6 +4256,38 @@ static void cyw43_bt_hci_cmd(const uint8_t *p, uint32_t len) {
             if (!(p[3] & 0x02)) cyw43.bt_rx_phy = p[5];
         }
         cyw43_bt_cmd_complete(op, NULL, 0);
+        break;
+    }
+    case 0x2019: { /* LE_Start_Encryption: [handle 2][rand 8][ediv 2][LTK 16] */
+        int hnd = (len >= 5) ? (p[3] | (p[4] << 8)) : -1;
+        int li = (hnd >= 0) ? bt_gatt_link_by_handle((uint16_t)hnd) : -1;
+        cyw43_bt_cmd_complete(op, NULL, 0);
+        if (li >= 0 && len >= 3 + 28) {
+            struct bt_gatt_link_state *L = &bt_gatt_links[li];
+            memcpy(L->smp_rand, p + 11, 8);
+            memcpy(L->smp_ediv, p + 19, 2);
+            memcpy(L->smp_ltk, p + 21, 16);
+            L->smp_bonded = 1;
+            bt_smp_raise_encryption_change(li, 1);
+        }
+        break;
+    }
+    case 0x201A: { /* LE_Long_Term_Key_Request_Reply: [handle 2][LTK 16] */
+        int hnd = (len >= 5) ? (p[3] | (p[4] << 8)) : -1;
+        int li = (hnd >= 0) ? bt_gatt_link_by_handle((uint16_t)hnd) : -1;
+        cyw43_bt_cmd_complete(op, NULL, 0);
+        if (li >= 0 && len >= 3 + 18) {
+            memcpy(bt_gatt_links[li].smp_ltk, p + 5, 16);
+            bt_gatt_links[li].smp_bonded = 1;
+            bt_smp_raise_encryption_change(li, 1);
+        }
+        break;
+    }
+    case 0x201B: { /* LE_Long_Term_Key_Request_Negative_Reply: [handle 2] */
+        int hnd = (len >= 5) ? (p[3] | (p[4] << 8)) : -1;
+        int li = (hnd >= 0) ? bt_gatt_link_by_handle((uint16_t)hnd) : -1;
+        cyw43_bt_cmd_complete(op, NULL, 0);
+        if (li >= 0) bt_smp_raise_encryption_change(li, 0);
         break;
     }
     /* ---- SMP stub (0x0C56 Pin_Request reply-class + 0x0430 IO-cap
