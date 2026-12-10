@@ -6565,6 +6565,205 @@ TEST(test_jit_fused_countdown) {
     ASSERT_TRUE(cores[0].r[15] >= FLASH_BASE + 0x204, "PC past loop body");
     PASS();
 }
+/* ---- Fused counted-loop differential tests ----
+ * Each scenario runs twice (JIT on / JIT off) and the end states
+ * must be bit-identical: registers, xPSR, PC, stack slot, retired
+ * instruction count and cycle count (timer delta at 1 cycle/us).
+ * The JIT-on run must additionally report fused executions > 0
+ * (anti-vacuous: a silent non-fire would pass state checks alone).
+ * Stop condition is PC == marker block start, which both paths
+ * reach at identical step/cycle counts (no overshoot ambiguity). */
+typedef struct {
+    uint32_t r[13];
+    uint32_t xpsr;
+    uint32_t pc;
+    uint32_t mem;
+    uint64_t cycles;
+    uint32_t steps;
+    uint64_t fused_execs;
+} jit_fused_result_t;
+
+static void jit_fused_run(const uint16_t *code, size_t nbytes, uint32_t off,
+                          uint32_t start_off, int jit_on,
+                          int init_reg, uint32_t init_val,
+                          int preset_mem, uint32_t stop_off,
+                          jit_fused_result_t *res) {
+    reset_cpu();
+    timing_set_clock_mhz(1);
+    timing_config.cycle_accumulator = 0;
+    jit_init();
+    if (!jit_on) jit_enable(0);
+    memcpy(cpu.flash + off, code, nbytes);
+    icache_invalidate_all(); /* flash was rewritten host-side */
+    jit_invalidate_all();
+    uint32_t pc = FLASH_BASE + off + start_off;
+    cpu.r[15] = pc; cores[0].r[15] = pc;
+    cores[0].vtor = FLASH_BASE + 0x100;
+    cpu.r[13] = RAM_BASE + 0x8000; cores[0].r[13] = RAM_BASE + 0x8000;
+    if (init_reg >= 0) {
+        cpu.r[init_reg] = init_val; cores[0].r[init_reg] = init_val;
+    }
+    if (preset_mem != -1) mem_write32(RAM_BASE + 0x8004, (uint32_t)preset_mem);
+    uint32_t stop_pc = FLASH_BASE + off + stop_off;
+    uint64_t t0 = timer_state.time_us;
+    uint32_t s0 = cores[0].step_count;
+    for (int i = 0; i < 200000 && cores[0].r[15] != stop_pc; i++)
+        cpu_step_core(0);
+    memset(res, 0, sizeof(*res));
+    for (int i = 0; i < 13; i++) res->r[i] = cores[0].r[i];
+    res->xpsr = cores[0].xpsr;
+    res->pc = cores[0].r[15];
+    {
+        uint32_t v;
+        memcpy(&v, cpu.ram + 0x8004, 4);
+        res->mem = v;
+    }
+    res->cycles = timer_state.time_us - t0;
+    res->steps = cores[0].step_count - s0;
+    jit_fused_stats(&res->fused_execs, NULL);
+}
+
+static void jit_fused_compare(const jit_fused_result_t *on,
+                              const jit_fused_result_t *off,
+                              const char *tag) {
+    char msg[96];
+    snprintf(msg, sizeof(msg), "%s: fused fired", tag);
+    ASSERT_TRUE(on->fused_execs > 0, msg);
+    snprintf(msg, sizeof(msg), "%s: no fused execs interpreted", tag);
+    ASSERT_EQ(0, (uint32_t)off->fused_execs, msg);
+    for (int i = 0; i < 13; i++) {
+        snprintf(msg, sizeof(msg), "%s: reg match", tag);
+        ASSERT_EQ(off->r[i], on->r[i], msg);
+    }
+    snprintf(msg, sizeof(msg), "%s: xpsr match", tag);
+    ASSERT_EQ(off->xpsr, on->xpsr, msg);
+    snprintf(msg, sizeof(msg), "%s: pc match", tag);
+    ASSERT_EQ(off->pc, on->pc, msg);
+    snprintf(msg, sizeof(msg), "%s: stack slot match", tag);
+    ASSERT_EQ(off->mem, on->mem, msg);
+    snprintf(msg, sizeof(msg), "%s: cycle accounting match", tag);
+    ASSERT_EQ((uint32_t)off->cycles, (uint32_t)on->cycles, msg);
+    snprintf(msg, sizeof(msg), "%s: step accounting match", tag);
+    ASSERT_EQ(off->steps, on->steps, msg);
+}
+
+TEST(test_jit_fused_mem_os_shape) {
+    /* -Os volatile shape (kind 4): top-check LDR/CMP-R4/BLT->body,
+     * body LDR/ADDS/STR/B->top, fall-through exit branches to marker. */
+    static const uint16_t code[] = {
+        0x2000, 0x9001, 0x9A01, 0x42A2, 0xDB06, 0xE00D, 0x4770,
+        0xBF00, 0xBF00, 0xBF00, 0xBF00, 0xBF00,
+        0x9A01, 0x3201, 0x9201, 0xE7F1, 0x4770, 0xBF00, 0xBF00, 0xBF00,
+        0x2307, 0xE7FE,
+    };
+    jit_fused_result_t on, off;
+    jit_fused_run(code, sizeof(code), 0x300, 0, 1, 4, 5, -1, 0x28, &on);
+    jit_fused_run(code, sizeof(code), 0x300, 0, 0, 4, 5, -1, 0x28, &off);
+    jit_fused_compare(&on, &off, "os-shape");
+    ASSERT_EQ(5, on.mem, "os-shape: counter reached bound");
+    ASSERT_EQ(5, on.r[2], "os-shape: Rt holds final counter");
+    ASSERT_TRUE((on.xpsr & 0xF0000000u) == 0x60000000u, "os-shape: Z=1 C=1 flags");
+    PASS();
+}
+TEST(test_jit_fused_mem_os_zero_iter) {
+    /* Same -Os code entered at the top check with counter == bound:
+     * zero body iterations, exit on the first check. */
+    static const uint16_t code[] = {
+        0x2000, 0x9001, 0x9A01, 0x42A2, 0xDB06, 0xE00D, 0x4770,
+        0xBF00, 0xBF00, 0xBF00, 0xBF00, 0xBF00,
+        0x9A01, 0x3201, 0x9201, 0xE7F1, 0x4770, 0xBF00, 0xBF00, 0xBF00,
+        0x2307, 0xE7FE,
+    };
+    jit_fused_result_t on, off;
+    jit_fused_run(code, sizeof(code), 0x300, 4, 1, 4, 5, 5, 0x28, &on);
+    jit_fused_run(code, sizeof(code), 0x300, 4, 0, 4, 5, 5, 0x28, &off);
+    jit_fused_compare(&on, &off, "os-zero-iter");
+    ASSERT_EQ(5, on.mem, "os-zero-iter: counter unchanged");
+    PASS();
+}
+TEST(test_jit_fused_mem_os_cap_resume) {
+    /* Bound 2000 > closed-form chunk cap (8192 cycles / 12 = 682
+     * iterations): fused execution must cap, commit, and resume
+     * at the top check mid-loop. */
+    static const uint16_t code[] = {
+        0x2000, 0x9001, 0x9A01, 0x42A2, 0xDB06, 0xE00D, 0x4770,
+        0xBF00, 0xBF00, 0xBF00, 0xBF00, 0xBF00,
+        0x9A01, 0x3201, 0x9201, 0xE7F1, 0x4770, 0xBF00, 0xBF00, 0xBF00,
+        0x2307, 0xE7FE,
+    };
+    jit_fused_result_t on, off;
+    jit_fused_run(code, sizeof(code), 0x300, 0, 1, 4, 2000, -1, 0x28, &on);
+    jit_fused_run(code, sizeof(code), 0x300, 0, 0, 4, 2000, -1, 0x28, &off);
+    jit_fused_compare(&on, &off, "os-cap-resume");
+    ASSERT_EQ(2000, on.mem, "os-cap-resume: counter reached bound");
+    ASSERT_TRUE(on.fused_execs >= 2, "os-cap-resume: cap forced a second chunk");
+    PASS();
+}
+TEST(test_jit_fused_mem_o2_shape) {
+    /* -O2 volatile shape (kind 3): entry check LDR/CMP-R2/BGE->exit,
+     * latch LDR/ADDS/STR/LDR(reload)/CMP/BLT->latch. */
+    static const uint16_t code[] = {
+        0x2000, 0x9001, 0x9B01, 0x4293, 0xDA05, 0x9B01, 0x3301, 0x9301,
+        0x9B01, 0x4293, 0xDBF9, 0xE003, 0x4770, 0xBF00, 0xBF00, 0xBF00,
+        0x2109, 0xE7FE,
+    };
+    jit_fused_result_t on, off;
+    jit_fused_run(code, sizeof(code), 0x340, 0, 1, 2, 4, -1, 0x20, &on);
+    jit_fused_run(code, sizeof(code), 0x340, 0, 0, 2, 4, -1, 0x20, &off);
+    jit_fused_compare(&on, &off, "o2-shape");
+    ASSERT_EQ(4, on.mem, "o2-shape: counter reached bound");
+    ASSERT_EQ(4, on.r[3], "o2-shape: Rt holds final counter");
+    ASSERT_TRUE((on.xpsr & 0xF0000000u) == 0x60000000u, "o2-shape: Z=1 C=1 flags");
+    PASS();
+}
+TEST(test_jit_fused_reg_subs_cmp) {
+    /* Register countdown (kind 1): MOVS R0,#10; loop: SUBS R0,#2;
+     * CMP R0,#0; BNE loop; exit:. */
+    static const uint16_t code[] = {
+        0x200A, 0x3802, 0x2800, 0xD1FC, 0x4770,
+    };
+    jit_fused_result_t on, off;
+    jit_fused_run(code, sizeof(code), 0x380, 0, 1, -1, 0, -1, 0x08, &on);
+    jit_fused_run(code, sizeof(code), 0x380, 0, 0, -1, 0, -1, 0x08, &off);
+    jit_fused_compare(&on, &off, "reg-subs-cmp");
+    ASSERT_EQ(0, on.r[0], "reg-subs-cmp: countdown reached 0");
+    ASSERT_TRUE((on.xpsr & 0xF0000000u) == 0x60000000u, "reg-subs-cmp: Z=1 C=1 flags");
+    PASS();
+}
+TEST(test_jit_fused_mem_os_signed_edge) {
+    /* Closed-form kind 4 at the int32 boundary: counter preset to
+     * INT32_MAX-4, bound INT32_MAX-2, BLT continue cond. Increments
+     * at 0x7FFFFFFC, 0x7FFFFFFD then exits at 0x7FFFFFFE.
+     * Exercises the signed segment end in the solver. */
+    static const uint16_t code[] = {
+        0x2000, 0x9001, 0x9A01, 0x42A2, 0xDB06, 0xE00D, 0x4770,
+        0xBF00, 0xBF00, 0xBF00, 0xBF00, 0xBF00,
+        0x9A01, 0x3201, 0x9201, 0xE7F1, 0x4770, 0xBF00, 0xBF00, 0xBF00,
+        0x2307, 0xE7FE,
+    };
+    jit_fused_result_t on, off;
+    jit_fused_run(code, sizeof(code), 0x300, 4, 1, 4, 0x7FFFFFFEu, 0x7FFFFFFC, 0x28, &on);
+    jit_fused_run(code, sizeof(code), 0x300, 4, 0, 4, 0x7FFFFFFEu, 0x7FFFFFFC, 0x28, &off);
+    jit_fused_compare(&on, &off, "os-signed-edge");
+    ASSERT_EQ(0x7FFFFFFEu, on.mem, "os-signed-edge: counter reached bound");
+    PASS();
+}
+TEST(test_jit_fused_mem_latch_unsigned_wrap) {
+    /* Closed-form kind 2 across the unsigned wrap: preset
+     * 0xFFFFFFFE, bound 2, BNE continue (x !=u 2): increments wrap
+     * through 0xFFFFFFFF, 0, 1 and exit at 2. The solver segment
+     * ends at the wrap; execution must resume/fall back exactly. */
+    static const uint16_t code[] = {
+        0x9B01, 0x3301, 0x9301, 0x4293, 0xD1FA, 0xE7FF, 0x2109, 0xE7FE,
+    };
+    jit_fused_result_t on, off;
+    jit_fused_run(code, sizeof(code), 0x3C0, 0, 1, 2, 2, -2 /*0xFFFFFFFE*/, 0x0C, &on);
+    jit_fused_run(code, sizeof(code), 0x3C0, 0, 0, 2, 2, -2, 0x0C, &off);
+    jit_fused_compare(&on, &off, "latch-unsigned-wrap");
+    ASSERT_EQ(2, on.mem, "latch-unsigned-wrap: counter reached bound");
+    ASSERT_EQ(2, on.r[3], "latch-unsigned-wrap: Rt holds final counter");
+    PASS();
+}
 TEST(test_savestate_roundtrip) {
     /* Save machine state, clobber it, restore, verify registers,
      * RAM, timer and DMA state all come back (deterministic replay
@@ -11960,6 +12159,13 @@ int main(void) {
     RUN_TEST(test_busfault_optin);
     RUN_TEST(test_savestate_roundtrip);
     RUN_TEST(test_jit_fused_countdown);
+    RUN_TEST(test_jit_fused_mem_os_shape);
+    RUN_TEST(test_jit_fused_mem_os_zero_iter);
+    RUN_TEST(test_jit_fused_mem_os_cap_resume);
+    RUN_TEST(test_jit_fused_mem_o2_shape);
+    RUN_TEST(test_jit_fused_reg_subs_cmp);
+    RUN_TEST(test_jit_fused_mem_os_signed_edge);
+    RUN_TEST(test_jit_fused_mem_latch_unsigned_wrap);
     RUN_TEST(test_usbhost_registry_and_hid);
     RUN_TEST(test_usbhost_msc_bot);
     RUN_TEST(test_dma_no_incr_write);

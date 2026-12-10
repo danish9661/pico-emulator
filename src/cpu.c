@@ -260,8 +260,14 @@ void icache_invalidate_all(void) {
  * Only flash/ROM code is compiled (immutable, no invalidation needed
  * unless self-modifying code writes to RAM and jumps there).
  *
- * Interrupt checks happen at block boundaries, keeping latency bounded
- * to JIT_BLOCK_MAX_INSN instructions (~32 cycles worst case).
+ * Interrupt checks happen at block boundaries. Latency bound:
+ * a straight-line block is at most JIT_BLOCK_MAX_INSN (256) insns,
+ * each costing at most 11 cycles in the timing model (POP with 9
+ * registers + PC: 1 + 9 + 1) => <= 2816 cycles before the next
+ * interrupt check. Fused loops (below) are capped at
+ * JIT_FUSED_MAX_ITERS iterations per execution, <= 12 cycles/iter
+ * worst case (kind-4 check+body) => <= 3072 cycles. At the RP2040
+ * default 125 MHz both bounds are < 25 us of guest time.
  * ======================================================================== */
 
 #define JIT_BLOCK_MAX_INSN   256
@@ -273,18 +279,41 @@ typedef struct {
     uint16_t instrs[JIT_BLOCK_MAX_INSN];     /* Pre-fetched instructions */
     uint8_t  cycles[JIT_BLOCK_MAX_INSN];     /* Precomputed cycle cost (0 = dynamic, compute at exec) */
     uint16_t length;                         /* Number of instructions in block */
-    uint16_t fused_kind;                     /* 0 none, 1 = reg countdown loop, 2 = mem counter loop */
-    uint32_t fused_top;                      /* loop top PC */
-    uint32_t fused_exit;                     /* loop exit PC */
-    uint8_t  fused_reg;                      /* countdown register (kind 1) */
-    uint8_t  fused_mem_reg;                  /* loaded/stored reg (kind 2) */
-    uint32_t fused_mem_addr;                 /* counter address (kind 2) */
-    int32_t  fused_step;                     /* per-iteration delta (kind 2) */
-    uint32_t fused_cond;                     /* branch condition code (kind 2) */
-    uint32_t fused_cycles;                   /* per-iteration cycle cost */
+    uint32_t total_cycles;                   /* Sum of timing_instruction_cycles(insn,0) over block */
+    uint8_t  last_taken_extra;               /* +1 iff last insn is a taken Bcond (exec adds when taken) */
+    /* Fused counted-loop descriptor (see jit_detect_fused). Kinds:
+     * 1 = register latch:  [NOP] SUBS/ADDS Rd,#imm8 [CMP Rd,#imm8|Rm]; Bcond -> top
+     * 2 = memory latch:    LDR Rt,[SP,#o]; ADDS Rt,#step; STR Rt,[SP,#o]
+     *                      [LDR Rt,[SP,#o]]; CMP Rt,#imm8|Rm; Bcond -> top
+     * 3 = kind 2 with an entry check LDR/CMP/Bcond->exit before the latch
+     *     (the -O2 shape: check runs once, latch re-tests itself)
+     * 4 = memory check-cycle (the -Os shape):
+     *     top: LDR Rt,[SP,#o]; CMP Rt,#imm8|Rm; Bcond -> body
+     *     exit: (fall-through) ... body at target: LDR/ADDS/STR; B -> top */
+    uint16_t fused_kind;                     /* 0 none, 1..4 above */
+    uint16_t fused_start;                    /* insn index in block where the loop begins */
+    uint32_t fused_top;                      /* resume PC on iteration-cap exit */
+    uint32_t fused_exit;                     /* PC on loop completion */
+    uint8_t  fused_reg;                      /* Rd (kind 1) / Rt (kinds 2-4) */
+    uint8_t  fused_cmp_reg;                  /* Rm for CMP-reg, 0xFF = immediate */
+    uint8_t  fused_is_sub;                   /* kind 1: 1 = SUBS, 0 = ADDS */
+    uint8_t  fused_has_cmp;                  /* kind 1: CMP present (vs flags from ALU op) */
+    uint32_t fused_mem_off;                  /* byte offset from SP (kinds 2-4) */
+    uint32_t fused_alu_imm;                  /* kind 1: ALU imm8; kinds 2-4: ADDS step */
+    uint32_t fused_cmp_imm;                  /* latch CMP immediate (when fused_cmp_reg == 0xFF) */
+    uint8_t  fused_check_cmp_reg;            /* kinds 3-4: check CMP Rm (0xFF = imm) */
+    uint32_t fused_check_cmp_imm;            /* kinds 3-4: check CMP immediate */
+    uint32_t fused_cond;                     /* latch cond (1-3); continue cond (4) */
+    uint32_t fused_check_cond;               /* kind 3: exit cond; kind 4: same as fused_cond */
+    uint32_t fused_body_cost;                /* per-iter cycles excl. latch Bcond (k1-3);
+                                                kind 4: body incl. unconditional B */
+    uint32_t fused_body_insns;               /* per-iter insns incl. latch Bcond (k1-3);
+                                                kind 4: body insns excl. check (4) */
+    uint32_t fused_check_taken;              /* kind 3: entry-check cost when branch taken (exit);
+                                                kind 4: check cost when taken (continue) */
+    uint32_t fused_check_notaken;            /* entry/fall-through check cost when not taken */
 } jit_block_t;
-/* ~136 bytes per block, 16384 blocks = ~2.1 MB.
- * Handlers derived from dispatch_table[instr>>8] (2KB, L1-hot).
+/* Handlers derived from dispatch_table[instr>>8] (2KB, L1-hot).
  * Cycle costs derived from timing_lut[instr>>8] (256B, L1-hot).
  * Removing __attribute__((packed)) avoids unaligned field access overhead. */
 
@@ -293,6 +322,8 @@ static int jit_enabled = 0;
 static uint64_t jit_block_exec = 0;
 static uint64_t jit_block_compiles = 0;
 static uint64_t jit_insns_saved = 0;  /* Instructions executed via JIT (skipping overhead) */
+static uint64_t jit_fused_execs = 0;  /* Fused-loop executions (chunks) */
+static uint64_t jit_fused_insns = 0;  /* Instructions retired inside fused loops */
 
 void jit_init(void) {
     for (int i = 0; i < JIT_CACHE_BLOCKS; i++) {
@@ -303,6 +334,8 @@ void jit_init(void) {
     jit_block_exec = 0;
     jit_block_compiles = 0;
     jit_insns_saved = 0;
+    jit_fused_execs = 0;
+    jit_fused_insns = 0;
 }
 
 void jit_enable(int enable) {
@@ -315,6 +348,12 @@ void jit_stats(uint64_t *execs, uint64_t *compiles, uint64_t *insns_saved, int *
     if (compiles) *compiles = jit_block_compiles;
     if (insns_saved) *insns_saved = jit_insns_saved;
     if (enabled) *enabled = jit_enabled;
+}
+
+/* Fused-loop statistics for tests/diagnostics. */
+void jit_fused_stats(uint64_t *execs, uint64_t *insns) {
+    if (execs) *execs = jit_fused_execs;
+    if (insns) *insns = jit_fused_insns;
 }
 
 /* Check if a 16-bit instruction is a branch or control flow change.
@@ -363,76 +402,351 @@ static inline int jit_is_terminal(uint16_t instr) {
 }
 
 /* ---- Fused counted-loop detection/execution ----
- * Kind 1: [SUBS Rd,#imm; Bcc -> start+2] at block tail (pre-loop
- * setup in preceding instructions runs normally; the tail is the
- * loop). We detect the *whole block* shape: block = P*: SUBS; Bcc
- * where Bcc targets block_start+2 (loop top = the Bcc's predecessor
- * is the SUBS; loop body is just the SUBS+Bcc pair). Execution:
- * iterate Rd -= imm in C until condition false, commit flags/PC.
- * Kind 2: [LDR Rt,[SP,#off]; ADDS Rt,#imm; STR Rt,[SP,#off];
- *          CMP Rt,#imm|#0; Bcc -> block_start]. Shadow the counter
- * in C, store once at exit. Interrupts are checked by the caller
- * between block executions, so fusion stays within one block. */
-static int jit_branch_target(uint16_t instr, uint32_t pc, uint32_t *tgt) {
-    if ((instr & 0xF000) == 0xD000 && ((instr >> 8) & 0xF) < 0xE) {
-        int8_t imm = (int8_t)(instr & 0xFF);
-        *tgt = pc + 4 + ((int32_t)imm << 1);
-        return (instr >> 8) & 0xF; /* cond in bits[11:8] */
-    }
-    return -1;
+ *
+ * Detection runs at jit_compile time over the immutable flash/ROM
+ * insns starting at each candidate offset in the block. Shapes
+ * (verified against GCC -Os/-O2 output for -mcpu=cortex-m0plus;
+ * the previous detector required an exact 5-insn block tail ending
+ * in CMP-imm, which neither shape has — it never fired on the
+ * bench loop):
+ *
+ *  kind 1 (register latch): [NOP] SUBS/ADDS Rd,#imm8 [CMP Rd,#imm8|Rm]
+ *           Bcond -> top. Covers `while(--n)` (SUBS+BNE), the
+ *           SUBS/CMP/Bcc countdown, and F4's fused_spin NOP shape.
+ *  kind 2 (memory latch): LDR Rt,[SP,#o]; ADDS Rt,#step; STR Rt,[SP,#o];
+ *           [LDR Rt,[SP,#o]] (volatile reload); CMP Rt,#imm8|Rm;
+ *           Bcond -> top. The optional reload is what -O2 emits.
+ *  kind 3 (kind 2 + entry check): LDR/CMP/Bcond->exit, then kind 2
+ *           whose exit equals the check target. -O2 shape: the check
+ *           executes once per inner loop, the latch self-tests.
+ *  kind 4 (check-cycle): top: LDR/CMP/Bcond->body (taken = continue,
+ *           fall-through = exit); body at the branch target:
+ *           LDR/ADDS/STR/B-uncond -> top. The -Os shape.
+ *
+ * Exactness (mirrors F4's fused_spin/fused_memcntdn discipline):
+ * - Only 16-bit insns, all in flash/ROM (immutable; jit_compile
+ *   never compiles RAM code, so no self-modifying-code hazard).
+ * - Members are register/SP-relative only: no MMIO in the shapes.
+ *   Memory kinds additionally verify at execution time that
+ *   SP+off is plain aligned SRAM (else bail to dispatched blocks).
+ * - Flags are recomputed with the same formulas as
+ *   update_add/sub_flags_fast (instructions.c) and committed
+ *   exactly: on completion the flags are those of the last CMP
+ *   (or ALU op when no CMP); on an iteration-cap exit the flags
+ *   and PC are those at the loop top (latch kinds: last CMP;
+ *   kind 4: last ADDS, matching the state after STR/B).
+ * - Interrupts: cpu_step checks pending IRQs before a block; a
+ *   fused execution retires at most JIT_FUSED_MAX_ITERS iterations
+ *   (256) then commits state and returns, so IRQ/entry latency is
+ *   bounded (see the latency note at JIT_BLOCK_MAX_INSN).
+ *   Not taken in an IT block (cpu.it_len != 0 -> dispatched path).
+ * - Shadowed memory: the counter word is read once, stepped in C,
+ *   and stored once per chunk. The only agent that could interleave
+ *   a write to that exact stack slot mid-chunk would be DMA aimed
+ *   at the guest stack; DMA advances in timing_tick at chunk end,
+ *   so the next chunk re-reads memory. Documented deviation,
+ *   same class as F4's fused executor skipping delivery points.
+ * - Cycle accounting is closed-form from timing_instruction_cycles
+ *   per member (the interpreter's own costs): latch kinds cost
+ *   iters*(body+2 taken) with the final not-taken branch costing
+ *   body+1; kind 4 costs iters*(check_taken+body)+check_notaken.
+ *   This matches the unfused total exactly for every iteration
+ *   count, including zero-iteration entries (kind 3/4 check cost
+ *   only). The previous kind-2 cost (6/iter) undercounted the
+ *   true 8/iter (LDR2+ADDS1+STR2+CMP1+Btaken2) by 25%; fixed.
+ */
+#define JIT_FUSED_MAX_ITERS 256
+
+#ifndef FLAG_N
+#define FLAG_N 0x80000000u
+#define FLAG_Z 0x40000000u
+#define FLAG_C 0x20000000u
+#define FLAG_V 0x10000000u
+#endif
+#define JIT_NZCV_MASK (FLAG_N | FLAG_Z | FLAG_C | FLAG_V)
+
+/* Same formulas as update_add/sub_flags_fast in instructions.c,
+ * but returning the flag bits instead of writing cpu.xpsr. */
+static inline uint32_t jit_nzcv_sub(uint32_t a, uint32_t b, uint32_t r) {
+    uint32_t f = 0;
+    if (r == 0) f |= FLAG_Z;
+    if (r >> 31) f |= FLAG_N;
+    if (a >= b) f |= FLAG_C;
+    if (((a ^ b) & (a ^ r)) >> 31) f |= FLAG_V;
+    return f;
 }
-extern void update_sub_flags(uint32_t op1, uint32_t op2, uint32_t result);
-extern void update_add_flags(uint32_t op1, uint32_t op2, uint32_t result);
-static void jit_detect_fused(jit_block_t *b) {
-    if (b->length < 2) return;
-    uint16_t last = b->instrs[b->length - 1];
-    uint32_t bpc = b->start_pc + (uint32_t)(b->length - 1) * 2;
-    uint32_t tgt;
-    int cond = jit_branch_target(last, bpc, &tgt);
-    if (cond < 0) return;
-    uint16_t prev = b->instrs[b->length - 2];
-    /* Kind 1: SUBS Rd,#imm8 (0x38xx: Rd bits[10:8], imm8 low byte) is
-     * the canonical countdown; loop body = SUBS at tgt. */
-    if ((prev & 0xF800) == 0x3800 && tgt == b->start_pc + (uint32_t)(b->length - 2) * 2) {
-        /* offset of SUBS within block = length-2; require it be the
-         * loop top (tgt == SUBS pc) i.e. body is SUBS+Bcc only */
-        b->fused_kind = 1;
-        b->fused_top = tgt;
-        b->fused_exit = bpc + 2;
-        b->fused_reg = (uint8_t)((prev >> 8) & 7);
-        b->fused_cond = (uint32_t)cond;
-        /* cycles/iter: SUBS(1) + taken branch(2) except last */
-        b->fused_cycles = 3;
-        return;
+static inline uint32_t jit_nzcv_add(uint32_t a, uint32_t b, uint32_t r) {
+    uint32_t f = 0;
+    if (r == 0) f |= FLAG_Z;
+    if (r >> 31) f |= FLAG_N;
+    if ((uint64_t)a + (uint64_t)b > 0xFFFFFFFFu) f |= FLAG_C;
+    if (((a ^ r) & (b ^ r)) >> 31) f |= FLAG_V;
+    return f;
+}
+static inline void jit_commit_nzcv(uint32_t f) {
+    cpu.xpsr = (cpu.xpsr & ~JIT_NZCV_MASK) | f;
+}
+
+/* Fetch one candidate loop insn: must be 16-bit and in ROM/flash. */
+static int jit_fetch_loop_insn(uint32_t pc, uint16_t *out) {
+    if (!((pc < ROM_SIZE) ||
+          (pc >= FLASH_BASE && pc < FLASH_BASE + FLASH_SIZE)))
+        return 0;
+    uint16_t w = cpu_fetch16_fast(pc);
+    if ((w >> 11) >= 0x1D) return 0; /* 32-bit insn: bail */
+    *out = w;
+    return 1;
+}
+
+/* Bcond target with the interpreter's own formula (pc+4+imm8*2).
+ * Returns 0 for cond >= 0xE (AL/undefined/SVC space). */
+static int jit_bcond_target(uint16_t w, uint32_t pc, uint32_t *tgt, uint32_t *cond) {
+    if ((w & 0xF000) != 0xD000) return 0;
+    uint32_t c = (w >> 8) & 0xF;
+    if (c >= 0xE) return 0;
+    int32_t imm = (int32_t)(int8_t)(w & 0xFF);
+    *tgt = pc + 4 + (imm << 1);
+    *cond = c;
+    return 1;
+}
+
+static int jit_buncond_target(uint16_t w, uint32_t pc, uint32_t *tgt) {
+    if ((w & 0xF800) != 0xE000) return 0;
+    int32_t imm = (int32_t)(w & 0x7FF);
+    if (imm & 0x400) imm -= 0x800;
+    *tgt = pc + 4 + (imm << 1);
+    return 1;
+}
+
+/* CMP Rn,#imm8 (0x28xx) or CMP Rn,Rm T1 (0x4280) with Rn == expect.
+ * cmp_reg returned as 0xFF for the immediate form. */
+static int jit_parse_cmp(uint16_t w, int expect_rn, uint8_t *cmp_reg, uint32_t *cmp_imm) {
+    if ((w & 0xF800) == 0x2800) {
+        if (((w >> 8) & 7) != expect_rn) return 0;
+        *cmp_reg = 0xFF;
+        *cmp_imm = w & 0xFF;
+        return 1;
     }
-    /* Kind 2: 5-instruction tail */
-    if (b->length >= 5) {
-        uint16_t i0 = b->instrs[b->length - 5];
-        uint16_t i1 = b->instrs[b->length - 4];
-        uint16_t i2 = b->instrs[b->length - 3];
-        uint16_t i3 = b->instrs[b->length - 2];
-        uint32_t base = b->start_pc + (uint32_t)(b->length - 5) * 2;
-        if (tgt == base + 0 &&
-            (i0 & 0xF800) == 0x9800 &&          /* LDR Rt,[SP,#imm8] */
-            (i1 & 0xF800) == 0x3000 &&          /* ADDS Rt,#imm8 */
-            (i2 & 0xF800) == 0x9000 &&          /* STR Rt,[SP,#imm8] */
-            ((i0 & 0xFF) == (i2 & 0xFF)) &&     /* same offset */
-            ((i0 >> 8) & 7) == ((i1 >> 8) & 7) &&
-            ((i1 >> 8) & 7) == ((i2 >> 8) & 7) &&
-            (i3 & 0xF800) == 0x2800) {          /* CMP Rt,#imm8 */
-            b->fused_kind = 2;
-            b->fused_top = base;
-            b->fused_exit = bpc + 2;
-            b->fused_mem_reg = (uint8_t)((i0 >> 8) & 7);
-            b->fused_mem_addr = ((i0 & 0xFF) << 2); /* offset from SP, applied at exec */
-            b->fused_step = (int32_t)(i1 & 0xFF);
-            b->fused_cond = (uint32_t)cond;
-            /* CMP immediate stored in fused_step high bits packing:
-             * reuse fused_exit low bits? keep separate field via
-             * fused_cycles packing: cycles = cmp_imm in bits[15:8]. */
-            b->fused_cycles = 6 | (((i3 & 0xFF) & 0xFF) << 8);
-            return;
-        }
+    if ((w & 0xFFC0) == 0x4280) {
+        if ((w & 7) != expect_rn) return 0;
+        *cmp_reg = (uint8_t)((w >> 3) & 7);
+        *cmp_imm = 0;
+        return 1;
+    }
+    return 0;
+}
+
+static int jit_is_ldr_sp(uint16_t w, int *rt, uint32_t *off) {
+    if ((w & 0xF800) != 0x9800) return 0;
+    *rt = (w >> 8) & 7;
+    *off = (w & 0xFF) << 2;
+    return 1;
+}
+static int jit_is_str_sp(uint16_t w, int expect_rt, uint32_t expect_off) {
+    if ((w & 0xF800) != 0x9000) return 0;
+    if (((w >> 8) & 7) != expect_rt) return 0;
+    if (((w & 0xFF) << 2) != expect_off) return 0;
+    return 1;
+}
+
+/* Temporary descriptor used while probing candidates. */
+typedef struct {
+    uint16_t kind;
+    uint32_t top, exit_pc;
+    uint8_t reg, cmp_reg, is_sub, has_cmp;
+    uint32_t mem_off, alu_imm, cmp_imm;
+    uint8_t check_cmp_reg;
+    uint32_t check_cmp_imm;
+    uint32_t cond, check_cond, body_cost, body_insns, check_taken, check_notaken;
+} jit_fused_desc_t;
+
+/* Kind 2 latch at P. */
+static int jit_parse_mem_latch(uint32_t P, jit_fused_desc_t *d) {
+    uint16_t w[6];
+    int rt; uint32_t off;
+    if (!jit_fetch_loop_insn(P, &w[0]) || !jit_is_ldr_sp(w[0], &rt, &off)) return 0;
+    if (!jit_fetch_loop_insn(P + 2, &w[1]) || (w[1] & 0xF800) != 0x3000 ||
+        ((w[1] >> 8) & 7) != rt) return 0;                    /* ADDS Rt,#step */
+    if (!jit_fetch_loop_insn(P + 4, &w[2]) || !jit_is_str_sp(w[2], rt, off)) return 0;
+    int n = 3;
+    if (jit_fetch_loop_insn(P + 6, &w[3])) {
+        int rt2; uint32_t off2;
+        if (jit_is_ldr_sp(w[3], &rt2, &off2) && rt2 == rt && off2 == off) n = 4; /* reload */
+    }
+    if (!jit_fetch_loop_insn(P + 2 * n, &w[n])) return 0;
+    uint8_t creg; uint32_t cimm;
+    if (!jit_parse_cmp(w[n], rt, &creg, &cimm)) return 0;
+    uint32_t bpc = P + 2 * (n + 1), tgt, cond;
+    if (!jit_fetch_loop_insn(bpc, &w[n + 1]) ||
+        !jit_bcond_target(w[n + 1], bpc, &tgt, &cond) || tgt != P) return 0;
+    uint32_t cost = 0;
+    for (int k = 0; k <= n; k++) cost += timing_instruction_cycles(w[k], 0);
+    memset(d, 0, sizeof(*d));
+    d->kind = 2;
+    d->top = P;
+    d->exit_pc = P + 2 * (uint32_t)(n + 2);
+    d->reg = (uint8_t)rt;
+    d->cmp_reg = creg;
+    d->mem_off = off;
+    d->alu_imm = w[1] & 0xFF;
+    d->cmp_imm = cimm;
+    d->cond = cond;
+    d->body_cost = cost;
+    d->body_insns = (uint32_t)(n + 2);
+    return 1;
+}
+
+/* Kind 1 register latch at P. */
+static int jit_parse_reg_latch(uint32_t P, jit_fused_desc_t *d) {
+    uint16_t w0;
+    if (!jit_fetch_loop_insn(P, &w0)) return 0;
+    uint32_t pc = P;
+    int has_nop = 0;
+    if (w0 == 0xBF00) { /* NOP at loop top (F4 fused_spin shape) */
+        has_nop = 1;
+        pc += 2;
+        if (!jit_fetch_loop_insn(pc, &w0)) return 0;
+    }
+    int is_sub;
+    if ((w0 & 0xF800) == 0x3800) is_sub = 1;
+    else if ((w0 & 0xF800) == 0x3000) is_sub = 0;
+    else return 0;
+    int rd = (w0 >> 8) & 7;
+    uint16_t w1;
+    if (!jit_fetch_loop_insn(pc + 2, &w1)) return 0;
+    uint8_t creg = 0xFF; uint32_t cimm = 0; int has_cmp = 0;
+    uint32_t bpc = pc + 2; /* SUBS/ADDS at pc, Bcond at pc+2 (no CMP) */
+    if (jit_parse_cmp(w1, rd, &creg, &cimm)) { has_cmp = 1; bpc = pc + 4; }
+    uint16_t wb;
+    if (!jit_fetch_loop_insn(bpc, &wb)) return 0;
+    uint32_t tgt, cond;
+    if (!jit_bcond_target(wb, bpc, &tgt, &cond) || tgt != P) return 0;
+    uint32_t cost = timing_instruction_cycles(w0, 0);
+    if (has_nop) cost += timing_instruction_cycles(0xBF00, 0);
+    if (has_cmp) cost += timing_instruction_cycles(w1, 0);
+    memset(d, 0, sizeof(*d));
+    d->kind = 1;
+    d->top = P;
+    d->exit_pc = bpc + 2;
+    d->reg = (uint8_t)rd;
+    d->cmp_reg = creg;
+    d->is_sub = (uint8_t)is_sub;
+    d->has_cmp = (uint8_t)has_cmp;
+    d->alu_imm = w0 & 0xFF;
+    d->cmp_imm = cimm;
+    d->cond = cond;
+    d->body_cost = cost;
+    d->body_insns = (uint32_t)((has_nop ? 1 : 0) + 1 + (has_cmp ? 1 : 0) + 1);
+    return 1;
+}
+
+/* Kind 3: entry check at P + kind-2 latch at P+6 exiting at check target. */
+static int jit_parse_mem_entry_check(uint32_t P, jit_fused_desc_t *d) {
+    uint16_t w0, w1, w2;
+    int rt; uint32_t off;
+    if (!jit_fetch_loop_insn(P, &w0) || !jit_is_ldr_sp(w0, &rt, &off)) return 0;
+    if (!jit_fetch_loop_insn(P + 2, &w1)) return 0;
+    uint8_t creg; uint32_t cimm;
+    if (!jit_parse_cmp(w1, rt, &creg, &cimm)) return 0;
+    uint32_t tgt, cond;
+    if (!jit_fetch_loop_insn(P + 4, &w2) || !jit_bcond_target(w2, P + 4, &tgt, &cond)) return 0;
+    jit_fused_desc_t latch;
+    if (!jit_parse_mem_latch(P + 6, &latch)) return 0;
+    if (latch.reg != rt || latch.mem_off != off || latch.exit_pc != tgt) return 0;
+    *d = latch;
+    d->kind = 3;
+    d->top = P + 6; /* latch top: resume PC on cap exit */
+    d->check_cmp_reg = creg;
+    d->check_cmp_imm = cimm;
+    d->check_cond = cond;
+    d->check_taken = timing_instruction_cycles(w0, 0) +
+                     timing_instruction_cycles(w1, 0) +
+                     timing_instruction_cycles(w2, 1);
+    d->check_notaken = timing_instruction_cycles(w0, 0) +
+                       timing_instruction_cycles(w1, 0) +
+                       timing_instruction_cycles(w2, 0);
+    return 1;
+}
+
+/* Kind 4: check at P (taken -> body at target), body ends B -> P. */
+static int jit_parse_mem_check_cycle(uint32_t P, jit_fused_desc_t *d) {
+    uint16_t w0, w1, w2;
+    int rt; uint32_t off;
+    if (!jit_fetch_loop_insn(P, &w0) || !jit_is_ldr_sp(w0, &rt, &off)) return 0;
+    if (!jit_fetch_loop_insn(P + 2, &w1)) return 0;
+    uint8_t creg; uint32_t cimm;
+    if (!jit_parse_cmp(w1, rt, &creg, &cimm)) return 0;
+    uint32_t Tb, cond;
+    if (!jit_fetch_loop_insn(P + 4, &w2) || !jit_bcond_target(w2, P + 4, &Tb, &cond)) return 0;
+    if (Tb <= P + 6 || Tb > P + 80) return 0;
+    uint16_t b0, b1, b2, b3;
+    int rt2; uint32_t off2;
+    if (!jit_fetch_loop_insn(Tb, &b0) || !jit_is_ldr_sp(b0, &rt2, &off2) ||
+        rt2 != rt || off2 != off) return 0;
+    if (!jit_fetch_loop_insn(Tb + 2, &b1) || (b1 & 0xF800) != 0x3000 ||
+        ((b1 >> 8) & 7) != rt) return 0;
+    if (!jit_fetch_loop_insn(Tb + 4, &b2) || !jit_is_str_sp(b2, rt, off)) return 0;
+    uint32_t tgt;
+    if (!jit_fetch_loop_insn(Tb + 6, &b3) || !jit_buncond_target(b3, Tb + 6, &tgt) ||
+        tgt != P) return 0;
+    memset(d, 0, sizeof(*d));
+    d->kind = 4;
+    d->top = P;
+    d->exit_pc = P + 6;
+    d->reg = (uint8_t)rt;
+    d->cmp_reg = creg;
+    d->mem_off = off;
+    d->alu_imm = b1 & 0xFF;
+    d->cmp_imm = cimm;
+    d->cond = cond;
+    d->check_cond = cond;
+    d->check_cmp_reg = creg;
+    d->check_cmp_imm = cimm;
+    d->body_cost = timing_instruction_cycles(b0, 0) +
+                   timing_instruction_cycles(b1, 0) +
+                   timing_instruction_cycles(b2, 0) +
+                   timing_instruction_cycles(b3, 0);
+    d->body_insns = 4;
+    d->check_taken = timing_instruction_cycles(w0, 0) +
+                     timing_instruction_cycles(w1, 0) +
+                     timing_instruction_cycles(w2, 1);
+    d->check_notaken = timing_instruction_cycles(w0, 0) +
+                       timing_instruction_cycles(w1, 0) +
+                       timing_instruction_cycles(w2, 0);
+    return 1;
+}
+
+static void jit_detect_fused(jit_block_t *b) {
+    b->fused_kind = 0;
+    if (b->length < 2) return;
+    for (int s = 0; s < b->length; s++) {
+        uint32_t P = b->start_pc + 2u * (uint32_t)s;
+        jit_fused_desc_t d;
+        int ok = jit_parse_mem_check_cycle(P, &d) ||
+                 jit_parse_mem_entry_check(P, &d) ||
+                 jit_parse_mem_latch(P, &d) ||
+                 jit_parse_reg_latch(P, &d);
+        if (!ok) continue;
+        b->fused_kind = d.kind;
+        b->fused_start = (uint16_t)s;
+        b->fused_top = d.top;
+        b->fused_exit = d.exit_pc;
+        b->fused_reg = d.reg;
+        b->fused_cmp_reg = d.cmp_reg;
+        b->fused_is_sub = d.is_sub;
+        b->fused_has_cmp = d.has_cmp;
+        b->fused_mem_off = d.mem_off;
+        b->fused_alu_imm = d.alu_imm;
+        b->fused_cmp_imm = d.cmp_imm;
+        b->fused_check_cmp_reg = d.check_cmp_reg;
+        b->fused_check_cmp_imm = d.check_cmp_imm;
+        b->fused_cond = d.cond;
+        b->fused_check_cond = d.check_cond;
+        b->fused_body_cost = d.body_cost;
+        b->fused_body_insns = d.body_insns;
+        b->fused_check_taken = d.check_taken;
+        b->fused_check_notaken = d.check_notaken;
+        return;
     }
 }
 static int jit_cond_true(uint32_t cond, uint32_t flags) {
@@ -498,62 +812,406 @@ static jit_block_t *jit_compile(uint32_t pc) {
         return NULL;
     }
 
-    block->fused_kind = 0;
+    /* Precompute the block's total cycle cost at compile time so
+     * jit_execute need not consult the per-insn cost table on the
+     * straight-line path. timing_instruction_cycles(insn,0) is a
+     * pure function of the encoding (PUSH/POP/LDM costs are
+     * popcounts), so this is exact for every block; a taken final
+     * Bcond adds last_taken_extra at execution. */
+    {
+        uint32_t tc = 0;
+        for (int k = 0; k < block->length; k++)
+            tc += timing_instruction_cycles(block->instrs[k], 0);
+        block->total_cycles = tc;
+        uint16_t last = block->instrs[block->length - 1];
+        block->last_taken_extra = (uint8_t)(timing_instruction_cycles(last, 1) -
+                                            timing_instruction_cycles(last, 0));
+    }
+
     jit_detect_fused(block);
     jit_block_compiles++;
     return block;
 }
 
-/* Execute the fused tail loop of a block. pre = number of leading
- * instructions already executed by the normal path in jit_execute.
- * Returns instructions executed in the fused loop (incl. tail). */
-static uint32_t jit_execute_fused(jit_block_t *block, int pre) {
-    uint32_t iters = 0;
+/* ---- Closed-form chunk solver for monotone counted loops ----
+ * The per-iteration shadow loop below costs ~100ns/iter in WASM,
+ * which caps the browser pace far below the fused-loop potential.
+ * For the common shapes the iteration count is computable in O(1):
+ * the counter moves by a constant delta (mem: +step, reg: ±imm)
+ * against a constant bound, and the exit condition is a comparison
+ * of the counter against that bound. We solve for the first exit
+ * test index k within one monotonic segment (no unsigned wrap for
+ * unsigned comparisons; no int32 sign-boundary crossing for signed
+ * comparisons — inside a segment the sequence is monotonic in
+ * int64). Outside those cases (moving bound, MI/PL/VS/VC/AL conds,
+ * zero step) the executor falls back to the per-iteration loop.
+ * Chunk size is then capped by cycles (JIT_FUSED_CHUNK_CYCLES),
+ * keeping interrupt latency bounded identically to the loop path. */
+#define JIT_FUSED_CHUNK_CYCLES 8192
+
+enum { JIT_PRED_EQB = 0, JIT_PRED_NEB, JIT_PRED_LT, JIT_PRED_LE, JIT_PRED_GT, JIT_PRED_GE };
+
+typedef struct {
+    int     has_exit;   /* an exit test exists inside the segment */
+    int64_t k_exit;     /* test index of first exit (valid if has_exit) */
+    int64_t k_seg;      /* segment end: test indices are < k_seg */
+} jit_cf_t;
+
+/* Map a continue-condition to (exit predicate, signed-domain?).
+ * Returns 1 if the condition has a closed form. */
+static int jit_cf_predicate(uint32_t cond, int *pred, int *signed_dom) {
+    switch (cond) {
+    case 0:  *pred = JIT_PRED_NEB; *signed_dom = 0; return 1; /* EQ -> exit != */
+    case 1:  *pred = JIT_PRED_EQB; *signed_dom = 0; return 1; /* NE -> exit == */
+    case 2:  *pred = JIT_PRED_LT;  *signed_dom = 0; return 1; /* CS -> exit <  */
+    case 3:  *pred = JIT_PRED_GE;  *signed_dom = 0; return 1; /* CC -> exit >= */
+    case 8:  *pred = JIT_PRED_LE;  *signed_dom = 0; return 1; /* HI -> exit <= */
+    case 9:  *pred = JIT_PRED_GT;  *signed_dom = 0; return 1; /* LS -> exit >  */
+    case 10: *pred = JIT_PRED_LT;  *signed_dom = 1; return 1; /* GE -> exit <  */
+    case 11: *pred = JIT_PRED_GE;  *signed_dom = 1; return 1; /* LT -> exit >= */
+    case 12: *pred = JIT_PRED_LE;  *signed_dom = 1; return 1; /* GT -> exit <= */
+    case 13: *pred = JIT_PRED_GT;  *signed_dom = 1; return 1; /* LE -> exit >  */
+    default: return 0; /* MI/PL/VS/VC/AL: per-iteration loop */
+    }
+}
+
+/* Solve first exit test index >= k_start within the segment.
+ * x0: counter before test k=0 (kind4) resp. before any iteration
+ * (latch kinds: value before the first inc; test k is after k
+ * increments). delta: signed per-iteration step (nonzero).
+ * Returns 1 if a closed form applies (has_exit may still be 0). */
+static int jit_cf_solve(uint32_t x0, int64_t delta, uint32_t bound_u,
+                        uint32_t cont_cond, int64_t k_start, jit_cf_t *out) {
+    int pred, signed_dom;
+    if (delta == 0) return 0;
+    if (!jit_cf_predicate(cont_cond, &pred, &signed_dom)) return 0;
+    int64_t y0, B, k_seg;
+    if (signed_dom) {
+        y0 = (int64_t)(int32_t)x0;
+        B = (int64_t)(int32_t)bound_u;
+        if (delta > 0)
+            k_seg = (int64_t)(0x7FFFFFFFll - y0) / delta + 1;
+        else
+            k_seg = (y0 - (int64_t)(-2147483647ll - 1)) / (-delta) + 1;
+    } else {
+        y0 = (int64_t)x0;
+        B = (int64_t)bound_u;
+        if (delta > 0)
+            k_seg = (int64_t)(((uint64_t)0x100000000ull - (uint64_t)y0 +
+                               (uint64_t)delta - 1) / (uint64_t)delta);
+        else
+            k_seg = (int64_t)((uint64_t)y0 / (uint64_t)(-delta)) + 1;
+    }
+    out->k_seg = k_seg;
+    out->has_exit = 0;
+    out->k_exit = 0;
+    if (k_seg <= k_start) return 0; /* no test inside segment: loop fallback */
+
+    /* Reduce to an increasing sequence (negate when delta < 0). */
+    int64_t yz = y0, Bz = B, dz = delta;
+    int pz = pred;
+    if (dz < 0) {
+        yz = -y0; Bz = -B; dz = -delta;
+        switch (pred) {
+        case JIT_PRED_LT: pz = JIT_PRED_GT; break;
+        case JIT_PRED_LE: pz = JIT_PRED_GE; break;
+        case JIT_PRED_GT: pz = JIT_PRED_LT; break;
+        case JIT_PRED_GE: pz = JIT_PRED_LE; break;
+        default: break; /* EQB/NEB unchanged */
+        }
+    }
+    int64_t ystart = yz + k_start * dz;
+    int64_t k = -1;
+    switch (pz) {
+    case JIT_PRED_EQB: {
+        int64_t diff = Bz - ystart;
+        if (diff >= 0 && diff % dz == 0) k = k_start + diff / dz;
+        break; }
+    case JIT_PRED_NEB:
+        k = (ystart == Bz) ? k_start + 1 : k_start;
+        break;
+    case JIT_PRED_LT:
+        if (ystart < Bz) k = k_start;
+        break;
+    case JIT_PRED_LE:
+        if (ystart <= Bz) k = k_start;
+        break;
+    case JIT_PRED_GT:
+        k = (ystart > Bz) ? k_start : k_start + (Bz - ystart) / dz + 1;
+        break;
+    case JIT_PRED_GE:
+        k = (ystart >= Bz) ? k_start
+                           : k_start + (Bz - ystart + dz - 1) / dz;
+        break;
+    }
+    if (k >= k_start && k < k_seg) {
+        out->has_exit = 1;
+        out->k_exit = k;
+    }
+    return 1;
+}
+
+/* Execute the fused loop of a block (prefix insns already ran in
+ * jit_execute). Shadow state is stepped in C and committed once:
+ * register/memory value, NZCV flags, PC, and one timing_tick with
+ * the closed-form cycle total. Returns instructions retired in
+ * the fused part. Caller has verified (mem kinds) that the
+ * SP-relative counter address is plain aligned SRAM. */
+static uint32_t jit_execute_fused(jit_block_t *block) {
+    jit_fused_execs++;
+    uint32_t insns = 0;
+
     if (block->fused_kind == 1) {
-        /* SUBS Rd,#imm; Bcc loop at block tail (body = last 2 insns) */
-        uint16_t subs = block->instrs[block->length - 2];
-        uint32_t imm = subs & 0xFF;
-        int rd = block->fused_reg;
-        uint32_t *reg = &cpu.r[rd];
-        /* hot countdown: no flags needed until exit (cond on flags
-         * recomputed from last SUBS result; intermediate flags are
-         * unobservable without interrupts inside the block) */
-        for (;;) {
-            uint32_t old = *reg;
-            uint32_t res = old - imm;
-            *reg = res;
-            iters++;
-            update_sub_flags(old, imm, res);
-            if (!jit_cond_true(block->fused_cond, cpu.xpsr)) break;
-            if (iters > 0xFFFFFFu) break; /* safety: periodic exit */
+        const int rd = block->fused_reg;
+        const uint32_t imm = block->fused_alu_imm;
+        uint32_t v = cpu.r[rd];
+        uint32_t iters = 0, fl = 0, cycles = 0;
+        const uint32_t bound_reg = (block->fused_cmp_reg != 0xFF &&
+                                    block->fused_cmp_reg != rd)
+                                       ? cpu.r[block->fused_cmp_reg] : 0;
+        /* Closed-form chunk when the bound is constant (see solver). */
+        {
+            int64_t delta = block->fused_is_sub ? -(int64_t)imm : (int64_t)imm;
+            uint32_t bound_u = 0;
+            int cf_ok = imm != 0;
+            if (block->fused_has_cmp) {
+                if (block->fused_cmp_reg == rd) cf_ok = 0;
+                else bound_u = (block->fused_cmp_reg == 0xFF)
+                                   ? block->fused_cmp_imm : bound_reg;
+            } else if (block->fused_cond != 1) {
+                cf_ok = 0; /* no-CMP: only BNE (exit when result==0) */
+            }
+            jit_cf_t cf;
+            if (cf_ok && jit_cf_solve(v, delta, bound_u, block->fused_cond, 1, &cf)) {
+                uint32_t maxchunk = JIT_FUSED_CHUNK_CYCLES /
+                                    (block->fused_body_cost + 2);
+                if (!maxchunk) maxchunk = 1;
+                int64_t seg_inc = cf.k_seg - 1;
+                uint32_t iters = cf.has_exit
+                    ? (cf.k_exit < (int64_t)maxchunk ? (uint32_t)cf.k_exit : maxchunk)
+                    : (seg_inc < (int64_t)maxchunk ? (uint32_t)seg_inc : maxchunk);
+                int exited = cf.has_exit && (int64_t)iters == cf.k_exit;
+                uint32_t fv = v + (uint32_t)((int64_t)iters * delta);
+                uint32_t fl2;
+                if (block->fused_has_cmp) {
+                    fl2 = jit_nzcv_sub(fv, bound_u, fv - bound_u);
+                } else {
+                    uint32_t prev = block->fused_is_sub ? fv + imm : fv - imm;
+                    fl2 = block->fused_is_sub ? jit_nzcv_sub(prev, imm, fv)
+                                              : jit_nzcv_add(prev, imm, fv);
+                }
+                uint32_t cyc = exited
+                    ? (iters - 1) * (block->fused_body_cost + 2) +
+                      (block->fused_body_cost + 1)
+                    : iters * (block->fused_body_cost + 2);
+                cpu.r[rd] = fv;
+                jit_commit_nzcv(fl2);
+                cpu.r[15] = exited ? block->fused_exit : block->fused_top;
+                insns = iters * block->fused_body_insns;
+                timing_tick(cyc);
+                jit_fused_insns += insns;
+                return insns;
+            }
         }
-        cpu.r[15] = block->fused_exit;
-        timing_tick(iters * block->fused_cycles);
-        return pre + iters * 2;
+        for (;;) {
+            uint32_t old = v;
+            v = block->fused_is_sub ? old - imm : old + imm;
+            fl = block->fused_is_sub ? jit_nzcv_sub(old, imm, v)
+                                     : jit_nzcv_add(old, imm, v);
+            if (block->fused_has_cmp) {
+                uint32_t bnd = (block->fused_cmp_reg == 0xFF) ? block->fused_cmp_imm
+                                 : (block->fused_cmp_reg == rd) ? v : bound_reg;
+                fl = jit_nzcv_sub(v, bnd, v - bnd);
+            }
+            iters++;
+            if (!jit_cond_true(block->fused_cond, fl)) {
+                /* taken branches: iters-1; final branch not taken (1) */
+                cycles = (iters - 1) * (block->fused_body_cost + 2) +
+                         (block->fused_body_cost + 1);
+                cpu.r[rd] = v;
+                jit_commit_nzcv(fl);
+                cpu.r[15] = block->fused_exit;
+                break;
+            }
+            if (iters >= JIT_FUSED_MAX_ITERS) {
+                cycles = iters * (block->fused_body_cost + 2);
+                cpu.r[rd] = v;
+                jit_commit_nzcv(fl);
+                cpu.r[15] = block->fused_top;
+                break;
+            }
+        }
+        insns = iters * block->fused_body_insns;
+        timing_tick(cycles);
+        jit_fused_insns += insns;
+        return insns;
     }
-    if (block->fused_kind == 2) {
-        uint32_t addr = cpu.r[13] + block->fused_mem_addr;
-        uint32_t val = mem_read32(addr);
-        uint32_t cmp_imm = (block->fused_cycles >> 8) & 0xFF;
-        uint32_t per = block->fused_cycles & 0xFF;
-        uint32_t shadow = val;
-        for (;;) {
-            uint32_t old = shadow;
-            shadow = old + (uint32_t)block->fused_step;
-            update_add_flags(old, (uint32_t)block->fused_step, shadow);
-            /* CMP Rt,#imm sets flags from Rt-imm */
-            update_sub_flags(shadow, cmp_imm, shadow - cmp_imm);
-            iters++;
-            if (!jit_cond_true(block->fused_cond, cpu.xpsr)) break;
-            if (iters > 0xFFFFFFu) break;
+
+    if (block->fused_kind == 2 || block->fused_kind == 3) {
+        const int rt = block->fused_reg;
+        const uint32_t addr = cpu.r[13] + block->fused_mem_off;
+        const uint32_t step = block->fused_alu_imm;
+        uint32_t shadow = mem_read32(addr);
+        uint32_t cycles = 0, iters = 0, fl = 0;
+        int capped = 0;
+
+        if (block->fused_kind == 3) {
+            uint32_t bnd = (block->fused_check_cmp_reg == 0xFF)
+                               ? block->fused_check_cmp_imm
+                               : (block->fused_check_cmp_reg == rt)
+                                     ? shadow
+                                     : cpu.r[block->fused_check_cmp_reg];
+            fl = jit_nzcv_sub(shadow, bnd, shadow - bnd);
+            if (jit_cond_true(block->fused_check_cond, fl)) {
+                /* Zero latch iterations: LDR/CMP/Bcond-taken only. */
+                cpu.r[rt] = shadow;
+                jit_commit_nzcv(fl);
+                cpu.r[15] = block->fused_exit;
+                timing_tick(block->fused_check_taken);
+                jit_fused_insns += 3;
+                return 3;
+            }
+            cycles = block->fused_check_notaken;
+            insns = 3;
         }
+
+        const uint32_t bound_reg = (block->fused_cmp_reg != 0xFF &&
+                                    block->fused_cmp_reg != rt)
+                                       ? cpu.r[block->fused_cmp_reg] : 0;
+        /* Closed-form latch chunk (bound must be constant). */
+        if (step != 0 && block->fused_cmp_reg != rt) {
+            uint32_t bound_u = (block->fused_cmp_reg == 0xFF)
+                                   ? block->fused_cmp_imm : bound_reg;
+            jit_cf_t cf;
+            if (jit_cf_solve(shadow, (int64_t)step, bound_u,
+                             block->fused_cond, 1, &cf)) {
+                uint32_t maxchunk = JIT_FUSED_CHUNK_CYCLES /
+                                    (block->fused_body_cost + 2);
+                if (!maxchunk) maxchunk = 1;
+                int64_t seg_inc = cf.k_seg - 1;
+                uint32_t it2 = cf.has_exit
+                    ? (cf.k_exit < (int64_t)maxchunk ? (uint32_t)cf.k_exit : maxchunk)
+                    : (seg_inc < (int64_t)maxchunk ? (uint32_t)seg_inc : maxchunk);
+                int exited = cf.has_exit && (int64_t)it2 == cf.k_exit;
+                uint32_t fv = shadow + it2 * step;
+                cycles += exited
+                    ? (it2 - 1) * (block->fused_body_cost + 2) +
+                      (block->fused_body_cost + 1)
+                    : it2 * (block->fused_body_cost + 2);
+                mem_write32(addr, fv);
+                cpu.r[rt] = fv;
+                jit_commit_nzcv(jit_nzcv_sub(fv, bound_u, fv - bound_u));
+                cpu.r[15] = exited ? block->fused_exit : block->fused_top;
+                insns += it2 * block->fused_body_insns;
+                timing_tick(cycles);
+                jit_fused_insns += insns;
+                return insns;
+            }
+        }
+        for (;;) {
+            shadow += step;
+            uint32_t bnd = (block->fused_cmp_reg == 0xFF) ? block->fused_cmp_imm
+                             : (block->fused_cmp_reg == rt) ? shadow : bound_reg;
+            fl = jit_nzcv_sub(shadow, bnd, shadow - bnd);
+            iters++;
+            if (!jit_cond_true(block->fused_cond, fl)) {
+                cycles += (iters - 1) * (block->fused_body_cost + 2) +
+                          (block->fused_body_cost + 1);
+                break;
+            }
+            if (iters >= JIT_FUSED_MAX_ITERS) {
+                cycles += iters * (block->fused_body_cost + 2);
+                capped = 1;
+                break;
+            }
+        }
+        /* ADDS flags are overwritten by CMP each iteration (reload
+         * LDR does not set flags), so committed flags are the CMP's. */
         mem_write32(addr, shadow);
-        cpu.r[block->fused_mem_reg] = shadow;
-        cpu.r[15] = block->fused_exit;
-        timing_tick(iters * per);
-        return pre + iters * 5;
+        cpu.r[rt] = shadow;
+        jit_commit_nzcv(fl);
+        cpu.r[15] = capped ? block->fused_top : block->fused_exit;
+        insns += iters * block->fused_body_insns;
+        timing_tick(cycles);
+        jit_fused_insns += insns;
+        return insns;
     }
-    return (uint32_t)pre;
+
+    if (block->fused_kind == 4) {
+        const int rt = block->fused_reg;
+        const uint32_t addr = cpu.r[13] + block->fused_mem_off;
+        const uint32_t step = block->fused_alu_imm;
+        uint32_t shadow = mem_read32(addr);
+        const uint32_t bound_reg = (block->fused_cmp_reg != 0xFF &&
+                                    block->fused_cmp_reg != rt)
+                                       ? cpu.r[block->fused_cmp_reg] : 0;
+        /* Closed-form check-cycle chunk (bound must be constant). */
+        if (step != 0 && block->fused_cmp_reg != rt) {
+            uint32_t bound_u = (block->fused_cmp_reg == 0xFF)
+                                   ? block->fused_cmp_imm : bound_reg;
+            jit_cf_t cf;
+            if (jit_cf_solve(shadow, (int64_t)step, bound_u,
+                             block->fused_cond, 0, &cf)) {
+                uint32_t per = block->fused_check_taken + block->fused_body_cost;
+                uint32_t maxchunk = JIT_FUSED_CHUNK_CYCLES / per;
+                if (!maxchunk) maxchunk = 1;
+                uint32_t it2 = cf.has_exit
+                    ? (cf.k_exit < (int64_t)maxchunk ? (uint32_t)cf.k_exit : maxchunk)
+                    : (cf.k_seg < (int64_t)maxchunk ? (uint32_t)cf.k_seg : maxchunk);
+                int exited = cf.has_exit && (int64_t)it2 == cf.k_exit;
+                uint32_t fv = shadow + it2 * step;
+                uint32_t cyc = it2 * per +
+                               (exited ? block->fused_check_notaken : 0);
+                uint32_t fl2 = exited
+                    ? jit_nzcv_sub(fv, bound_u, fv - bound_u)
+                    : jit_nzcv_add(fv - step, step, fv);
+                if (it2) mem_write32(addr, fv);
+                cpu.r[rt] = fv;
+                jit_commit_nzcv(fl2);
+                cpu.r[15] = exited ? block->fused_exit : block->fused_top;
+                insns = it2 * (3 + block->fused_body_insns) + (exited ? 3 : 0);
+                timing_tick(cyc);
+                jit_fused_insns += insns;
+                return insns;
+            }
+        }
+        uint32_t iters = 0, fl = 0, cycles;
+        for (;;) {
+            uint32_t bnd = (block->fused_cmp_reg == 0xFF) ? block->fused_cmp_imm
+                             : (block->fused_cmp_reg == rt) ? shadow : bound_reg;
+            fl = jit_nzcv_sub(shadow, bnd, shadow - bnd);
+            if (!jit_cond_true(block->fused_cond, fl)) {
+                /* Fall-through exit after the final top check. */
+                cycles = iters * (block->fused_check_taken + block->fused_body_cost) +
+                         block->fused_check_notaken;
+                if (iters) mem_write32(addr, shadow);
+                cpu.r[rt] = shadow;
+                jit_commit_nzcv(fl);
+                cpu.r[15] = block->fused_exit;
+                insns = iters * (3 + block->fused_body_insns) + 3;
+                break;
+            }
+            uint32_t old = shadow;
+            shadow = old + step;
+            uint32_t fl_add = jit_nzcv_add(old, step, shadow);
+            iters++;
+            if (iters >= JIT_FUSED_MAX_ITERS) {
+                /* State after STR (+ unconditional B): flags are the
+                 * ADDS flags, PC at the top check. */
+                cycles = iters * (block->fused_check_taken + block->fused_body_cost);
+                mem_write32(addr, shadow);
+                cpu.r[rt] = shadow;
+                jit_commit_nzcv(fl_add);
+                cpu.r[15] = block->fused_top;
+                insns = iters * (3 + block->fused_body_insns);
+                break;
+            }
+        }
+        timing_tick(cycles);
+        jit_fused_insns += insns;
+        return insns;
+    }
+    return 0;
 }
 
 /* Execute a compiled block.
@@ -566,8 +1224,19 @@ static void __attribute__((hot)) jit_execute(jit_block_t *block) {
     const uint16_t *instrs = block->instrs;
     int i;
 
-    if (block->fused_kind) {
-        int fused_start = (block->fused_kind == 1) ? len - 2 : len - 5;
+    /* Fused path requires: no IT block active (predication would
+     * change member semantics), and for memory kinds a plain
+     * aligned SRAM counter address (SP-relative encoding is proven
+     * at compile time; the runtime SP value is checked here).
+     * Anything else falls through to the dispatched block path. */
+    int fused_ok = block->fused_kind != 0 && cpu.it_len == 0;
+    if (fused_ok && block->fused_kind >= 2) {
+        uint32_t addr = cpu.r[13] + block->fused_mem_off;
+        fused_ok = (addr >= RAM_BASE && addr <= RAM_TOP - 4 &&
+                    (addr & 3) == 0);
+    }
+    if (fused_ok) {
+        int fused_start = block->fused_start;
         for (i = 0; i < fused_start; i++) {
             const uint16_t instr = instrs[i];
             cpu.r[15] = pc;
@@ -588,12 +1257,14 @@ static void __attribute__((hot)) jit_execute(jit_block_t *block) {
             pc += 2;
         }
         {
-            if (getenv("PICOEMU_JIT_TRACE"))
-                fprintf(stderr, "[JIT] fused kind=%u top=%08x exit=%08x reg=%u step=%d cond=%u cycles=%u len=%u\n",
+            static int jit_trace = -1;
+            if (jit_trace < 0) jit_trace = getenv("PICOEMU_JIT_TRACE") != NULL;
+            if (jit_trace)
+                fprintf(stderr, "[JIT] fused kind=%u top=%08x exit=%08x reg=%u imm=%u cond=%u body_cost=%u len=%u\n",
                         block->fused_kind, block->fused_top, block->fused_exit,
-                        block->fused_reg, block->fused_step, block->fused_cond,
-                        block->fused_cycles, block->length);
-            uint32_t done_insns = jit_execute_fused(block, i);
+                        block->fused_reg, block->fused_alu_imm, block->fused_cond,
+                        block->fused_body_cost, block->length);
+            uint32_t done_insns = (uint32_t)i + jit_execute_fused(block);
             cpu.step_count += done_insns;
             jit_block_exec++;
             jit_insns_saved += done_insns > 1 ? (uint64_t)(done_insns - 1) : 0;
@@ -611,16 +1282,19 @@ static void __attribute__((hot)) jit_execute(jit_block_t *block) {
 
         dispatch_table[instr >> 8](instr);
 
-        /* If handler or an exception changed the PC, bail out */
+        /* If handler or an exception changed the PC, bail out.
+         * Rare path: recompute the partial cycle sum for the
+         * executed prefix (the fast path uses total_cycles). */
         if (__builtin_expect(pc_updated || cpu.r[15] != pc, 0)) {
-            total_cycles += timing_instruction_cycles(instr, cpu.r[15] != pc + 2);
+            uint32_t part = 0;
+            for (int k = 0; k < i; k++)
+                part += timing_instruction_cycles(instrs[k], 0);
+            part += timing_instruction_cycles(instr, cpu.r[15] != pc + 2);
+            total_cycles = part;
             i++;
             goto done;
         }
 
-        /* Precomputed per-insn cycles (0 = dynamic: PUSH/POP/LDM/STM) */
-        total_cycles += block->cycles[i] ? block->cycles[i]
-                      : timing_instruction_cycles(instr, 0);
         pc += 2;
     }
 
@@ -633,8 +1307,9 @@ static void __attribute__((hot)) jit_execute(jit_block_t *block) {
         dispatch_table[instr >> 8](instr);
 
         int branch_taken = pc_updated ? (cpu.r[15] != pc + 2) : 0;
-        total_cycles += block->cycles[i] ? block->cycles[i]
-                      : timing_instruction_cycles(instr, branch_taken);
+        /* Precomputed at compile time; +1 iff final Bcond taken. */
+        total_cycles = block->total_cycles +
+                       (branch_taken ? block->last_taken_extra : 0);
         i++;
 
         if (!pc_updated && cpu.r[15] == pc)
@@ -712,6 +1387,8 @@ void jit_report_stats(void) {
     fprintf(stderr, " JIT blocks compiled: %llu\n", (unsigned long long)jit_block_compiles);
     fprintf(stderr, " JIT block executions: %llu\n", (unsigned long long)jit_block_exec);
     fprintf(stderr, " JIT instructions accelerated: %llu\n", (unsigned long long)jit_insns_saved);
+    fprintf(stderr, " JIT fused loop executions: %llu (%llu insns)\n",
+            (unsigned long long)jit_fused_execs, (unsigned long long)jit_fused_insns);
 }
 
 void icache_report_stats(void) {

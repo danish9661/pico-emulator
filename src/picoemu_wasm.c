@@ -441,6 +441,11 @@ int picoemu_gdb_enable(int on) {
 void picoemu_jit_stats(uint64_t *execs, uint64_t *compiles, uint64_t *insns_saved, int *enabled) {
     jit_stats(execs, compiles, insns_saved, enabled);
 }
+unsigned picoemu_jit_fused_execs(void) {
+    uint64_t e = 0, i = 0;
+    jit_fused_stats(&e, &i);
+    return (unsigned)e;
+}
 int picoemu_gdb_is_hit(void) { return wasm_gdb_hit; }
 int picoemu_gdb_hit_core(void) { return wasm_gdb_hit_core; }
 void picoemu_gdb_break(void) {
