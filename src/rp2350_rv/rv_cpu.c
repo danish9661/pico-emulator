@@ -1901,12 +1901,16 @@ int rv_run_block(rv_cpu_state_t *cpu, int budget) {
         rv_icache_t *ic = (rv_icache_t *)cpu->icache;
         if (ic) {
             uint32_t i0, i1; uint8_t s0, s1;
-            if (rv_icache_lookup(ic, pc, &i0, &s0)) {
+            const rv_icache_entry_t *e0 = &ic->entries[(pc >> 1) & RV_ICACHE_MASK];
+            int have0 = (e0->tag == pc);
+            if (have0) { i0 = e0->instr; s0 = e0->size; }
+            if (have0) {
                 /* 32-bit pair: ADDI rd,rs1,#imm ; Bcond rs1,rs2,pc.
                  * General fused loop: shadow steps by imm until the
                  * branch condition goes false (count-up or down). */
                 if (s0 == 4 && (i0 & 0x7F) == 0x13 && RV_FUNCT3(i0) == 0 &&
-                    rv_icache_lookup(ic, pc + 4, &i1, &s1) && s1 == 4 &&
+                    ({ const rv_icache_entry_t *en = &ic->entries[((pc + 4) >> 1) & RV_ICACHE_MASK];
+                       int h = (en->tag == pc + 4); if (h) { i1 = en->instr; s1 = en->size; } h; }) && s1 == 4 &&
                     (i1 & 0x7F) == 0x63 &&
                     (uint32_t)((int32_t)(pc + 4) + rv_imm_b(i1)) == pc) {
                     int rs1 = RV_RS1(i0), rd = RV_RD(i0);
@@ -1953,7 +1957,8 @@ int rv_run_block(rv_cpu_state_t *cpu, int budget) {
                  * C.ADDI rd!=rs1' form is handled naturally: shadow is
                  * rs1's value stepped by imm, written to rd at exit. */
                 if (s0 == 2 && (i0 & 3) == 1 && ((i0 >> 13) & 7) == 0 &&
-                    rv_icache_lookup(ic, pc + 2, &i1, &s1) && s1 == 2 &&
+                    ({ const rv_icache_entry_t *en = &ic->entries[((pc + 2) >> 1) & RV_ICACHE_MASK];
+                       int h = (en->tag == pc + 2); if (h) { i1 = en->instr; s1 = en->size; } h; }) && s1 == 2 &&
                     (i1 & 3) == 1 && (((i1 >> 13) & 7) == 6 || ((i1 >> 13) & 7) == 7)) {
                     int32_t cimm = (int32_t)(((i0 >> 2) & 0x1F) | (((i0 >> 12) & 1) ? ~0x1Fu : 0));
                     int rdp = 8 + ((i0 >> 7) & 7);
@@ -1994,7 +1999,10 @@ int rv_run_block(rv_cpu_state_t *cpu, int budget) {
         int fast_done = 0;
         int have_ins = 0;
         uint32_t ins = 0; uint8_t isz = 0;
-        if (ic && rv_icache_lookup(ic, pc, &ins, &isz)) have_ins = 1;
+        if (ic) {
+            const rv_icache_entry_t *e1 = &ic->entries[(pc >> 1) & RV_ICACHE_MASK];
+            if (e1->tag == pc) { ins = e1->instr; isz = e1->size; have_ins = 1; }
+        }
         else if (cpu->bus && pc >= RV_SRAM_FAST_BASE &&
                  pc + 4 <= RV_SRAM_FAST_BASE + RV_SRAM_SIZE) {
             rv_membus_state_t *bus = (rv_membus_state_t *)cpu->bus;

@@ -1721,8 +1721,13 @@ pc_valid:
     }
 
     /* JIT block execution: if no interrupts are pending, try executing a
-     * pre-compiled basic block before doing any normal fetch/decode work. */
-    if (jit_enabled && !cpu.debug_enabled) {
+     * pre-compiled basic block before doing any normal fetch/decode work.
+     * RP2350 mode (ARM M33) stays interpreted: the block cache assumes
+     * 16-bit Thumb-1 straight-line blocks, but M33 code is Thumb-2-heavy
+     * (32-bit encodings, IT-block predication the JIT fast path does not
+     * honor, ROM-alias intercepts at 0x08000000) — with the JIT on, the
+     * RP2350 bootROM derails and the guest produces no output at all. */
+    if (jit_enabled && !cpu.debug_enabled && !membus_rp2350_mode) {
         uint32_t jit_idx = (pc >> 1) & JIT_CACHE_BMASK;
         jit_block_t *block = &jit_cache[jit_idx];
         if (block->start_pc == pc && block->length > 1) {

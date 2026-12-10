@@ -506,7 +506,7 @@ int picoemu_step(int n_instructions) {
                  * included); rom-intercept checked once at entry. */
                 if (!rv_rom_intercept(&rv_cores[0])) {
                     int budget = n_instructions - total;
-                    if (budget > 1024) budget = 1024;
+                    if (budget > 4096) budget = 4096;
                     if (budget < 1) budget = 1;
                     int adv = rv_run_block(&rv_cores[0], budget);
                     total += adv > 0 ? adv : 1;
