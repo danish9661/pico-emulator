@@ -15,6 +15,8 @@
 #include "i2c.h"
 #include "pwm.h"
 #include "spi.h"
+#include "timer.h"
+#include "uart.h"
 
 /* pico-eth CSn lives on the PL022 device callback model (w5500.c owns
  * the SPI frame state machine): RV32 SIO writes must reach BOTH the
@@ -259,6 +261,19 @@ uint32_t rv_mem_read32(rv_membus_state_t *bus, uint32_t addr) {
         }
     }
 
+    /* Hot peripheral fast paths (kernel poll loops hit these constantly;
+     * hoisted above the long routing chain). TIMER1 has its own handler;
+     * TIMER0/UART route to the same shared-bus targets the translation
+     * below reaches. */
+    if ((addr & ~0x3FFFu) == RP2350_TIMER1_BASE)
+        return rp2350_periph_read32(&bus->periph, addr);
+    if ((addr & ~0x3FFFu) == RP2350_TIMER0_BASE)
+        return timer_read32(RV_SHARED_RP2040_TIMER0_BASE | (addr & 0xFFFu));
+    if ((addr & ~0x3FFFu) == RP2350_UART0_BASE)
+        return uart_read32(0, addr & 0xFFFu);
+    if ((addr & ~0x3FFFu) == RP2350_UART1_BASE)
+        return uart_read32(1, addr & 0xFFFu);
+
     /* CLINT registers (in SIO space) */
     if (rv_clint_match(addr))
         return rv_clint_read(&bus->clint, addr - RV_CLINT_BASE);
@@ -359,6 +374,27 @@ void rv_mem_write32(rv_membus_state_t *bus, uint32_t addr, uint32_t val) {
     /* CLINT */
     if (rv_clint_match(addr)) {
         rv_clint_write(&bus->clint, addr - RV_CLINT_BASE, val);
+        return;
+    }
+
+    /* Hot peripheral fast paths (write twins of the read hoists).
+     * Atomic aliases: TIMER0/UART shared-bus handlers own alias
+     * handling via their base addresses; pass the translated base
+     * address through unchanged. */
+    if ((addr & ~0x3FFFu) == RP2350_TIMER1_BASE) {
+        rp2350_periph_write32(&bus->periph, addr, val);
+        return;
+    }
+    if ((addr & ~0x3FFFu) == RP2350_TIMER0_BASE) {
+        timer_write32(RV_SHARED_RP2040_TIMER0_BASE | (addr & 0xFFFu), val);
+        return;
+    }
+    if ((addr & ~0x3FFFu) == RP2350_UART0_BASE) {
+        uart_write32(0, addr & 0xFFFu, val);
+        return;
+    }
+    if ((addr & ~0x3FFFu) == RP2350_UART1_BASE) {
+        uart_write32(1, addr & 0xFFFu, val);
         return;
     }
 

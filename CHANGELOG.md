@@ -32,7 +32,13 @@
   WFI fast-forward in the wasm loop) lifts native RV32
   ~38 -> ~100 MIPS and wasm hello_rv32 to 0.80x; littleos_riscv
   (CSR/timer-heavy, mostly fallback decode) sits ~0.5x at 1x/2x
-  throttle pending a predecoded-dispatch refactor.
+  throttle pending a predecoded-dispatch refactor. Follow-up:
+  predecoded icache dispatch landed (class+fields at insert,
+  SYSTEM/CSR fast path via rv_csr helpers, C.JAL/C.J classes),
+  TIMER0/TIMER1/UART windows hoisted in rv_mem_*, ROM
+  memcpy/memset intercepts bulk-optimized — littleos_riscv now
+  reaches its prompt natively; sustained wasm throughput for
+  this guest remains ~0.3-0.5x pending trap-rate profiling.
   Board matrix (1x): M0+
   littleos 1.19x, M33 littleos 0.92x, MicroPython 1.01x,
   hello_usb 1.19x; SPI-polling eth guests stay interpreter-bound

@@ -324,12 +324,25 @@ int rv_rom_intercept(rv_cpu_state_t *cpu) {
 
     case RV_ROM_FN_MEMCPY:
     case RV_ROM_FN_MEMCPY4: {
-        /* memcpy(dst, src, len) — a0=dst, a1=src, a2=len */
-        for (uint32_t i = 0; i < a2; i++) {
-            uint8_t b = rv_mem_read8(bus, a1 + i);
-            rv_mem_write8(bus, a0 + i, b);
+        /* memcpy(dst, src, len) — a0=dst, a1=src, a2=len.
+         * Bulk path when both ends are in SRAM (direct arrays);
+         * byte loop otherwise (peripheral/flash-alias safety). */
+        int dst_sram = a0 >= 0x20000000u && a0 + a2 <= 0x20000000u + RV_SRAM_SIZE;
+        int src_sram = a1 >= 0x20000000u && a1 + a2 <= 0x20000000u + RV_SRAM_SIZE;
+        if (dst_sram && src_sram) {
+            memmove(&bus->sram[a0 - 0x20000000u], &bus->sram[a1 - 0x20000000u], a2);
+        } else {
+            for (uint32_t i = 0; i < a2; i += 4) {
+                uint32_t chunk = a2 - i;
+                if (chunk >= 4 && !(a0 & 3) && !(a1 & 3)) {
+                    rv_mem_write32(bus, a0 + i, rv_mem_read32(bus, a1 + i));
+                } else {
+                    uint32_t n = chunk < 4 ? chunk : 4;
+                    for (uint32_t j = 0; j < n; j++)
+                        rv_mem_write8(bus, a0 + i + j, rv_mem_read8(bus, a1 + i + j));
+                }
+            }
         }
-        /* Return dst in a0 (already there) */
         break;
     }
 
@@ -337,8 +350,20 @@ int rv_rom_intercept(rv_cpu_state_t *cpu) {
     case RV_ROM_FN_MEMSET4: {
         /* memset(dst, val, len) — a0=dst, a1=val, a2=len */
         uint8_t val = (uint8_t)(a1 & 0xFF);
-        for (uint32_t i = 0; i < a2; i++) {
-            rv_mem_write8(bus, a0 + i, val);
+        if (a0 >= 0x20000000u && a0 + a2 <= 0x20000000u + RV_SRAM_SIZE) {
+            memset(&bus->sram[a0 - 0x20000000u], val, a2);
+        } else {
+            uint32_t w = val * 0x01010101u;
+            for (uint32_t i = 0; i < a2; i += 4) {
+                uint32_t chunk = a2 - i;
+                if (chunk >= 4 && !(a0 & 3)) {
+                    rv_mem_write32(bus, a0 + i, w);
+                } else {
+                    uint32_t n = chunk < 4 ? chunk : 4;
+                    for (uint32_t j = 0; j < n; j++)
+                        rv_mem_write8(bus, a0 + i + j, val);
+                }
+            }
         }
         break;
     }
