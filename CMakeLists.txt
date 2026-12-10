@@ -83,6 +83,7 @@ set(EMU_SOURCES
     src/rp2350_rv/rp2350_periph.c
     src/rp2350_rv/picobin.c
     src/rp2350_arm/m33_cpu.c
+    src/savestate.c
 )
 
 # ========================================================================

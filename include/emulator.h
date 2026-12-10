@@ -70,6 +70,9 @@ extern timing_config_t timing_config;
 /* Set clock frequency in MHz (e.g., 125 for real RP2040) */
 void timing_set_clock_mhz(uint32_t mhz);
 
+/* Advance emulated time by N CPU cycles (DMA start/word latency,
+ * XIP fetch latency). Same path as per-instruction timing_tick. */
+void timing_advance_cycles(uint32_t cycles);
 /* Get instruction cycle cost for a 16-bit Thumb instruction */
 uint32_t timing_instruction_cycles(uint16_t instr, int branch_taken);
 
@@ -260,6 +263,7 @@ extern int pc_updated;
 
 /* Debug logging for unmapped peripheral accesses (-debug-mem flag) */
 extern int mem_debug_unmapped;
+extern int mem_busfault_enable;
 
 /* ========================================================================
  * Memory Access Functions (Single-Core)

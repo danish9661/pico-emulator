@@ -55,6 +55,32 @@ int dma_match(uint32_t addr) {
  * This is called when a trigger register is written.
  * ======================================================================== */
 
+/* DMA sniffer CRC engines (RP2040 datasheet 2.5.6): CALC selects
+ * CRC32 (IEEE), CRC32C (Castagnoli), CRC16-CCITT or CRC16-XMODEM.
+ * The engine processes each transferred word's bytes little-endian
+ * (byte lanes of the written value); results compared against
+ * Python zlib.crc32 / google-crc32c reference values in tests. */
+static uint32_t dma_sniff_feed(uint32_t crc, uint32_t val, int bytes, int calc) {
+    for (int b = 0; b < bytes; b++) {
+        uint32_t byte = (val >> (8 * b)) & 0xFF;
+        if (calc == 0) {        /* CRC32 IEEE, reflected */
+            crc ^= byte;
+            for (int k = 0; k < 8; k++)
+                crc = (crc >> 1) ^ ((crc & 1) ? 0xEDB88320u : 0);
+        } else if (calc == 1) { /* CRC32C, reflected */
+            crc ^= byte;
+            for (int k = 0; k < 8; k++)
+                crc = (crc >> 1) ^ ((crc & 1) ? 0x82F63B78u : 0);
+        } else {                /* CRC16 CCITT/XMODEM, MSB-first */
+            crc ^= byte << 8;
+            for (int k = 0; k < 8; k++)
+                crc = (crc & 0x8000) ? ((crc << 1) ^ 0x1021) : (crc << 1);
+            crc &= 0xFFFF;
+        }
+    }
+    return crc;
+}
+
 static void dma_do_transfer(int ch_idx) {
     dma_channel_t *c = &dma_state.ch[ch_idx];
 
@@ -101,16 +127,24 @@ static void dma_do_transfer(int ch_idx) {
     default:                step = 4; break;  /* DMA_SIZE_WORD */
     }
 
+    /* Sniffer: when enabled, feed every transferred word (post-bswap,
+     * as written) through the CRC32/CRC32C engine selected in
+     * SNIFF_CTRL.CALC. SNIFF_DATA holds the running result. */
+    int sniff_en = (c->ctrl & (rp2350 ? DMA_CTRL_RP2350_SNIFF_EN
+                                      : DMA_CTRL_SNIFF_EN)) != 0;
+    uint32_t sniff_calc = (dma_state.sniff_ctrl >> 1) & 3; /* 0=CRC32,1=CRC32C,2=CRC16_CCITT,3=CRC16_XMODEM */
     for (uint32_t i = 0; i < count; i++) {
         switch (data_size) {
         case DMA_SIZE_BYTE: {
             uint8_t val = mem_read8(src);
+            if (sniff_en) dma_state.sniff_data = dma_sniff_feed(dma_state.sniff_data, val, 1, sniff_calc);
             mem_write8(dst, val);
             break;
         }
         case DMA_SIZE_HALFWORD: {
             uint16_t val = mem_read16(src);
             if (bswap) val = (uint16_t)((val >> 8) | (val << 8));
+            if (sniff_en) dma_state.sniff_data = dma_sniff_feed(dma_state.sniff_data, val, 2, sniff_calc);
             mem_write16(dst, val);
             break;
         }
@@ -118,6 +152,7 @@ static void dma_do_transfer(int ch_idx) {
             uint32_t val = mem_read32(src);
             if (bswap) val = ((val >> 24) & 0xFF) | ((val >> 8) & 0xFF00) |
                              ((val << 8) & 0xFF0000) | ((val << 24) & 0xFF000000);
+            if (sniff_en) dma_state.sniff_data = dma_sniff_feed(dma_state.sniff_data, val, 4, sniff_calc);
             mem_write32(dst, val);
             break;
         }
@@ -127,6 +162,11 @@ static void dma_do_transfer(int ch_idx) {
         if (incr_write) dst += step;
     }
 
+    /* DMA timing model (RP2350 shared-engine class): charge start
+     * latency + one cycle per transferred beat + chain turnaround
+     * when the chained channel runs its own transfer. This keeps
+     * trigger-to- completion intervals in the right cycle class. */
+    timing_advance_cycles(4 + count);
     /* Update addresses to final positions */
     c->read_addr = src;
     c->write_addr = dst;

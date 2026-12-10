@@ -545,11 +545,18 @@ uint32_t sha256_read(uint32_t offset);
 void sha256_write(uint32_t offset, uint32_t val);
 void sha256_init(void);
 
-/* OTP (One-Time Programmable) — stub returning blank state */
+/* OTP (One-Time Programmable): erased 0xFF, write-once (AND) bits. */
 #define OTP_BASE    0x40120000
 #define OTP_SIZE    0x200
 int  otp_match(uint32_t addr);
 uint32_t otp_read(uint32_t offset);
+void otp_write(uint32_t offset, uint32_t val);
+void otp_program_word(uint32_t offset, uint32_t val);
+void otp_set_unique_id(const uint8_t id8[8]);
+void otp_reset(void);
+int  stubwin_match(uint32_t addr);
+uint32_t stubwin_read(uint32_t addr);
+void stubwin_write(uint32_t addr, uint32_t val);
 
 /* HSTX (High-Speed TX for DVI, ctrl base 0x400C0000, fifo 0x50600000):
  *   CTRL: CSR (CLKDIV[31:28] CLKPHASE[27:24] N_SHIFTS[20:16]

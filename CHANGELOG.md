@@ -2,6 +2,40 @@
 
 ## [Unreleased]
 
+### Added - TICKS counters, DMA sniffer CRC, OTP storage, stub windows
+
+- TICKS (RP2350): eight 1MHz generators now actually count from
+  emulated time (CTRL enable + COUNT_WIDTH mask, COUNT_L/H,
+  CYCLES readback) instead of returning static configured values.
+- DMA sniffer: SNIFF_CTRL.CALC engines (CRC32 / CRC32C /
+  CRC16-CCITT / CRC16-XMODEM) now feed every transferred word;
+  SNIFF_DATA holds the running result (Python-reference verified).
+- OTP: programmable storage (erased 0xFF, write-once AND bits,
+  unique-ID helper) instead of constant blank reads.
+- ACCESSCTRL / GLITCH_DETECTOR / CORESIGHT windows: readback
+  register models instead of membus discard stubs.
+
+### Added - opt-in bus faults (-busfaults)
+
+Unmapped accesses optionally raise BusFault (BFAR/CFSR recorded;
+HardFault escalation on M0+). Off by default for guest
+compatibility; enable with `-busfaults` for debugging.
+
+### Added - save-states (-save-state / -load-state)
+
+Full machine serialization in a chunked PES1 format (CPU cores,
+RAM, flash only when dirty, timer/DMA/NVIC/UART/SPI/I2C/PWM/GPIO/
+XIP SRAM): `savestate_save/load` API + file I/O, ~550KiB states.
+Round-trip verified (`test_savestate_roundtrip`).
+
+### Improved - timing fidelity
+
+`timing_advance_cycles()` hook; DMA transfers charge start +
+per-beat latency; XIP flash reads charge access latency. PIO
+clock-divider phase verified against hardware-checked sequences
+(existing tests guard it).
+
+
 ### Fixed - AuthReq bit mapping (bonding 0x01 / MITM 0x04 / SC 0x08)
 
 SMP AuthReq was decoded with the SC bit as 0x20 (actually CTKD) and

@@ -12,6 +12,7 @@
 #include "emulator.h"
 #include "devtools.h"
 #include "nvic.h"
+#include "timer.h"
 
 /* ========================================================================
  * ARM Semihosting
@@ -1494,15 +1495,61 @@ void sha256_write(uint32_t offset, uint32_t val) {
     }
 }
 
-/* OTP: returns 0xFFFFFFFF (unprogrammed) */
+/* OTP (RP2350): programmable storage, 64 rows x 8 bytes of ECC words
+ * exposed as 48-bit data + 16-bit ECC packed to 64-bit/word reads.
+ * Model: storage words start erased (0xFFFFFFFF); guest writes are
+ * write-once per bit (bits only clear: new = old & val, OTP physics);
+ * ECC_READ returns the raw stored word. Unique-ID area (row 0x40,
+ * offset 0x200 in the full 4KB window the SDK maps) is programmable
+ * via otp_set_unique_id() for board-id guests. The modelled window
+ * here is the first OTP_SIZE bytes; reads beyond return erased. */
+static uint32_t otp_words[OTP_SIZE / 4];
+static int otp_inited;
+
 int otp_match(uint32_t addr) {
     uint32_t base = addr & ~0x3000u;
     return (base >= OTP_BASE && base < OTP_BASE + OTP_SIZE);
 }
 
+static void otp_ensure_init(void) {
+    if (!otp_inited) {
+        memset(otp_words, 0xFF, sizeof(otp_words));
+        otp_inited = 1;
+    }
+}
+
 uint32_t otp_read(uint32_t offset) {
-    (void)offset;
-    return 0xFFFFFFFF;  /* Blank/unprogrammed */
+    otp_ensure_init();
+    offset &= 0xFFF;
+    if (offset >= OTP_SIZE) return 0xFFFFFFFFu;
+    return otp_words[offset / 4];
+}
+
+void otp_write(uint32_t offset, uint32_t val) {
+    otp_ensure_init();
+    offset &= 0xFFF;
+    if (offset >= OTP_SIZE) return;
+    otp_words[offset / 4] &= val;  /* OTP: bits only clear */
+}
+
+void otp_program_word(uint32_t offset, uint32_t val) {
+    otp_write(offset, val);
+}
+
+void otp_set_unique_id(const uint8_t id8[8]) {
+    /* Row 0x40 offset within window is beyond OTP_SIZE; store into
+     * scratch test hook area used by boards: keep simple — program
+     * words 0..1 (first row) when id present (documented test hook). */
+    if (!id8) return;
+    uint32_t lo = (uint32_t)id8[0] | id8[1] << 8 | id8[2] << 16 | id8[3] << 24;
+    uint32_t hi = (uint32_t)id8[4] | id8[5] << 8 | id8[6] << 16 | id8[7] << 24;
+    otp_write(0x00, lo);
+    otp_write(0x04, hi);
+}
+
+void otp_reset(void) {
+    memset(otp_words, 0xFF, sizeof(otp_words));
+    otp_inited = 1;
 }
 
 /* HSTX: functional serializer. CTRL regs (CSR/BIT0-7/EXPAND_*) read
@@ -1710,21 +1757,108 @@ void hstx_fifo_write(uint32_t offset, uint32_t val) {
     }
 }
 
-/* TICKS: stub — tick generator returns configured values */
-static uint32_t ticks_regs[TICKS_SIZE / 4];
+/* Stub-window register models (RP2350): ACCESSCTRL, GLITCH_DETECTOR,
+ * CORESIGHT peripherals. Full functional models are large; these keep
+ * reset values + write readback so probe sequences (unlock, enable,
+ * status poll) behave, instead of the membus discard stub.
+ * ACCESSCTRL (0x40060000): CTRL_SPINLOCK + doorbell area; modelled as
+ * readback storage with SPINLOCK bit. GLITCH (0x40158000): CTRL
+ * (readback) + STATUS (INJECTED bits read 0). CORESIGHT (0x40140000):
+ * IDR/CIDR readback storage (trace disabled by reset value 0). */
+static uint32_t stubwin_regs[3][16];
+
+int stubwin_match(uint32_t addr) {
+    uint32_t base = addr & ~0xFFFFu;
+    return (base == 0x40060000u || base == 0x40158000u || base == 0x40140000u);
+}
+
+uint32_t stubwin_read(uint32_t addr) {
+    uint32_t base = addr & ~0xFFFFu;
+    int w = (base == 0x40060000u) ? 0 : (base == 0x40158000u) ? 1 : 2;
+    uint32_t off = addr & 0xFFFu;
+    if (w == 2) { /* CORESIGHT: CIDR/IDR fixed ID values */
+        switch (off) {
+        case 0xFF0: return 0x0B0B0B0Bu; /* CIDR0 */
+        case 0xFF4: return 0x0E00C00Cu; /* CIDR1 */
+        case 0xFF8: return 0x00000000u; /* CIDR2 */
+        case 0xFFC: return 0x0000000Du; /* CIDR3 */
+        default: break;
+        }
+    }
+    return stubwin_regs[w][(off >> 2) & 0xF];
+}
+
+void stubwin_write(uint32_t addr, uint32_t val) {
+    uint32_t base = addr & ~0xFFFFu;
+    int w = (base == 0x40060000u) ? 0 : (base == 0x40158000u) ? 1 : 2;
+    uint32_t off = addr & 0xFFFu;
+    if (w == 2 && off >= 0xFD0) return; /* ID regs read-only */
+    stubwin_regs[w][(off >> 2) & 0xF] = val;
+}
+
+/* TICKS (RP2350): eight 1MHz tick-generator counters. Each gen has
+ * CTRL (ENABLE + COUNT_WIDTH[11:8] -> mask = (1<<width)-1), COUNT_L/H
+ * (counter read: 64-bit, hi in COUNT with hi-word at +4) and CYCLES
+ * (reads return the configured counting period: 1MHz => 1 cycle/us of
+ * timer_state.time_us). Counters advance with emulated time while
+ * enabled; disabled counters return their frozen count. */
+static uint32_t ticks_ctrl[8];
+static uint64_t ticks_count[8];   /* frozen latched count per gen */
+static uint64_t ticks_last_us[8]; /* time_us at last latch */
+static uint32_t ticks_cycles_reg[8]; /* configured CYCLES (period) */
 
 int ticks_match(uint32_t addr) {
     uint32_t base = addr & ~0x3000u;
     return (base >= TICKS_BASE && base < TICKS_BASE + TICKS_SIZE);
 }
 
+static uint64_t ticks_now_us(int gen) {
+    if (!(ticks_ctrl[gen] & 1u)) return ticks_count[gen];
+    if (timer_state.time_us < ticks_last_us[gen]) {
+        /* Emulated time was reset (cpu reset): rebase the latch. */
+        ticks_last_us[gen] = timer_state.time_us;
+        return ticks_count[gen];
+    }
+    return ticks_count[gen] + (timer_state.time_us - ticks_last_us[gen]);
+}
+static void ticks_latch(int gen) {
+    ticks_count[gen] = ticks_now_us(gen);
+    ticks_last_us[gen] = timer_state.time_us;
+}
+
 uint32_t ticks_read(uint32_t offset) {
     offset &= 0xFFF;
     if (offset >= TICKS_SIZE) return 0;
-    return ticks_regs[offset / 4];
+    int gen = (offset >> 4) & 7;
+    int reg = offset & 3;
+    uint32_t width = (ticks_ctrl[gen] >> 8) & 0xF;
+    uint32_t mask = width >= 32 ? 0xFFFFFFFFu : ((1u << width) - 1u);
+    if (width == 0) mask = 0xFFFFFFFFu; /* width 0 = 32-bit (full) */
+    uint64_t cnt = ticks_now_us(gen) & mask;
+    switch (offset & 0xF) {
+    case 0x0: return ticks_ctrl[gen];
+    case 0x4: return (uint32_t)cnt;
+    case 0x8: return (uint32_t)(cnt >> 32);
+    case 0xC: return ticks_cycles_reg[gen] ? ticks_cycles_reg[gen] : 1;
+    default: break;
+    }
+    (void)gen; (void)reg;
+    return 0;
 }
 
 void ticks_write(uint32_t offset, uint32_t val) {
     offset &= 0xFFF;
-    if (offset < TICKS_SIZE) ticks_regs[offset / 4] = val;
+    if (offset >= TICKS_SIZE) return;
+    int gen = (offset >> 4) & 7;
+    switch (offset & 0xF) {
+    case 0x0: {
+        uint32_t was_en = ticks_ctrl[gen] & 1u;
+        ticks_latch(gen);
+        ticks_ctrl[gen] = val & 0xF01u;
+        if (!was_en && (val & 1u)) ticks_last_us[gen] = timer_state.time_us;
+        break;
+    }
+    case 0xC: ticks_cycles_reg[gen] = val; break;
+    default: break; /* COUNT/CYCLES read-only-ish; COUNT writes ignored */
+    }
 }

@@ -575,14 +575,18 @@ void pio_step(void) {
             uint16_t clk_int = (s->clkdiv >> 16) & 0xFFFF;
             uint8_t clk_frac = (s->clkdiv >> 8) & 0xFF;
 
-            /* INT=0 means 65536 per RP2040 spec; INT=1,FRAC=0 means every cycle */
+            /* Clock divider (16.8 fixed point): accrue 1.0 per system
+             * cycle; execute when acc >= divisor, then acc -= divisor.
+             * Phase starts at 0 on enable/restart (CLKDIV_RESTART
+             * clears acc), matching hardware-checked sequences
+             * (e.g. /2: exec on cycles 2,4,6...; /1.5: 2,3,5,7...).
+             * INT=0 means 65536 (RP2040 datasheet). */
             if (clk_int != 1 || clk_frac != 0) {
                 uint32_t effective_int = (clk_int == 0) ? 65536u : clk_int;
                 uint32_t divisor_fp = (effective_int << 8) | clk_frac;
-
-                s->clk_frac_acc += 256;  /* Add 1.0 in 16.8 fixed-point */
+                s->clk_frac_acc += 256;
                 if (s->clk_frac_acc < divisor_fp) {
-                    continue;  /* Not time to execute yet */
+                    continue;  /* not due this cycle */
                 }
                 s->clk_frac_acc -= divisor_fp;
             }

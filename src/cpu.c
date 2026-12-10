@@ -1342,6 +1342,9 @@ void cpu_exception_return(uint32_t lr_value) {
  * advance the timer by 1 µs.
  * ======================================================================== */
 
+static void timing_tick(uint32_t cycles);
+void timing_advance_cycles(uint32_t cycles) { timing_tick(cycles); }
+
 static void __attribute__((hot)) timing_tick(uint32_t cycles) {
     /* Timer and RTC: advance from Core 0 in the normal case, but let the
      * currently executing core own shared time whenever Core 0 is asleep or

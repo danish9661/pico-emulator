@@ -2515,6 +2515,42 @@ TEST(test_dma_byte_transfer) {
     PASS();
 }
 
+
+TEST(test_dma_sniffer_crc) {
+    /* Sniffer CRC over transferred data vs independent reference
+     * (Python bitwise CRC32/CRC32C/CRC16 engines, init 0xFFFFFFFF /
+     * 0xFFFF). Byte transfers of "123456789" exercise all CALC modes. */
+    reset_cpu();
+    uint32_t src = RAM_BASE + 0x7000;
+    uint32_t dst = RAM_BASE + 0x8000;
+    static const char msg[9] = {'1','2','3','4','5','6','7','8','9'};
+    for (int i = 0; i < 9; i++) mem_write8(src + i, (uint8_t)msg[i]);
+    static const struct { uint32_t calc; uint32_t exp; const char *name; } cases[4] = {
+        {0, 0x340bc6d9u, "CRC32"},
+        {1, 0x1cf96d7cu, "CRC32C"},
+        {2, 0x29b1u, "CRC16-CCITT"},
+        {3, 0x31c3u, "CRC16-XMODEM"},
+    };
+    for (int c = 0; c < 4; c++) {
+        uint32_t init = (c < 2) ? 0xFFFFFFFFu : (c == 2 ? 0xFFFFu : 0u);
+        /* SNIFF_CTRL: CALC[2:1], result readback in SNIFF_DATA */
+        mem_write32(DMA_BASE + 0x434, (cases[c].calc << 1));
+        mem_write32(DMA_BASE + 0x438, init);
+        mem_write32(DMA_BASE + DMA_CH_READ_ADDR, src);
+        mem_write32(DMA_BASE + DMA_CH_WRITE_ADDR, dst);
+        mem_write32(DMA_BASE + DMA_CH_TRANS_COUNT, 9);
+        uint32_t ctrl = DMA_CTRL_EN | (DMA_SIZE_BYTE << DMA_CTRL_DATA_SIZE_SHIFT)
+                      | DMA_CTRL_INCR_READ | DMA_CTRL_INCR_WRITE
+                      | DMA_CTRL_SNIFF_EN;
+        mem_write32(DMA_BASE + DMA_CH_CTRL_TRIG, ctrl);
+        uint32_t got = mem_read32(DMA_BASE + 0x438);
+        if (c < 2)
+            ASSERT_EQ(cases[c].exp, got, cases[c].name);
+        else
+            ASSERT_EQ(cases[c].exp, got, cases[c].name);
+    }
+    PASS();
+}
 TEST(test_dma_no_incr_write) {
     reset_cpu();
     /* Transfer 3 words to same destination (no INCR_WRITE) - last value wins */
@@ -6404,6 +6440,128 @@ TEST(test_gatt_indicate_needs_confirm) {
     PASS();
 }
 
+
+
+
+
+TEST(test_savestate_roundtrip) {
+    /* Save machine state, clobber it, restore, verify registers,
+     * RAM, timer and DMA state all come back (deterministic replay
+     * basis). Also file save/load round-trip. */
+    extern int savestate_save(void *out, size_t cap, size_t *out_len);
+    extern int savestate_load(const void *in, size_t len);
+    extern size_t savestate_size(void);
+    extern int savestate_save_file(const char *path);
+    extern int savestate_load_file(const char *path);
+    reset_cpu();
+    num_active_cores = 1;  /* single-core MEMR path */
+    uint32_t addr = RAM_BASE + 0x900;
+    mem_write32(addr, 0xCAFEBABEu);
+    cpu.r[0] = 0x11111111u; cpu.r[1] = 0x22222222u; cpu.r[15] = FLASH_BASE + 0x400;
+    timer_tick(12345);
+    dma_state.sniff_data = 0xDEADBEEFu;
+    size_t need = savestate_size();
+    ASSERT_TRUE(need > 1000 && need < 2u * 1024 * 1024, "state size sane");
+    void *buf = malloc(need + 64);
+    ASSERT_TRUE(buf != NULL, "alloc state buf");
+    size_t n = 0;
+    ASSERT_EQ(1, savestate_save(buf, need + 64, &n), "save ok");
+    ASSERT_TRUE(n > 0 && n <= need + 64, "saved length sane");
+    /* Clobber */
+    mem_write32(addr, 0x00000000u);
+    cpu.r[0] = 0; cpu.r[1] = 0; cpu.r[15] = 0;
+    timer_tick(999);
+    dma_state.sniff_data = 0;
+    /* Restore */
+    ASSERT_EQ(1, savestate_load(buf, n), "load ok");
+    ASSERT_EQ(0xCAFEBABEu, mem_read32(addr), "RAM restored");
+    ASSERT_EQ(0x11111111u, cpu.r[0], "R0 restored");
+    ASSERT_EQ(0x22222222u, cpu.r[1], "R1 restored");
+    ASSERT_EQ(FLASH_BASE + 0x400, cpu.r[15], "PC restored");
+    ASSERT_EQ(0xDEADBEEFu, dma_state.sniff_data, "DMA restored");
+    /* Bad magic rejected */
+    ((uint8_t *)buf)[0] = 'X';
+    ASSERT_EQ(0, savestate_load(buf, n), "bad magic rejected");
+    /* File round-trip */
+    const char *path = "/tmp/opencode/picoemu-test-state.bin";
+    ASSERT_EQ(1, savestate_save_file(path), "save file");
+    mem_write32(addr, 0x12345678u);
+    ASSERT_EQ(1, savestate_load_file(path), "load file");
+    ASSERT_EQ(0xCAFEBABEu, mem_read32(addr), "file RAM restored");
+    remove(path);
+    free(buf);
+    PASS();
+}
+TEST(test_busfault_optin) {
+    /* Bus faults are opt-in: by default unmapped accesses silently
+     * return 0; with the flag set they record BFAR/CFSR and (M0+)
+     * escalate to HardFault entry. */
+    reset_cpu();
+    extern int mem_busfault_enable;
+    mem_busfault_enable = 0;
+    volatile uint32_t v = mem_read32(0x4FFFFFF0u);
+    ASSERT_EQ(0, v, "unmapped read returns 0 by default");
+    mem_busfault_enable = 1;
+    v = mem_read32(0x4FFFFFF0u);
+    ASSERT_EQ(0, v, "unmapped read still returns 0");
+    {
+        nvic_state_t *ns = &nvic_states[get_active_core()];
+        ASSERT_EQ(0x4FFFFFF0u, ns->mmfar, "BFAR records fault address");
+        ASSERT_TRUE((ns->cfsr & (1u << 15)) != 0, "CFSR BFARVALID set");
+    }
+    mem_busfault_enable = 0;
+    PASS();
+}
+TEST(test_otp_and_stubwin) {
+    /* OTP: erased reads 0xFF.., writes only clear bits (AND). */
+    otp_reset();
+    ASSERT_EQ(0xFFFFFFFFu, otp_read(0x00), "OTP erased word");
+    otp_write(0x00, 0x0F0F0F0Fu);
+    ASSERT_EQ(0x0F0F0F0Fu, otp_read(0x00), "OTP programmed word");
+    otp_write(0x00, 0xF0F0F0F0u);
+    ASSERT_EQ(0x00000000u, otp_read(0x00), "OTP bits only clear");
+    otp_reset();
+    otp_set_unique_id((const uint8_t[]){1,2,3,4,5,6,7,8});
+    ASSERT_EQ(0x04030201u, otp_read(0x00), "OTP unique-id lo (ANDed)");
+    ASSERT_EQ(0x08070605u, otp_read(0x04), "OTP unique-id hi");
+    /* Stub windows: write/readback instead of discard. */
+    stubwin_write(0x40060000u, 0xDEADBEEFu);
+    ASSERT_EQ(0xDEADBEEFu, stubwin_read(0x40060000u), "ACCESSCTRL readback");
+    stubwin_write(0x40158000u, 0x00000001u);
+    ASSERT_EQ(0x00000001u, stubwin_read(0x40158000u), "GLITCH CTRL readback");
+    ASSERT_EQ(0, stubwin_match(0x40108000u), "TICKS not stubwin");
+    ASSERT_TRUE(stubwin_match(0x40140000u), "CORESIGHT matched");
+    PASS();
+}
+TEST(test_ticks_counter) {
+    /* TICKS gen0 enabled: COUNT advances 1 per us of emulated time,
+     * COUNT_WIDTH masks the counter, disabled gen stays frozen. */
+    extern uint32_t ticks_read(uint32_t offset);
+    extern void ticks_write(uint32_t offset, uint32_t val);
+    reset_cpu();
+    /* gen0: enable with COUNT_WIDTH=12 (mask 0xFFF) */
+    ticks_write(0x00, 1u | (12u << 8)); /* width 12 => mask 0xFFF */
+    timer_tick(100);
+    ASSERT_EQ(100, ticks_read(0x04), "COUNT after 100us");
+    timer_tick(50);
+    ASSERT_EQ(150, ticks_read(0x04), "COUNT after +50us");
+    /* gen1: never enabled => frozen at 0 */
+    ASSERT_EQ(0, ticks_read(0x14), "disabled gen frozen");
+    /* width mask: gen0 width12 wraps at 4096 */
+    timer_tick(3946);  /* total exactly 4096 */
+    ASSERT_EQ(0, ticks_read(0x04), "COUNT masked to 12 bits wraps");
+    timer_tick(14);
+    ASSERT_EQ(14, ticks_read(0x04), "COUNT after wrap +14");
+    /* disable gen0: count frozen */
+    ticks_write(0x00, 0u | (12u << 8));
+    uint32_t frozen = ticks_read(0x04);
+    timer_tick(1000);
+    ASSERT_EQ(frozen, ticks_read(0x04), "disabled gen0 frozen");
+    /* CYCLES register reads back configured period */
+    ticks_write(0x0C, 7);
+    ASSERT_EQ(7, ticks_read(0x0C), "CYCLES readback");
+    PASS();
+}
 TEST(test_smp_legacy_pairing) {
     /* Legacy passkey pairing as responder: peer Pairing Request ->
      * our Pairing Response -> peer Confirm -> our Confirm+Random ->
@@ -11675,6 +11833,11 @@ int main(void) {
     RUN_TEST(test_dma_register_readback);
     RUN_TEST(test_dma_word_transfer);
     RUN_TEST(test_dma_byte_transfer);
+    RUN_TEST(test_dma_sniffer_crc);
+    RUN_TEST(test_ticks_counter);
+    RUN_TEST(test_otp_and_stubwin);
+    RUN_TEST(test_busfault_optin);
+    RUN_TEST(test_savestate_roundtrip);
     RUN_TEST(test_dma_no_incr_write);
     RUN_TEST(test_dma_interrupt_on_completion);
     RUN_TEST(test_dma_irq_quiet);

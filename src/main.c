@@ -60,6 +60,7 @@ typedef enum { ARCH_M0PLUS, ARCH_RV32, ARCH_M33 } arch_t;
 #include "fuse_mount.h"
 #include "corepool.h"
 #include "cyw43.h"
+#include "savestate.h"
 #include "vnet.h"
 #include "sdd.h"
 #include "w5500.h"
@@ -434,6 +435,8 @@ int main(int argc, char **argv) {
         fprintf(stderr, "  -wifi                       Enable CYW43 WiFi chip emulation\n");
         fprintf(stderr, "  -wifi-ap SSID[:auth[:ch[:pass]]]  Add a fake AP (auth 0=open,3=WPA2)\n");
         fprintf(stderr, "  -bond-file <path>             Persistent SMP bond store (or PICOEMU_BONDS env)\n");
+        fprintf(stderr, "  -load-state <path>            Restore save-state at boot (after firmware load)\n");
+        fprintf(stderr, "  -save-state <path>            Write save-state at exit                   \n");
         fprintf(stderr, "  -tap <ifname>               Bridge WiFi to TAP interface (implies -wifi, sudo)\n");
         fprintf(stderr, "  -nodhcp                     Bridge DHCP/DNS to vnet/TAP (gateway provides them)\n");
         fprintf(stderr, "  -mac AA:BB:CC:DD:EE:FF      Override CYW43 MAC (implies -wifi)\n");
@@ -497,6 +500,8 @@ int main(int argc, char **argv) {
     int gdb_port = GDB_DEFAULT_PORT;
     int no_boot2 = 0;
     char *flash_path = NULL;
+    const char *load_state_path = NULL;
+    const char *save_state_path = NULL;
     char *mount_path = NULL;
     uint32_t mount_offset = 0x100000; /* Default: CircuitPython 1MB offset */
     int mount_offset_set = 0;
@@ -601,6 +606,8 @@ int main(int argc, char **argv) {
             no_boot2 = 1;
         } else if (strcmp(argv[i], "-debug-mem") == 0) {
             mem_debug_unmapped = 1;
+        } else if (strcmp(argv[i], "-busfaults") == 0) {
+            mem_busfault_enable = 1;
         } else if (strcmp(argv[i], "-flash") == 0) {
             if (i + 1 < argc) {
                 flash_path = argv[++i];
@@ -690,6 +697,10 @@ int main(int argc, char **argv) {
             }
         } else if (strcmp(argv[i], "-wifi") == 0) {
             cyw43.enabled = 1;
+        } else if (strcmp(argv[i], "-load-state") == 0) {
+            if (i + 1 < argc) load_state_path = argv[++i];
+        } else if (strcmp(argv[i], "-save-state") == 0) {
+            if (i + 1 < argc) save_state_path = argv[++i];
         } else if (strcmp(argv[i], "-bond-file") == 0) {
             if (i + 1 < argc)
                 bt_bond_set_file(argv[++i]);  /* persistent SMP bonds */
@@ -1117,6 +1128,13 @@ skip_fuse:
 
     fprintf(stderr,"[Init] Initializing dual-core RP2040 emulator...\n");
     dual_core_init();
+
+    if (load_state_path) {
+        if (savestate_load_file(load_state_path))
+            fprintf(stderr, "[Init] Save-state loaded: %s\n", load_state_path);
+        else
+            fprintf(stderr, "[Init] WARNING: save-state load failed: %s\n", load_state_path);
+    }
 
     /* JIT basic block compilation */
     if (jit_mode) {
@@ -1825,6 +1843,12 @@ skip_fuse:
 
     fprintf(stderr,"\n");
     fprintf(stderr,"═══════════════════════════════════════════════════════════\n");
+    if (save_state_path) {
+        if (savestate_save_file(save_state_path))
+            fprintf(stderr, "[Init] Save-state written: %s\n", save_state_path);
+        else
+            fprintf(stderr, "[Init] WARNING: save-state write failed: %s\n", save_state_path);
+    }
     fprintf(stderr,"Execution Complete\n");
     fprintf(stderr,"═══════════════════════════════════════════════════════════\n\n");
 

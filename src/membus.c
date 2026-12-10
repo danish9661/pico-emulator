@@ -42,10 +42,30 @@ static uint32_t xip_stream_addr = 0;
 static uint32_t xip_stream_ctr = 0;
 
 /* XIP SRAM: 16KB cache memory usable as SRAM */
-static uint8_t xip_sram[XIP_SRAM_SIZE];
+uint8_t xip_sram[XIP_SRAM_SIZE];
+uint8_t *membus_xip_sram(void) { return xip_sram; }
 
 /* Debug logging for unmapped peripheral accesses */
 int mem_debug_unmapped = 0;  /* Set via -debug-mem flag */
+/* Optional bus-fault raising on unmapped accesses (default off:
+ * hardware faults, but many guests probe windows; enable with
+ * -busfaults / PICOEMU_BUSFAULTS=1 for debugging). */
+int mem_busfault_enable = 0;
+static void mem_raise_busfault(uint32_t addr, int is_write) {
+    (void)is_write;
+    if (!mem_busfault_enable) return;
+    {
+        nvic_state_t *ns = &nvic_states[get_active_core()];
+        /* BFARVALID (bit15 of BusFault substatus in CFSR[15:8]) + STKERR/PRECISERR bits */
+        ns->cfsr |= (1u << 15) | (1u << 9); /* BFARVALID | PRECISERR */
+        ns->mmfar = addr;                  /* shared BFAR/MMFAR slot */
+        ns->shcsr |= (1u << 17);           /* BUSFAULTENA pending bit slot */
+    }
+    if (membus_rp2350_mode)
+        nvic_raise_fault(EXC_BUSFAULT, (1u << 15) | (1u << 9));
+    else
+        cpu_exception_entry(EXC_HARDFAULT);
+}
 
 /* RP2350 mode: when set, SYSINFO returns RP2350 chip ID and
  * RP2350-specific peripherals are routed through rp2350_periph.
@@ -1522,6 +1542,8 @@ void mem_write32(uint32_t addr, uint32_t val) {
         return;
     }
     if (trng_match(addr)) { trng_write(addr & 0xFFF, val); return; }
+    if (otp_match(addr)) { otp_write(addr & 0xFFF, val); return; }
+    if (stubwin_match(addr)) { stubwin_write(addr, val); return; }
     if (ticks_match(addr)) { ticks_write(addr & 0xFFF, val); return; }
 
     /* RP2350 M33 mode: route RP2350-specific peripherals */
@@ -1543,6 +1565,7 @@ void mem_write32(uint32_t addr, uint32_t val) {
     if (addr >= 0x40000000 && addr < 0x50000000) {
         if (mem_debug_unmapped)
             fprintf(stderr, "[MEM] unmapped write32: 0x%08X = 0x%08X\n", addr, val);
+        mem_raise_busfault(addr, 1);
         return;
     }
     if (addr >= SIO_BASE && addr < SIO_BASE + 0x1000) {
@@ -1553,6 +1576,7 @@ void mem_write32(uint32_t addr, uint32_t val) {
 
     if (mem_debug_unmapped)
         fprintf(stderr, "[MEM] unmapped write32: 0x%08X = 0x%08X\n", addr, val);
+    mem_raise_busfault(addr, 1);
 }
 
 void mem_write16(uint32_t addr, uint16_t val) {
@@ -1832,6 +1856,7 @@ uint32_t mem_read32(uint32_t addr) {
         uint32_t offset = addr - FLASH_BASE;
         uint32_t val;
         memcpy(&val, &cpu.flash[offset], 4);
+        timing_advance_cycles(2); /* XIP cache-miss class latency */
         return val;
     }
     if (addr >= XIP_NOALLOC_BASE && addr < XIP_NOALLOC_BASE + FLASH_SIZE) {
@@ -2036,6 +2061,7 @@ uint32_t mem_read32(uint32_t addr) {
     if (trng_match(addr)) return trng_read(addr & 0xFFF);
     if (sha256_match(addr)) return sha256_read(addr & 0xFFF);
     if (otp_match(addr)) return otp_read(addr & 0xFFF);
+    if (stubwin_match(addr)) return stubwin_read(addr);
     if (hstx_match(addr)) {
         uint32_t base = addr & ~0x3000u;
         if (base >= HSTX_FIFO_BASE && base < HSTX_FIFO_BASE + HSTX_FIFO_SIZE)
@@ -2053,11 +2079,13 @@ uint32_t mem_read32(uint32_t addr) {
     if (addr >= 0x40000000 && addr < 0x50000000) {
         if (mem_debug_unmapped)
             fprintf(stderr, "[MEM] unmapped read32: 0x%08X\n", addr);
+        mem_raise_busfault(addr, 0);
         return 0;
     }
 
     if (mem_debug_unmapped)
         fprintf(stderr, "[MEM] unmapped read32: 0x%08X\n", addr);
+    mem_raise_busfault(addr, 0);
     return 0;
 }
 
