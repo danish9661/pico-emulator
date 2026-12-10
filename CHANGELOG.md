@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+### Added - generic USB host emulation (class pumps)
+
+The emulator-as-host backend is now device-agnostic: the guest
+config descriptor is parsed into an endpoint registry and
+endpoints are serviced generically by interface class (CDC data
+keeps the stdio bridge). New: HID boot keyboard reports from
+scripted keystrokes (`-usb-keys "text"`, press/release reports,
+GET/SET_PROTOCOL/IDLE class requests) and MSC Bulk-Only
+Transport against a host file (`-usb-msc <file>`: INQUIRY,
+READ CAPACITY, READ(10)/WRITE(10), CBW/CSW with tag echo).
+Vendor/other classes get opaque loopback queues. Guest USB
+host stacks (TinyUSB host) now enumerate and transfer against
+any of these device personalities. Verified:
+`test_usbhost_registry_and_hid`, `test_usbhost_msc_bot`.
+
 ### Added - TICKS counters, DMA sniffer CRC, OTP storage, stub windows
 
 - TICKS (RP2350): eight 1MHz generators now actually count from

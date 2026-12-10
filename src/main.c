@@ -61,6 +61,7 @@ typedef enum { ARCH_M0PLUS, ARCH_RV32, ARCH_M33 } arch_t;
 #include "corepool.h"
 #include "cyw43.h"
 #include "savestate.h"
+#include "usbdev.h"
 #include "vnet.h"
 #include "sdd.h"
 #include "w5500.h"
@@ -439,6 +440,8 @@ int main(int argc, char **argv) {
         fprintf(stderr, "  -save-state <path>            Write save-state at exit                   \n");
         fprintf(stderr, "  -raw <path> <addr>            Load raw binary at addr (RV32 Linux Image)\n");
         fprintf(stderr, "  -dtb <path>                   Load DTB at 0x20080000, hand off in a1      \n");
+        fprintf(stderr, "  -usb-keys <text>              HID keyboard keystrokes to guest device  \n");
+        fprintf(stderr, "  -usb-msc <file>               MSC bulk device backed by host file      \n");
         fprintf(stderr, "  -tap <ifname>               Bridge WiFi to TAP interface (implies -wifi, sudo)\n");
         fprintf(stderr, "  -nodhcp                     Bridge DHCP/DNS to vnet/TAP (gateway provides them)\n");
         fprintf(stderr, "  -mac AA:BB:CC:DD:EE:FF      Override CYW43 MAC (implies -wifi)\n");
@@ -709,6 +712,11 @@ int main(int argc, char **argv) {
             }
         } else if (strcmp(argv[i], "-dtb") == 0) {
             if (i + 1 < argc) dtb_path = argv[++i];
+        } else if (strcmp(argv[i], "-usb-keys") == 0) {
+            if (i + 1 < argc) usbhost_set_keys(argv[++i]);
+        } else if (strcmp(argv[i], "-usb-msc") == 0) {
+            if (i + 1 < argc && !usbhost_open_msc(argv[++i]))
+                fprintf(stderr, "[USB] WARNING: -usb-msc file open failed\n");
         } else if (strcmp(argv[i], "-load-state") == 0) {
             if (i + 1 < argc) load_state_path = argv[++i];
         } else if (strcmp(argv[i], "-save-state") == 0) {

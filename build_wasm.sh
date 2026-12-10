@@ -36,7 +36,7 @@ SOURCES=(
   src/cpu.c src/instructions.c src/thumb32.c src/membus.c
   src/uf2.c src/elf.c src/gpio.c src/timer.c src/uart.c
   src/spi.c src/i2c.c src/pwm.c src/adc.c src/dma.c
-  src/pio.c src/nvic.c src/clocks.c src/usb.c src/rtc.c
+  src/pio.c src/nvic.c src/clocks.c src/usb.c src/usbdev.c src/savestate.c src/rtc.c
   src/rom.c src/gdb.c src/storage.c src/sdcard.c src/emmc.c
   src/fatfs.c src/w5500.c src/w6300.c src/enc28j60.c src/bme280.c src/cyw43.c
   src/devtools.c src/vnet.c src/sdd.c src/sdd_thermo.c src/sdd_eeprom.c

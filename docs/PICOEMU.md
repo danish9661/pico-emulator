@@ -186,7 +186,7 @@ Devtools panel drives them.
 ## 6. Building from source
 
 Native: `cmake -S . -B build && cmake --build build -j && ctest
---test-dir build` (537 tests). WASM: `./build_wasm.sh` (needs emsdk;
+--test-dir build` (539 tests). WASM: `./build_wasm.sh` (needs emsdk;
 output to `web/picoemu.wasm.*`). Publish flow: manual
 `.github/workflows/publish.yml` (branch + version + description →
 npmjs `pico-emu` + GPR `@danish9661/pico-emu`).

@@ -19,6 +19,7 @@
 #include "usb.h"
 #include "nvic.h"
 #include "devtools.h"
+#include "usbdev.h"
 
 usb_state_t usb_state;
 int usb_cdc_stdout_enabled = 0;
@@ -416,6 +417,7 @@ static void usb_enum_step(void) {
         if (usb_state.ctrl_state == USB_CTRL_DONE) {
             /* Parse CDC endpoints now: string requests below will clobber EP0 buf */
             usb_parse_config_desc();
+            usbhost_parse_config(usb_state.in_accum, usb_state.in_accum_len);
             if (usb_state.cdc_in_ep == 0) usb_state.cdc_in_ep = 2;
             if (usb_state.cdc_out_ep == 0) usb_state.cdc_out_ep = 2;
             usb_state.ctrl_state = USB_CTRL_IDLE;
@@ -473,6 +475,10 @@ static void usb_enum_step(void) {
     case USB_ENUM_SET_INTERFACE:
         if (usb_state.ctrl_state == USB_CTRL_DONE) {
             usb_state.ctrl_state = USB_CTRL_IDLE;
+            if (usbhost_post_config_setup()) {
+                usb_state.enum_state = USB_ENUM_ACTIVE;
+                break;
+            }
             /* SET_LINE_CODING: 115200 baud, 8N1 */
             usb_state.out_data[0] = 0x00; usb_state.out_data[1] = 0xC2;
             usb_state.out_data[2] = 0x01; usb_state.out_data[3] = 0x00; /* 115200 LE */
@@ -673,6 +679,58 @@ static void usb_cdc_rx_drain(void) {
  * USB Step (called from main loop)
  * ======================================================================== */
 
+/* Generic endpoint pump: for each registered non-CDC endpoint,
+ * complete armed buffers from the class backend queues. CDC bulk is
+ * handled by usb_handle_cdc/usb_cdc_rx_drain above. EPn buffer addr
+ * comes from EP_CTRL (dpram offset, 64B aligned), LEN from BUF_CTRL. */
+static void usbhost_pump(void) {
+    for (int i = 0; i < usbhost_ep_count_get(); i++) {
+        int epnum, is_in, xfer, cls;
+        if (!usbhost_ep(i, &epnum, &is_in, &xfer, &cls)) continue;
+        if (epnum == 0) continue;
+        if (cls == 0x0A) continue; /* CDC data: stdio bridge owns it */
+        uint32_t bc_off = USB_DPRAM_BUF_CTRL + epnum * 8 + (is_in ? 0 : 4);
+        uint32_t bc = dpram_read32(bc_off);
+        if (is_in) {
+            if (!(bc & USB_BUF_CTRL_AVAILABLE)) continue;
+            uint32_t ec_off = USB_DPRAM_EP_CTRL + (epnum - 1) * 8;
+            uint32_t buf_addr = dpram_read32(ec_off) & 0xFFC0;
+            if (!buf_addr || buf_addr >= USBCTRL_DPRAM_SIZE) continue;
+            int cap = usb_state.dpram[buf_addr] ? 64 : 64;
+            cap = (int)(bc & USB_BUF_CTRL_LEN_MASK);
+            if (cap <= 0) cap = 64;
+            if (buf_addr + (uint32_t)cap > USBCTRL_DPRAM_SIZE)
+                cap = (int)(USBCTRL_DPRAM_SIZE - buf_addr);
+            int n = usbhost_ep_in(epnum, cls, &usb_state.dpram[buf_addr], cap);
+            if (n > 0) {
+                /* Complete like HW: clear AVAIL/FULL, LEN = xferred */
+                bc = (bc & ~(USB_BUF_CTRL_AVAILABLE | USB_BUF_CTRL_FULL |
+                             USB_BUF_CTRL_LEN_MASK)) |
+                     ((uint32_t)n & USB_BUF_CTRL_LEN_MASK);
+                dpram_write32(bc_off, bc);
+                usb_state.buff_status |= (1u << (epnum * 2));
+                usb_fire_irq();
+            }
+            /* n==0: leave armed (NAK); backend may produce data later */
+        } else {
+            if (!(bc & USB_BUF_CTRL_AVAILABLE) || (bc & USB_BUF_CTRL_FULL)) continue;
+            uint32_t ec_off = USB_DPRAM_EP_CTRL + (epnum - 1) * 8 + 4;
+            uint32_t buf_addr = dpram_read32(ec_off) & 0xFFC0;
+            if (!buf_addr || buf_addr >= USBCTRL_DPRAM_SIZE) continue;
+            int len = (int)(bc & USB_BUF_CTRL_LEN_MASK);
+            if (len <= 0) len = 64;
+            if (buf_addr + (uint32_t)len > USBCTRL_DPRAM_SIZE)
+                len = (int)(USBCTRL_DPRAM_SIZE - buf_addr);
+            int n = usbhost_ep_out(epnum, cls, &usb_state.dpram[buf_addr], len);
+            bc = (bc & ~(USB_BUF_CTRL_AVAILABLE | USB_BUF_CTRL_LEN_MASK)) |
+                 USB_BUF_CTRL_FULL | ((uint32_t)n & USB_BUF_CTRL_LEN_MASK);
+            dpram_write32(bc_off, bc);
+            usb_state.buff_status |= (1u << (epnum * 2 + 1));
+            usb_fire_irq();
+        }
+    }
+}
+
 void usb_step(void) {
     /* Only active when controller is enabled */
     if (!(usb_state.main_ctrl & USB_MAIN_CTRL_EN)) {
@@ -696,6 +754,7 @@ void usb_step(void) {
     if (usb_state.enum_state == USB_ENUM_ACTIVE) {
         usb_handle_cdc();
         usb_cdc_rx_drain();
+        usbhost_pump();  /* generic class endpoints (HID/MSC/vendor) */
     }
 
     /* Level-triggered IRQ: real HW keeps the line asserted while any

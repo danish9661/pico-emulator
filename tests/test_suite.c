@@ -6444,6 +6444,97 @@ TEST(test_gatt_indicate_needs_confirm) {
 
 
 
+
+TEST(test_usbhost_registry_and_hid) {
+    /* Registry parse: HID keyboard config (iface class 3, EP 0x81
+     * interrupt IN) registers one endpoint; scripted keys produce
+     * press+release boot reports; class requests answer. */
+    extern void usbhost_parse_config(const uint8_t *buf, int len);
+    extern int usbhost_ep_count_get(void);
+    extern int usbhost_ep(int idx, int *epnum, int *is_in, int *xfer, int *cls);
+    extern int usbhost_has_class(int cls);
+    extern void usbhost_set_keys(const char *text);
+    extern int usbhost_ep_in(int epnum, int iface_class, uint8_t *buf, int cap);
+    extern int usbhost_hid_class_request(uint8_t bmReq, uint8_t bReq, uint16_t wVal,
+                                         uint16_t wIdx, uint16_t wLen, uint8_t *data);
+    static const uint8_t hid_cfg[] = {
+        9,2,34,0,1,1,0,0xA0,50,
+        9,4,0,0,1,3,1,1,0,
+        9,0x21,0x11,0x01,0,1,0x22,65,0,
+        7,5,0x81,3,8,0,10
+    };
+    usbhost_parse_config(hid_cfg, sizeof(hid_cfg));
+    ASSERT_EQ(1, usbhost_ep_count_get(), "one EP registered");
+    ASSERT_TRUE(usbhost_has_class(3), "HID class present");
+    ASSERT_TRUE(!usbhost_has_class(8), "no MSC class");
+    int epnum = -1, is_in = -1, xfer = -1, cls = -1;
+    ASSERT_EQ(1, usbhost_ep(0, &epnum, &is_in, &xfer, &cls), "ep0 info");
+    ASSERT_EQ(1, epnum, "EP1");
+    ASSERT_EQ(1, is_in, "IN direction");
+    ASSERT_EQ(3, xfer, "interrupt xfer");
+    ASSERT_EQ(3, cls, "HID class");
+    /* Keystroke reports: 'a' = usage 4, press then release */
+    usbhost_set_keys("a");
+    uint8_t rep[8];
+    ASSERT_EQ(8, usbhost_ep_in(1, 3, rep, 8), "press report len");
+    ASSERT_EQ(4, rep[2], "press usage 'a'");
+    ASSERT_EQ(8, usbhost_ep_in(1, 3, rep, 8), "release report len");
+    ASSERT_EQ(0, rep[2], "release usage 0");
+    ASSERT_EQ(0, usbhost_ep_in(1, 3, rep, 8), "no more reports");
+    /* Class requests: GET_PROTOCOL boot(0), SET_PROTOCOL report(1) */
+    uint8_t d[8];
+    ASSERT_EQ(1, usbhost_hid_class_request(0xA1, 0x03, 0, 0, 1, d), "GET_PROTOCOL len");
+    ASSERT_EQ(0, d[0], "boot protocol");
+    ASSERT_EQ(0, usbhost_hid_class_request(0x21, 0x0B, 1, 0, 0, d), "SET_PROTOCOL report");
+    ASSERT_EQ(1, usbhost_hid_class_request(0xA1, 0x03, 0, 0, 1, d), "GET_PROTOCOL len2");
+    ASSERT_EQ(1, d[0], "report protocol");
+    PASS();
+}
+TEST(test_usbhost_msc_bot) {
+    /* MSC BOT: CBW(READ CAPACITY) -> data IN -> CSW; CBW(INQUIRY). */
+    extern int usbhost_open_msc(const char *path);
+    extern void usbhost_parse_config(const uint8_t *buf, int len);
+    extern int usbhost_ep_in(int epnum, int iface_class, uint8_t *buf, int cap);
+    extern int usbhost_ep_out(int epnum, int iface_class, const uint8_t *buf, int len);
+    const char *path = "/tmp/opencode/picoemu-test-msc.img";
+    FILE *f = fopen(path, "wb");
+    ASSERT_TRUE(f != NULL, "create msc image");
+    static const uint8_t sector[512];
+    for (int i = 0; i < 16; i++) fwrite(sector, 1, 512, f); /* 16 blocks */
+    fclose(f);
+    ASSERT_EQ(1, usbhost_open_msc(path), "msc open");
+    static const uint8_t msc_cfg[] = {
+        9,2,32,0,1,1,0,0x80,50,
+        9,4,0,0,2,8,6,0x50,0,
+        7,5,0x81,2,64,0,0,
+        7,5,0x01,2,64,0,0
+    };
+    usbhost_parse_config(msc_cfg, sizeof(msc_cfg));
+    /* CBW: READ CAPACITY(10), data-in 8 */
+    uint8_t cbw[31];
+    memset(cbw, 0, sizeof(cbw));
+    memcpy(cbw, "USBC", 4);
+    cbw[4] = 0xAA; /* tag */
+    cbw[8] = 8;    /* xfer len */
+    cbw[12] = 0x80;
+    cbw[14] = 10;
+    cbw[15] = 0x25;
+    ASSERT_EQ(31, usbhost_ep_out(1, 8, cbw, 31), "CBW consumed");
+    uint8_t buf[64];
+    int n = usbhost_ep_in(1, 8, buf, sizeof(buf));
+    ASSERT_EQ(8, n, "capacity data len");
+    ASSERT_EQ(15, buf[3], "last LBA lo = 15 (16 blocks)");
+    ASSERT_EQ(2, buf[5], "block size 512 BE mid byte");
+    ASSERT_EQ(0, buf[7], "block size lo zero");
+    /* next IN is CSW */
+    n = usbhost_ep_in(1, 8, buf, sizeof(buf));
+    ASSERT_EQ(13, n, "CSW len");
+    ASSERT_TRUE(!memcmp(buf, "USBC", 4), "CSW signature");
+    ASSERT_EQ(0xAA, buf[4], "CSW tag echo");
+    ASSERT_EQ(0, buf[12], "CSW status ok");
+    remove(path);
+    PASS();
+}
 TEST(test_savestate_roundtrip) {
     /* Save machine state, clobber it, restore, verify registers,
      * RAM, timer and DMA state all come back (deterministic replay
@@ -11838,6 +11929,8 @@ int main(void) {
     RUN_TEST(test_otp_and_stubwin);
     RUN_TEST(test_busfault_optin);
     RUN_TEST(test_savestate_roundtrip);
+    RUN_TEST(test_usbhost_registry_and_hid);
+    RUN_TEST(test_usbhost_msc_bot);
     RUN_TEST(test_dma_no_incr_write);
     RUN_TEST(test_dma_interrupt_on_completion);
     RUN_TEST(test_dma_irq_quiet);
