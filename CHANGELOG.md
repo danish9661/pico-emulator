@@ -25,7 +25,15 @@
   code (littleos) where blocks average ~3 insns. RV32 wasm path
   batches PIO/USB/UART (64), CLINT tick/check (16) and board
   polls (4096): littleos_riscv 0.24x -> 0.47x realtime,
-  hello_rv32 0.26x -> 0.59x at 1x. Board matrix (1x): M0+
+  hello_rv32 0.26x -> 0.59x at 1x. RV32 block runner
+  (`rv_run_block`: fused addi/branch countdowns, inline fast
+  path for hot compressed/OP-IMM/OP/BRANCH/LOAD/STORE/JAL ops
+  with direct SRAM fetch, SRAM fast paths in access wrappers,
+  WFI fast-forward in the wasm loop) lifts native RV32
+  ~38 -> ~100 MIPS and wasm hello_rv32 to 0.80x; littleos_riscv
+  (CSR/timer-heavy, mostly fallback decode) sits ~0.5x at 1x/2x
+  throttle pending a predecoded-dispatch refactor.
+  Board matrix (1x): M0+
   littleos 1.19x, M33 littleos 0.92x, MicroPython 1.01x,
   hello_usb 1.19x; SPI-polling eth guests stay interpreter-bound
   at 0.3-0.6x (same ratio natively).
