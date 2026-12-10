@@ -15,6 +15,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 #include <math.h>
 #include "rp2350_rv/rv_cpu.h"
 #include "rp2350_rv/rv_membus.h"
@@ -27,13 +28,32 @@
  * fall back to RP2040 global membus otherwise.
  * ======================================================================== */
 
+/* Fast paths: direct SRAM/flash array access for the common regions
+ * (the full membus chain is the per-access cost driver in the RV
+ * interpreter). SRAM window 0x20000000..+520K; flash via XIP offset
+ * helper is *not* inlined here (alias translation), so flash reads
+ * still route through rv_mem_*. */
+#define RV_SRAM_FAST_BASE 0x20000000u
+static inline int rv_sram_fast(rv_cpu_state_t *cpu, uint32_t addr) {
+    return cpu->bus && addr >= RV_SRAM_FAST_BASE &&
+           addr < RV_SRAM_FAST_BASE + RV_SRAM_SIZE;
+}
 static inline uint32_t rv_read32(rv_cpu_state_t *cpu, uint32_t addr) {
+    if (rv_sram_fast(cpu, addr)) {
+        uint32_t v;
+        memcpy(&v, &((rv_membus_state_t *)cpu->bus)->sram[addr - RV_SRAM_FAST_BASE], 4);
+        return v;
+    }
     if (cpu->bus)
         return rv_mem_read32((rv_membus_state_t *)cpu->bus, addr);
     return mem_read32(addr);
 }
 
 static inline void rv_write32(rv_cpu_state_t *cpu, uint32_t addr, uint32_t val) {
+    if (rv_sram_fast(cpu, addr)) {
+        memcpy(&((rv_membus_state_t *)cpu->bus)->sram[addr - RV_SRAM_FAST_BASE], &val, 4);
+        return;
+    }
     if (cpu->bus)
         rv_mem_write32((rv_membus_state_t *)cpu->bus, addr, val);
     else
@@ -41,12 +61,21 @@ static inline void rv_write32(rv_cpu_state_t *cpu, uint32_t addr, uint32_t val) 
 }
 
 static inline uint16_t rv_read16(rv_cpu_state_t *cpu, uint32_t addr) {
+    if (rv_sram_fast(cpu, addr)) {
+        uint16_t v;
+        memcpy(&v, &((rv_membus_state_t *)cpu->bus)->sram[addr - RV_SRAM_FAST_BASE], 2);
+        return v;
+    }
     if (cpu->bus)
         return rv_mem_read16((rv_membus_state_t *)cpu->bus, addr);
     return mem_read16(addr);
 }
 
 static inline void rv_write16(rv_cpu_state_t *cpu, uint32_t addr, uint16_t val) {
+    if (rv_sram_fast(cpu, addr)) {
+        memcpy(&((rv_membus_state_t *)cpu->bus)->sram[addr - RV_SRAM_FAST_BASE], &val, 2);
+        return;
+    }
     if (cpu->bus)
         rv_mem_write16((rv_membus_state_t *)cpu->bus, addr, val);
     else
@@ -54,12 +83,18 @@ static inline void rv_write16(rv_cpu_state_t *cpu, uint32_t addr, uint16_t val) 
 }
 
 static inline uint8_t rv_read8(rv_cpu_state_t *cpu, uint32_t addr) {
+    if (rv_sram_fast(cpu, addr))
+        return ((rv_membus_state_t *)cpu->bus)->sram[addr - RV_SRAM_FAST_BASE];
     if (cpu->bus)
         return rv_mem_read8((rv_membus_state_t *)cpu->bus, addr);
     return mem_read8(addr);
 }
 
 static inline void rv_write8(rv_cpu_state_t *cpu, uint32_t addr, uint8_t val) {
+    if (rv_sram_fast(cpu, addr)) {
+        ((rv_membus_state_t *)cpu->bus)->sram[addr - RV_SRAM_FAST_BASE] = val;
+        return;
+    }
     if (cpu->bus)
         rv_mem_write8((rv_membus_state_t *)cpu->bus, addr, val);
     else
@@ -1608,4 +1643,337 @@ illegal:
     }
     rv_trap_enter(cpu, MCAUSE_ILLEGAL_INSTR, instr);
     return 0;
+}
+
+/* ========================================================================
+ * Block runner + fused countdown (RV32 analogue of the ARM JIT's
+ * fused counted-loop fast path). rv_run_block executes up to
+ * `budget` instructions in one call, exiting early on trap entry
+ * (pc changed into trap vector / in_trap), WFI, halt, or budget
+ * exhaustion. The canonical spin shape
+ *   addi rd, rs1, -1 ; bnez rs1, top        (32-bit pair, or
+ *   c.addi rd',-1   ; c.bnez rd', top       compressed pair)
+ * is fused into a single C loop: register committed once at exit,
+ * counters charged 2/iteration. Interrupts are checked by callers
+ * between blocks (CLINT check cadence already batched), so fusion
+ * stays within interrupt latency of one block.
+ * Returns instructions executed. */
+int rv_run_block(rv_cpu_state_t *cpu, int budget) {
+    int n = 0;
+    while (n < budget) {
+        if (cpu->is_halted || cpu->is_wfi) break;
+        uint32_t pc = cpu->pc;
+        /* Fused countdown peek (icache-resident code only, so fetch
+         * is a direct array read with no bus traffic). */
+        rv_icache_t *ic = (rv_icache_t *)cpu->icache;
+        if (ic) {
+            uint32_t i0, i1; uint8_t s0, s1;
+            if (rv_icache_lookup(ic, pc, &i0, &s0)) {
+                /* 32-bit pair: ADDI rd,rs1,#imm ; Bcond rs1,rs2,pc.
+                 * General fused loop: shadow steps by imm until the
+                 * branch condition goes false (count-up or down). */
+                if (s0 == 4 && (i0 & 0x7F) == 0x13 && RV_FUNCT3(i0) == 0 &&
+                    rv_icache_lookup(ic, pc + 4, &i1, &s1) && s1 == 4 &&
+                    (i1 & 0x7F) == 0x63 &&
+                    (uint32_t)((int32_t)(pc + 4) + rv_imm_b(i1)) == pc) {
+                    int rs1 = RV_RS1(i0), rd = RV_RD(i0);
+                    int brs1 = RV_RS1(i1), brs2 = RV_RS2(i1);
+                    uint32_t bf3 = RV_FUNCT3(i1);
+                    int32_t step = rv_imm_i(i0);
+                    /* branch compares the *updated* rd (rs1) when it
+                     * reads the same register addi wrote */
+                    int cmp_is_shadow = (brs1 == rd);
+                    uint32_t shadow = cpu->x[rs1];
+                    uint32_t other = cmp_is_shadow ? 0 : cpu->x[brs2];
+                    uint32_t iters = 0;
+                    int exited = 0;
+                    while (n < budget) {
+                        shadow += (uint32_t)step;
+                        iters++; n += 2;
+                        int taken;
+                        uint32_t a = (brs1 == rd) ? shadow : cpu->x[brs1];
+                        uint32_t b = (brs2 == rd) ? shadow : cpu->x[brs2];
+                        (void)cmp_is_shadow; (void)other;
+                        switch (bf3) {
+                        case 0: taken = (a == b); break;
+                        case 1: taken = (a != b); break;
+                        case 4: taken = ((int32_t)a < (int32_t)b); break;
+                        case 5: taken = ((int32_t)a >= (int32_t)b); break;
+                        case 6: taken = (a < b); break;
+                        case 7: taken = (a >= b); break;
+                        default: taken = 0; break;
+                        }
+                        if (!taken) { exited = 1; break; }
+                        if (iters > 0xFFFFFFu) break;
+                    }
+                    if (rd != 0) cpu->x[rd] = shadow;
+                    if (rs1 != rd && cmp_is_shadow) cpu->x[rs1] = cpu->x[rs1];
+                    cpu->x[0] = 0;
+                    cpu->pc = pc + 8;
+                    cpu->step_count += iters * 2;
+                    cpu->instret_count += iters * 2;
+                    cpu->cycle_count += iters * 3;
+                    if (exited) return n;
+                    continue;
+                }
+                /* Compressed pair: C.ADDI rd',#imm6 ; C.BEQZ/BNEZ rd',top.
+                 * C.ADDI rd!=rs1' form is handled naturally: shadow is
+                 * rs1's value stepped by imm, written to rd at exit. */
+                if (s0 == 2 && (i0 & 3) == 1 && ((i0 >> 13) & 7) == 0 &&
+                    rv_icache_lookup(ic, pc + 2, &i1, &s1) && s1 == 2 &&
+                    (i1 & 3) == 1 && (((i1 >> 13) & 7) == 6 || ((i1 >> 13) & 7) == 7)) {
+                    int32_t cimm = (int32_t)(((i0 >> 2) & 0x1F) | (((i0 >> 12) & 1) ? ~0x1Fu : 0));
+                    int rdp = 8 + ((i0 >> 7) & 7);
+                    int rs1p = 8 + ((i1 >> 7) & 7);
+                    int is_bnez = (((i1 >> 13) & 7) == 7);
+                    int32_t off = (int32_t)(((i1 >> 2) & 0x3) | (((i1 >> 5) & 0x1) << 2) |
+                                  (((i1 >> 10) & 0x7) << 3) | (((i1 >> 12) & 1) << 6) |
+                                  (((i1 >> 3) & 0x1) << 7) | (((i1 >> 11) & 1) << 8));
+                    if (off & (1 << 8)) off -= (1 << 9);
+                    if (rs1p == rdp && (int32_t)(pc + 4 + off) == (int32_t)pc) {
+                        uint32_t v = cpu->x[rdp];
+                        uint32_t iters = 0;
+                        int exited = 0;
+                        while (n < budget) {
+                            v += (uint32_t)cimm;
+                            iters++; n += 2;
+                            int taken = is_bnez ? (v != 0) : (v == 0);
+                            if (!taken) { exited = 1; break; }
+                            if (iters > 0xFFFFFFu) break;
+                        }
+                        cpu->x[rdp] = v;
+                        cpu->x[0] = 0;
+                        cpu->pc = pc + 4;
+                        cpu->step_count += iters * 2;
+                        cpu->instret_count += iters * 2;
+                        cpu->cycle_count += iters * 3;
+                        if (exited) return n;
+                        continue;
+                    }
+                }
+            }
+        }
+        /* Inline fast path for hot instructions (icache-resident,
+         * plus direct SRAM fetch for RAM-resident code which the
+         * icache never holds — littleos relocates to RAM).
+         * Mirrors rv_cpu_step semantics for the covered subset;
+         * anything else falls through to rv_cpu_step below. */
+        int fast_done = 0;
+        int have_ins = 0;
+        uint32_t ins = 0; uint8_t isz = 0;
+        if (ic && rv_icache_lookup(ic, pc, &ins, &isz)) have_ins = 1;
+        else if (cpu->bus && pc >= RV_SRAM_FAST_BASE &&
+                 pc + 4 <= RV_SRAM_FAST_BASE + RV_SRAM_SIZE) {
+            rv_membus_state_t *bus = (rv_membus_state_t *)cpu->bus;
+            uint16_t lo16;
+            memcpy(&lo16, &bus->sram[pc - RV_SRAM_FAST_BASE], 2);
+            if ((lo16 & 3) == 3) {
+                memcpy(&ins, &bus->sram[pc - RV_SRAM_FAST_BASE], 4);
+                isz = 4;
+            } else {
+                ins = lo16; isz = 2;
+            }
+            have_ins = 1;
+        }
+        if (have_ins) {
+                if (isz == 2) {
+                    uint16_t ci = (uint16_t)ins;
+                    uint32_t quad = ci & 3, f3c = (ci >> 13) & 7;
+                    int32_t off;
+                    if (ci == 0x0001) { /* C.NOP */ fast_done = 1; cpu->pc = pc + 2; }
+                    else if (quad == 1 && f3c == 0) { /* C.ADDI/NOP */
+                        uint32_t rd = (ci >> 7) & 0x1F;
+                        int32_t imm = (int32_t)(((ci >> 7) & 0x20) | ((ci >> 2) & 0x1F));
+                        if (imm & 0x20) imm |= (int32_t)0xFFFFFFC0;
+                        if (rd) cpu->x[rd] += (uint32_t)imm;
+                        fast_done = 1; cpu->pc = pc + 2;
+                    } else if (quad == 1 && f3c == 2) { /* C.LI */
+                        uint32_t rd = (ci >> 7) & 0x1F;
+                        int32_t imm = (int32_t)(((ci >> 7) & 0x20) | ((ci >> 2) & 0x1F));
+                        if (imm & 0x20) imm |= (int32_t)0xFFFFFFC0;
+                        if (rd) cpu->x[rd] = (uint32_t)imm;
+                        fast_done = 1; cpu->pc = pc + 2;
+                    } else if (quad == 1 && f3c == 4) { /* C.SRLI/SRAI/ANDI/SUB/XOR/OR/AND */
+                        uint32_t funct2 = (ci >> 10) & 3;
+                        uint32_t rp = 8 + ((ci >> 7) & 7);
+                        if (funct2 == 0) {
+                            uint32_t sh = (((ci >> 7) & 0x20) | ((ci >> 2) & 0x1F)) & 0x1F;
+                            cpu->x[rp] >>= sh; fast_done = 1; cpu->pc = pc + 2;
+                        } else if (funct2 == 1) {
+                            uint32_t sh = (((ci >> 7) & 0x20) | ((ci >> 2) & 0x1F)) & 0x1F;
+                            cpu->x[rp] = (uint32_t)((int32_t)cpu->x[rp] >> sh);
+                            fast_done = 1; cpu->pc = pc + 2;
+                        } else if (funct2 == 2) {
+                            int32_t imm = (int32_t)(((ci >> 7) & 0x20) | ((ci >> 2) & 0x1F));
+                            if (imm & 0x20) imm |= (int32_t)0xFFFFFFC0;
+                            cpu->x[rp] &= (uint32_t)imm;
+                            fast_done = 1; cpu->pc = pc + 2;
+                        } else if (((ci >> 12) & 1) == 0) {
+                            uint32_t rs2 = 8 + ((ci >> 2) & 7);
+                            uint32_t fb = (ci >> 5) & 3;
+                            if (fb == 0) cpu->x[rp] -= cpu->x[rs2];
+                            else if (fb == 1) cpu->x[rp] ^= cpu->x[rs2];
+                            else if (fb == 2) cpu->x[rp] |= cpu->x[rs2];
+                            else cpu->x[rp] &= cpu->x[rs2];
+                            fast_done = 1; cpu->pc = pc + 2;
+                        }
+                    } else if (quad == 1 && (f3c == 6 || f3c == 7)) { /* C.BEQZ/BNEZ */
+                        off = (int32_t)(((ci >> 4) & 0x100) | ((ci >> 7) & 0x18) |
+                              ((ci << 1) & 0x0C0) | ((ci >> 2) & 0x6) | ((ci << 3) & 0x20));
+                        if (off & 0x100) off |= (int32_t)0xFFFFFE00;
+                        uint32_t v = cpu->x[8 + ((ci >> 7) & 7)];
+                        int taken = (f3c == 6) ? (v == 0) : (v != 0);
+                        cpu->pc = taken ? pc + (uint32_t)off : pc + 2;
+                        fast_done = 1;
+                    } else if (quad == 0 && f3c == 2) { /* C.LW */
+                        uint32_t off = ((ci >> 7) & 0x38) | ((ci >> 4) & 0x4) | ((ci << 1) & 0x40);
+                        uint32_t addr = cpu->x[8 + ((ci >> 7) & 7)] + off;
+                        if (!(addr & 3)) {
+                            if (8 + ((ci >> 2) & 7)) cpu->x[8 + ((ci >> 2) & 7)] = rv_read32(cpu, addr);
+                            fast_done = 1; cpu->pc = pc + 2;
+                        }
+                    } else if (quad == 0 && f3c == 6) { /* C.SW */
+                        uint32_t off = ((ci >> 7) & 0x38) | ((ci >> 4) & 0x4) | ((ci << 1) & 0x40);
+                        uint32_t addr = cpu->x[8 + ((ci >> 7) & 7)] + off;
+                        if (!(addr & 3)) {
+                            rv_write32(cpu, addr, cpu->x[8 + ((ci >> 2) & 7)]);
+                            fast_done = 1; cpu->pc = pc + 2;
+                        }
+                    } else if (quad == 2 && f3c == 2) { /* C.LWSP */
+                        uint32_t rd = (ci >> 7) & 0x1F;
+                        uint32_t off = ((ci >> 7) & 0x20) | ((ci >> 2) & 0x1C) | ((ci << 4) & 0xC0);
+                        uint32_t addr = cpu->x[2] + off;
+                        if (rd && !(addr & 3)) {
+                            cpu->x[rd] = rv_read32(cpu, addr);
+                            fast_done = 1; cpu->pc = pc + 2;
+                        }
+                    } else if (quad == 2 && f3c == 6) { /* C.SWSP */
+                        uint32_t off = ((ci >> 7) & 0x3C) | ((ci >> 1) & 0xC0);
+                        uint32_t addr = cpu->x[2] + off;
+                        if (!(addr & 3)) {
+                            rv_write32(cpu, addr, cpu->x[(ci >> 2) & 0x1F]);
+                            fast_done = 1; cpu->pc = pc + 2;
+                        }
+                    } else if (quad == 2 && f3c == 0) { /* C.SLLI */
+                        uint32_t rd = (ci >> 7) & 0x1F;
+                        uint32_t sh = (((ci >> 7) & 0x20) | ((ci >> 2) & 0x1F)) & 0x1F;
+                        if (rd) cpu->x[rd] <<= sh;
+                        fast_done = 1; cpu->pc = pc + 2;
+                    } else if (quad == 2 && f3c == 4 && ((ci >> 12) & 1) == 0 && ((ci >> 2) & 0x1F) != 0) { /* C.MV */
+                        uint32_t rd = (ci >> 7) & 0x1F;
+                        if (rd) cpu->x[rd] = cpu->x[(ci >> 2) & 0x1F];
+                        fast_done = 1; cpu->pc = pc + 2;
+                    } else if (quad == 2 && f3c == 4 && ((ci >> 12) & 1) == 1 && ((ci >> 2) & 0x1F) != 0) { /* C.ADD */
+                        uint32_t rd = (ci >> 7) & 0x1F;
+                        if (rd) cpu->x[rd] += cpu->x[(ci >> 2) & 0x1F];
+                        fast_done = 1; cpu->pc = pc + 2;
+                    }
+                } else if (isz == 4) {
+                    uint32_t op = ins & 0x7F;
+                    uint32_t rd = (ins >> 7) & 0x1F;
+                    uint32_t f3 = (ins >> 12) & 7;
+                    uint32_t rs1 = (ins >> 15) & 0x1F;
+                    uint32_t rs2 = (ins >> 20) & 0x1F;
+                    uint32_t f7 = (ins >> 25) & 0x7F;
+                    if (op == 0x37) { /* LUI */
+                        if (rd) cpu->x[rd] = ins & 0xFFFFF000u;
+                        fast_done = 1; cpu->pc = pc + 4;
+                    } else if (op == 0x17) { /* AUIPC */
+                        if (rd) cpu->x[rd] = pc + (ins & 0xFFFFF000u);
+                        fast_done = 1; cpu->pc = pc + 4;
+                    } else if (op == 0x13) { /* OP-IMM */
+                        uint32_t src = cpu->x[rs1];
+                        uint32_t res; int ok = 1;
+                        switch (f3) {
+                        case 0: res = src + (uint32_t)rv_imm_i(ins); break;
+                        case 2: res = ((int32_t)src < rv_imm_i(ins)) ? 1 : 0; break;
+                        case 3: res = (src < (uint32_t)rv_imm_i(ins)) ? 1 : 0; break;
+                        case 4: res = src ^ (uint32_t)rv_imm_i(ins); break;
+                        case 6: res = src | (uint32_t)rv_imm_i(ins); break;
+                        case 7: res = src & (uint32_t)rv_imm_i(ins); break;
+                        case 1: ok = (f7 == 0); res = src << (rs2 & 0x1F); break;
+                        case 5: ok = (f7 == 0 || f7 == 0x20);
+                                res = (f7 == 0x20) ? (uint32_t)((int32_t)src >> (rs2 & 0x1F))
+                                                   : (src >> (rs2 & 0x1F)); break;
+                        default: ok = 0; res = 0; break;
+                        }
+                        if (ok) { if (rd) cpu->x[rd] = res; fast_done = 1; cpu->pc = pc + 4; }
+                    } else if (op == 0x33 && (f7 == 0 || f7 == 0x20)) { /* OP */
+                        uint32_t a = cpu->x[rs1], b = cpu->x[rs2], res;
+                        switch (f3) {
+                        case 0: res = (f7 == 0x20) ? a - b : a + b; break;
+                        case 1: res = a << (b & 0x1F); break;
+                        case 2: res = ((int32_t)a < (int32_t)b) ? 1 : 0; break;
+                        case 3: res = (a < b) ? 1 : 0; break;
+                        case 4: res = a ^ b; break;
+                        case 5: res = (f7 == 0x20) ? (uint32_t)((int32_t)a >> (b & 0x1F)) : (a >> (b & 0x1F)); break;
+                        case 6: res = (f7 == 0x20) ? (a | ~b) : (a | b); break;
+                        case 7: res = (f7 == 0x20) ? (a & ~b) : (a & b); break;
+                        default: res = 0; break;
+                        }
+                        if (rd) cpu->x[rd] = res;
+                        fast_done = 1; cpu->pc = pc + 4;
+                    } else if (op == 0x63) { /* BRANCH */
+                        uint32_t a = cpu->x[rs1], b = cpu->x[rs2];
+                        int taken = 0; int ok = 1;
+                        switch (f3) {
+                        case 0: taken = (a == b); break;
+                        case 1: taken = (a != b); break;
+                        case 4: taken = ((int32_t)a < (int32_t)b); break;
+                        case 5: taken = ((int32_t)a >= (int32_t)b); break;
+                        case 6: taken = (a < b); break;
+                        case 7: taken = (a >= b); break;
+                        default: ok = 0; break;
+                        }
+                        if (ok) {
+                            cpu->pc = taken ? pc + (uint32_t)rv_imm_b(ins) : pc + 4;
+                            fast_done = 1;
+                        }
+                    } else if (op == 0x03) { /* LOAD */
+                        uint32_t addr = cpu->x[rs1] + (uint32_t)rv_imm_i(ins);
+                        int ok = 1; uint32_t val = 0;
+                        switch (f3) {
+                        case 0: val = (uint32_t)(int32_t)(int8_t)rv_read8(cpu, addr); break;
+                        case 1: if (addr & 1) ok = 0; else val = (uint32_t)(int32_t)(int16_t)rv_read16(cpu, addr); break;
+                        case 2: if (addr & 3) ok = 0; else val = rv_read32(cpu, addr); break;
+                        case 4: val = rv_read8(cpu, addr); break;
+                        case 5: if (addr & 1) ok = 0; else val = rv_read16(cpu, addr); break;
+                        default: ok = 0; break;
+                        }
+                        if (ok) { if (rd) cpu->x[rd] = val; fast_done = 1; cpu->pc = pc + 4; }
+                    } else if (op == 0x23) { /* STORE */
+                        uint32_t addr = cpu->x[rs1] + (uint32_t)rv_imm_s(ins);
+                        int ok = 1;
+                        if (f3 == 0) rv_write8(cpu, addr, (uint8_t)cpu->x[rs2]);
+                        else if (f3 == 1 && !(addr & 1)) rv_write16(cpu, addr, (uint16_t)cpu->x[rs2]);
+                        else if (f3 == 2 && !(addr & 3)) rv_write32(cpu, addr, cpu->x[rs2]);
+                        else ok = 0;
+                        if (ok) { fast_done = 1; cpu->pc = pc + 4; }
+                    } else if (op == 0x6F) { /* JAL */
+                        int32_t tgt = (int32_t)(pc + rv_imm_j(ins));
+                        if (!(tgt & 1)) {
+                            if (rd) cpu->x[rd] = pc + 4;
+                            cpu->pc = (uint32_t)tgt;
+                            fast_done = 1;
+                        }
+                    } else if (op == 0x67 && f3 == 0) { /* JALR */
+                        uint32_t tgt = (cpu->x[rs1] + (uint32_t)rv_imm_i(ins)) & ~1u;
+                        if (rd) cpu->x[rd] = pc + 4;
+                        cpu->pc = tgt;
+                        fast_done = 1;
+                    }
+                }
+        }
+        if (fast_done) {
+            cpu->x[0] = 0;
+            cpu->step_count++; cpu->cycle_count++; cpu->instret_count++;
+            n++;
+            continue;
+        }
+        int was_in_trap = cpu->in_trap;
+        if (rv_cpu_step(cpu) != 0) break;
+        n++;
+        if (cpu->in_trap != was_in_trap) break; /* trap entered/exited */
+    }
+    return n;
 }

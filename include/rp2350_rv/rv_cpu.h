@@ -174,6 +174,7 @@ void rv_cpu_reset(rv_cpu_state_t *cpu, uint32_t entry_pc);
 
 /* Execute one instruction. Returns 0 on success, -1 on halt. */
 int rv_cpu_step(rv_cpu_state_t *cpu);
+int rv_run_block(rv_cpu_state_t *cpu, int budget);
 
 /* Trap entry/return */
 void rv_trap_enter(rv_cpu_state_t *cpu, uint32_t cause, uint32_t tval);

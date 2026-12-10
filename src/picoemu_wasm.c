@@ -502,23 +502,64 @@ int picoemu_step(int n_instructions) {
             if (rv_cpu_is_halted(&rv_cores[0]))
                 break;
             if (!rv_cores[0].is_wfi) {
+                /* Block runner: up to 1024 insns/call (fused countdowns
+                 * included); rom-intercept checked once at entry. */
                 if (!rv_rom_intercept(&rv_cores[0])) {
-                    rv_cpu_step(&rv_cores[0]);
-                    total++;
+                    int budget = n_instructions - total;
+                    if (budget > 1024) budget = 1024;
+                    if (budget < 1) budget = 1;
+                    int adv = rv_run_block(&rv_cores[0], budget);
+                    total += adv > 0 ? adv : 1;
                 }
             } else {
-                /* WFI: guest makes no progress but host-clocked pumps
-                 * (BLE beacon, periodic RA) must stay alive. Throttled. */
-                static uint32_t wfi_poll_ctr = 0;
-                if ((++wfi_poll_ctr & 0x3FF) == 0) {
+                /* WFI fast-forward (ARM-path parity): jump guest time
+                 * to the next timer deadline instead of spinning.
+                 * Without it, littleos-class guests idle-spin and
+                 * realtime collapses (measured 0.24-0.5x). Skipped
+                 * cycles count against the step budget. */
+                int c1gone = (ncores <= 1 || rv_cores[1].is_halted || rv_cores[1].is_wfi);
+                if (c1gone) {
+                    uint32_t chunk_us = timer_next_wakeup_us();
+                    if (membus_rp2350_mode && membus_rp2350_periph) {
+                        uint32_t t1 = rp2350_timer1_next_wakeup_us(
+                            (rp2350_periph_state_t *)membus_rp2350_periph);
+                        if (t1 < chunk_us) chunk_us = t1;
+                    }
+                    if (chunk_us > 10000) chunk_us = 10000;
+                    if (chunk_us == 0) chunk_us = 1;
+                    uint32_t cpus = timing_config.cycles_per_us ?
+                        timing_config.cycles_per_us : 1;
+                    rv_clint_tick(&rv_bus.clint, chunk_us * cpus);
+                    timer_tick(chunk_us);
+                    rtc_tick(chunk_us);
+                    if (membus_rp2350_mode && membus_rp2350_periph)
+                        rp2350_timer1_tick((rp2350_periph_state_t *)membus_rp2350_periph, chunk_us);
+                    rv_clint_check_interrupts(&rv_bus.clint, &rv_cores[0]);
+                    /* Bounded spurious wakeup (~5ms): SDK WFI loops
+                     * always re-check their condition. */
+                    static uint32_t rv_wfe_acc_us = 0;
+                    rv_wfe_acc_us += chunk_us;
+                    if (rv_wfe_acc_us >= 5000 && rv_cores[0].is_wfi) {
+                        rv_wfe_acc_us = 0;
+                        rv_cores[0].is_wfi = 0;
+                    }
+                    /* host-clocked pumps stay alive while asleep */
                     cyw43_bt_beacon_poll();
                     cyw43_bt_hci_poll();
                     cyw43_ndp_ra_poll();
+                    total += (int)(chunk_us * cpus);
+                } else {
+                    static uint32_t wfi_poll_ctr = 0;
+                    if ((++wfi_poll_ctr & 0x3FF) == 0) {
+                        cyw43_bt_beacon_poll();
+                        cyw43_bt_hci_poll();
+                        cyw43_ndp_ra_poll();
+                    }
                 }
             }
             if (ncores > 1 && !rv_cores[1].is_halted && !rv_cores[1].is_wfi) {
                 if (!rv_rom_intercept(&rv_cores[1]))
-                    rv_cpu_step(&rv_cores[1]);
+                    rv_run_block(&rv_cores[1], 1024);
             }
             /* Advance PIO + USB batched every 64th iteration (ARM-path
              * parity): per-instruction ticks cost ~4x on RV32 guests

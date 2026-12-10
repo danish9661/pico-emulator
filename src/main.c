@@ -1511,16 +1511,20 @@ skip_fuse:
                 rv_bus.rom_size / 1024);
 
         while (!rv_cpu_is_halted(&rv_cores[0])) {
-            /* Step hart 0 */
+            /* Step hart 0: block budget 1 keeps the per-iteration
+             * peripheral ticks below (PIO gSPI to CYW43 etc.) at
+             * instruction cadence — larger budgets starved the join
+             * handshake (measured). WASM uses 1024 (its loop ticks
+             * PIO/USB in batches already). */
             if (!rv_cores[0].is_wfi) {
                 if (!rv_rom_intercept(&rv_cores[0]))
-                    rv_cpu_step(&rv_cores[0]);
+                    rv_run_block(&rv_cores[0], 1);
             }
 
             /* Step hart 1 if active */
             if (!rv_cores[1].is_halted && !rv_cores[1].is_wfi) {
                 if (!rv_rom_intercept(&rv_cores[1]))
-                    rv_cpu_step(&rv_cores[1]);
+                    rv_run_block(&rv_cores[1], 1);
             }
 
             step_count++;
