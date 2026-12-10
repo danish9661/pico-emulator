@@ -178,6 +178,7 @@
       </div>
       <div style="margin-top:8px">
         <label>Cores <select id="cores-select"><option value="1">1</option><option value="2" selected>2</option></select></label>
+        <label style="margin-left:8px">Speed <select id="speed-select"><option value="0.5">0.5×</option><option value="1" selected>1× realtime</option><option value="2">2×</option></select></label>
         <label style="margin-left:8px"><input type="checkbox" id="chk-jit"> JIT</label>
         <label style="margin-left:8px"><input type="checkbox" id="chk-debug"> Debug</label>
       </div>
@@ -335,12 +336,23 @@ import PicoemuModule from './picoemu.wasm.js';
 let mod = null;
 let running = false;
 let rafId = null;
-// Measured 2026-09-13 (Node 22, x86-64, hello_rv32): ~24 MIPS flat for
-// 100k-2.5M chunks; littleOS/wifi ~18-26 MIPS (peripheral-heavy paths
-// cost more per step). 500k steps ~= 21-28ms wall -> fits a 60fps frame
-// with headroom for UART/GPIO/DOM; 2.5M ~= 103-140ms and janks the tab.
-// Full 125MHz realtime would need 125 MIPS, so guests run ~1/6 realtime.
-const CYCLES_PER_FRAME = 500_000;
+// Adaptive frame budget (2026-12-10): the WASM engine now sustains
+// ~150 MIPS (interp) / far more on JIT-friendly loops after the
+// per-chunk bind fix, so 1x realtime at 125MHz (~125 MIPS) is
+// reachable. Budget per frame = clock x speed-multiplier, spent
+// in slices so a slow frame degrades gracefully instead of janking:
+// we step in <=250k slices until the frame's wall budget is used.
+let speedMult = 1;
+let frameBudgetNs = 0; // measured step cost accumulator (ns per 1k steps)
+function frameStepsBudget(elapsedMs) {
+  const mhz = parseInt(($('clock-select') || {}).value || '125', 10) || 125;
+  // guest cycles to advance in this frame at selected speed:
+  // mhz (M cycles/s) * mult * (elapsedMs/1000) * 1e6
+  let want = Math.round(mhz * speedMult * elapsedMs * 1000);
+  if (want < 50000) want = 50000;
+  if (want > 4000000) want = 4000000;
+  return want;
+}
 let lastFrameTime = 0;
 let totalInstructions = 0;
 let mipsWindowSteps = 0;   // steps since last MIPS sample (rate, not average)
@@ -398,8 +410,28 @@ function frame() {
 
   const now = performance.now();
   const elapsed = now - lastFrameTime;
-  if (elapsed > 16) {
-    const steps = mod._picoemu_step(CYCLES_PER_FRAME);
+  if (elapsed > 8) {
+    // Spend this frame's wall budget in slices: each slice is cheap
+    // to abandon if the frame overruns (slow tabs degrade to <1x
+    // instead of dropping frames entirely). Budget is based on
+    // ACTUAL elapsed wall time since the last frame — on a fast
+    // host frames complete in <1ms and the guest must not race
+    // ahead of realtime; on a slow host elapsed grows and the
+    // budget follows (up to the per-frame cap).
+    let want = frameStepsBudget(elapsed);
+    const frameStart = performance.now();
+    const wallBudgetMs = Math.max(4, elapsed * 0.9);
+    let steps = 0;
+    while (want > 0) {
+      const slice = Math.min(want, 250000);
+      const s0 = performance.now();
+      const got = mod._picoemu_step(slice);
+      steps += got;
+      want -= got;
+      if (got <= 0) break;
+      if (performance.now() - frameStart > wallBudgetMs) break;
+      if (performance.now() - s0 > wallBudgetMs) break;
+    }
     totalInstructions += steps;
 
     // pump guest ETH frames -> gateway WebSocket (raw, no prefix)
@@ -538,6 +570,11 @@ $('btn-reset').onclick = () => {
 $('clock-select').onchange = (e) => {
   if (!mod) return;
   mod._picoemu_set_clock(parseInt(e.target.value));
+};
+
+$('speed-select').onchange = (e) => {
+  speedMult = parseFloat(e.target.value) || 1;
+  $('status').textContent = `Speed ${speedMult}x`;
 };
 
 $('btn-clear').onclick = () => { uartText = ''; serialEl.textContent = ''; };
