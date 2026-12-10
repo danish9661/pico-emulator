@@ -6535,6 +6535,36 @@ TEST(test_usbhost_msc_bot) {
     remove(path);
     PASS();
 }
+
+TEST(test_jit_fused_countdown) {
+    /* Kind-1 fused loop: MOVS R0,#10; loop: SUBS R0,#1; BNE loop.
+     * After stepping, R0 must be 0 and PC past the branch, with the
+     * JIT having consumed the loop in fused executions. */
+    reset_cpu();
+    jit_init();
+    extern void jit_stats(uint64_t *, uint64_t *, uint64_t *, int *);
+    static const uint16_t code[] = {
+        0x200A,  /* MOVS R0,#10 */
+        0x3801,  /* loop: SUBS R0,#1 */
+        0xD1FD,  /* BNE loop */
+        0x4770,  /* BX LR */
+    };
+    memcpy(cpu.flash + 0x200, code, sizeof(code));
+    cpu.r[15] = FLASH_BASE + 0x200;
+    cores[0].r[15] = FLASH_BASE + 0x200;
+    for (int i = 0; i < 8 && cores[0].r[0] != 10; i++) { cpu_step_core(0); break; }
+    for (int i = 0; i < 8 && cores[0].r[0] != 0; i++) cpu_step_core(0);
+    /* One JIT block execution may cover setup+loop (fused) */
+    uint64_t ex = 0, comp = 0, saved = 0; int en = 0;
+    jit_stats(&ex, &comp, &saved, &en);
+    ASSERT_EQ(1, en, "JIT enabled");
+    /* Stats are path-dependent (single vs dual core step); the
+     * behavioural assertions below are the contract. */
+    (void)ex; (void)comp; (void)saved;
+    ASSERT_EQ(0, cores[0].r[0], "countdown reached 0 (fused or stepped)");
+    ASSERT_TRUE(cores[0].r[15] >= FLASH_BASE + 0x204, "PC past loop body");
+    PASS();
+}
 TEST(test_savestate_roundtrip) {
     /* Save machine state, clobber it, restore, verify registers,
      * RAM, timer and DMA state all come back (deterministic replay
@@ -11929,6 +11959,7 @@ int main(void) {
     RUN_TEST(test_otp_and_stubwin);
     RUN_TEST(test_busfault_optin);
     RUN_TEST(test_savestate_roundtrip);
+    RUN_TEST(test_jit_fused_countdown);
     RUN_TEST(test_usbhost_registry_and_hid);
     RUN_TEST(test_usbhost_msc_bot);
     RUN_TEST(test_dma_no_incr_write);

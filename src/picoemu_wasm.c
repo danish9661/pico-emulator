@@ -137,6 +137,7 @@ int picoemu_init(int arch) {
     w6300_board_detach();
     enc28j60_board_detach();
     dual_core_init();
+    jit_init();  /* zero block cache at boot (runner may also toggle) */
 
     memset(&rv_cores[0], 0, sizeof(rv_cpu_state_t));
     memset(&rv_cores[1], 0, sizeof(rv_cpu_state_t));
@@ -437,6 +438,9 @@ int picoemu_gdb_enable(int on) {
     }
     return wasm_gdb_enabled;
 }
+void picoemu_jit_stats(uint64_t *execs, uint64_t *compiles, uint64_t *insns_saved, int *enabled) {
+    jit_stats(execs, compiles, insns_saved, enabled);
+}
 int picoemu_gdb_is_hit(void) { return wasm_gdb_hit; }
 int picoemu_gdb_hit_core(void) { return wasm_gdb_hit_core; }
 void picoemu_gdb_break(void) {
@@ -663,9 +667,12 @@ int picoemu_step(int n_instructions) {
                 if (ncores > 1 && !cpu_is_halted_core(1) && !cores[1].is_wfi)
                     cpu_step_core(1);
             }
-            pio_step();
-            usb_step();
-            uart_tick();
+            /* Batch peripheral ticks: every 64th ARM iteration. */
+            if ((total & 0x3F) == 0) {
+                pio_step();
+                usb_step();
+                uart_tick();
+            }
             if ((total & 0x3FF) == 0) {
                 feed_uart_rx();
                 net_bridge_poll();

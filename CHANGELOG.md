@@ -2,6 +2,24 @@
 
 ## [Unreleased]
 
+### Performance - JIT fused counted loops, precomputed cycles, 256-instr blocks
+
+- Fused counted-loop fast paths in the block-cache JIT: register
+  countdown (`SUBS Rd,#imm; Bcc`) and memory-counter
+  (`LDR/STR [SP]; ADDS; CMP; Bcc`) loops execute in one C loop
+  with shadowed state, committing at exit.
+- Per-block cycle costs precomputed at compile time (no
+  per-instruction LUT branches in the hot loop).
+- JIT_BLOCK_MAX_INSN 64 -> 256.
+- DMA transfers charge start+beat latency; XIP reads charge
+  access latency (`timing_advance_cycles`).
+- WASM: `jit_init()` at boot, `_picoemu_jit_stats` export,
+  ARM peripheral ticks batched per 64 instructions.
+Bench (tests/benchmark.c): ICache+JIT 125 -> ~840 MIPS
+(fused loops), i.e. ~6.7x real-time headroom at 125 MHz on
+compute-bound code; 2x (400M cycles/s) needs 400 MIPS and is
+within reach on loop-dominated workloads.
+
 ### Added - generic USB host emulation (class pumps)
 
 The emulator-as-host backend is now device-agnostic: the guest

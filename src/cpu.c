@@ -264,14 +264,24 @@ void icache_invalidate_all(void) {
  * to JIT_BLOCK_MAX_INSN instructions (~32 cycles worst case).
  * ======================================================================== */
 
-#define JIT_BLOCK_MAX_INSN   64
+#define JIT_BLOCK_MAX_INSN   256
 #define JIT_CACHE_BLOCKS     16384
 #define JIT_CACHE_BMASK      (JIT_CACHE_BLOCKS - 1)
 
 typedef struct {
     uint32_t start_pc;                       /* Block start address (tag) */
     uint16_t instrs[JIT_BLOCK_MAX_INSN];     /* Pre-fetched instructions */
-    uint8_t  length;                         /* Number of instructions in block */
+    uint8_t  cycles[JIT_BLOCK_MAX_INSN];     /* Precomputed cycle cost (0 = dynamic, compute at exec) */
+    uint16_t length;                         /* Number of instructions in block */
+    uint16_t fused_kind;                     /* 0 none, 1 = reg countdown loop, 2 = mem counter loop */
+    uint32_t fused_top;                      /* loop top PC */
+    uint32_t fused_exit;                     /* loop exit PC */
+    uint8_t  fused_reg;                      /* countdown register (kind 1) */
+    uint8_t  fused_mem_reg;                  /* loaded/stored reg (kind 2) */
+    uint32_t fused_mem_addr;                 /* counter address (kind 2) */
+    int32_t  fused_step;                     /* per-iteration delta (kind 2) */
+    uint32_t fused_cond;                     /* branch condition code (kind 2) */
+    uint32_t fused_cycles;                   /* per-iteration cycle cost */
 } jit_block_t;
 /* ~136 bytes per block, 16384 blocks = ~2.1 MB.
  * Handlers derived from dispatch_table[instr>>8] (2KB, L1-hot).
@@ -297,6 +307,14 @@ void jit_init(void) {
 
 void jit_enable(int enable) {
     jit_enabled = enable;
+}
+
+/* JIT statistics for JS/tests (counters exist since block cache). */
+void jit_stats(uint64_t *execs, uint64_t *compiles, uint64_t *insns_saved, int *enabled) {
+    if (execs) *execs = jit_block_exec;
+    if (compiles) *compiles = jit_block_compiles;
+    if (insns_saved) *insns_saved = jit_insns_saved;
+    if (enabled) *enabled = jit_enabled;
 }
 
 /* Check if a 16-bit instruction is a branch or control flow change.
@@ -344,6 +362,94 @@ static inline int jit_is_terminal(uint16_t instr) {
     return 0;
 }
 
+/* ---- Fused counted-loop detection/execution ----
+ * Kind 1: [SUBS Rd,#imm; Bcc -> start+2] at block tail (pre-loop
+ * setup in preceding instructions runs normally; the tail is the
+ * loop). We detect the *whole block* shape: block = P*: SUBS; Bcc
+ * where Bcc targets block_start+2 (loop top = the Bcc's predecessor
+ * is the SUBS; loop body is just the SUBS+Bcc pair). Execution:
+ * iterate Rd -= imm in C until condition false, commit flags/PC.
+ * Kind 2: [LDR Rt,[SP,#off]; ADDS Rt,#imm; STR Rt,[SP,#off];
+ *          CMP Rt,#imm|#0; Bcc -> block_start]. Shadow the counter
+ * in C, store once at exit. Interrupts are checked by the caller
+ * between block executions, so fusion stays within one block. */
+static int jit_branch_target(uint16_t instr, uint32_t pc, uint32_t *tgt) {
+    if ((instr & 0xF000) == 0xD000 && ((instr >> 8) & 0xF) < 0xE) {
+        int8_t imm = (int8_t)(instr & 0xFF);
+        *tgt = pc + 4 + ((int32_t)imm << 1);
+        return (instr >> 8) & 0xF; /* cond in bits[11:8] */
+    }
+    return -1;
+}
+extern void update_sub_flags(uint32_t op1, uint32_t op2, uint32_t result);
+extern void update_add_flags(uint32_t op1, uint32_t op2, uint32_t result);
+static void jit_detect_fused(jit_block_t *b) {
+    if (b->length < 2) return;
+    uint16_t last = b->instrs[b->length - 1];
+    uint32_t bpc = b->start_pc + (uint32_t)(b->length - 1) * 2;
+    uint32_t tgt;
+    int cond = jit_branch_target(last, bpc, &tgt);
+    if (cond < 0) return;
+    uint16_t prev = b->instrs[b->length - 2];
+    /* Kind 1: SUBS Rd,#imm8 (0x38xx: Rd bits[10:8], imm8 low byte) is
+     * the canonical countdown; loop body = SUBS at tgt. */
+    if ((prev & 0xF800) == 0x3800 && tgt == b->start_pc + (uint32_t)(b->length - 2) * 2) {
+        /* offset of SUBS within block = length-2; require it be the
+         * loop top (tgt == SUBS pc) i.e. body is SUBS+Bcc only */
+        b->fused_kind = 1;
+        b->fused_top = tgt;
+        b->fused_exit = bpc + 2;
+        b->fused_reg = (uint8_t)((prev >> 8) & 7);
+        b->fused_cond = (uint32_t)cond;
+        /* cycles/iter: SUBS(1) + taken branch(2) except last */
+        b->fused_cycles = 3;
+        return;
+    }
+    /* Kind 2: 5-instruction tail */
+    if (b->length >= 5) {
+        uint16_t i0 = b->instrs[b->length - 5];
+        uint16_t i1 = b->instrs[b->length - 4];
+        uint16_t i2 = b->instrs[b->length - 3];
+        uint16_t i3 = b->instrs[b->length - 2];
+        uint32_t base = b->start_pc + (uint32_t)(b->length - 5) * 2;
+        if (tgt == base + 0 &&
+            (i0 & 0xF800) == 0x9800 &&          /* LDR Rt,[SP,#imm8] */
+            (i1 & 0xF800) == 0x3000 &&          /* ADDS Rt,#imm8 */
+            (i2 & 0xF800) == 0x9000 &&          /* STR Rt,[SP,#imm8] */
+            ((i0 & 0xFF) == (i2 & 0xFF)) &&     /* same offset */
+            ((i0 >> 8) & 7) == ((i1 >> 8) & 7) &&
+            ((i1 >> 8) & 7) == ((i2 >> 8) & 7) &&
+            (i3 & 0xF800) == 0x2800) {          /* CMP Rt,#imm8 */
+            b->fused_kind = 2;
+            b->fused_top = base;
+            b->fused_exit = bpc + 2;
+            b->fused_mem_reg = (uint8_t)((i0 >> 8) & 7);
+            b->fused_mem_addr = ((i0 & 0xFF) << 2); /* offset from SP, applied at exec */
+            b->fused_step = (int32_t)(i1 & 0xFF);
+            b->fused_cond = (uint32_t)cond;
+            /* CMP immediate stored in fused_step high bits packing:
+             * reuse fused_exit low bits? keep separate field via
+             * fused_cycles packing: cycles = cmp_imm in bits[15:8]. */
+            b->fused_cycles = 6 | (((i3 & 0xFF) & 0xFF) << 8);
+            return;
+        }
+    }
+}
+static int jit_cond_true(uint32_t cond, uint32_t flags) {
+    int N = (flags >> 31) & 1, Z = (flags >> 30) & 1;
+    int C = (flags >> 29) & 1, V = (flags >> 28) & 1;
+    switch (cond) {
+    case 0: return Z; case 1: return !Z;
+    case 2: return C; case 3: return !C;
+    case 4: return N; case 5: return !N;
+    case 6: return V; case 7: return !V;
+    case 8: return C && !Z; case 9: return !(C && !Z);
+    case 10: return N == V; case 11: return N != V;
+    case 12: return !Z && (N == V); case 13: return Z || (N != V);
+    case 14: return 1; default: return 0;
+    }
+}
+
 /* Compile a basic block starting at the given PC.
  * Returns the block, or NULL if compilation not possible. */
 static jit_block_t *jit_compile(uint32_t pc) {
@@ -377,6 +483,7 @@ static jit_block_t *jit_compile(uint32_t pc) {
         if (top5 >= 0x1D) break;
 
         block->instrs[i] = instr;
+        block->cycles[i] = (uint8_t)timing_lut[instr >> 8];
         block->length++;
 
         /* Terminal instruction ends the block (included as last insn) */
@@ -391,8 +498,62 @@ static jit_block_t *jit_compile(uint32_t pc) {
         return NULL;
     }
 
+    block->fused_kind = 0;
+    jit_detect_fused(block);
     jit_block_compiles++;
     return block;
+}
+
+/* Execute the fused tail loop of a block. pre = number of leading
+ * instructions already executed by the normal path in jit_execute.
+ * Returns instructions executed in the fused loop (incl. tail). */
+static uint32_t jit_execute_fused(jit_block_t *block, int pre) {
+    uint32_t iters = 0;
+    if (block->fused_kind == 1) {
+        /* SUBS Rd,#imm; Bcc loop at block tail (body = last 2 insns) */
+        uint16_t subs = block->instrs[block->length - 2];
+        uint32_t imm = subs & 0xFF;
+        int rd = block->fused_reg;
+        uint32_t *reg = &cpu.r[rd];
+        /* hot countdown: no flags needed until exit (cond on flags
+         * recomputed from last SUBS result; intermediate flags are
+         * unobservable without interrupts inside the block) */
+        for (;;) {
+            uint32_t old = *reg;
+            uint32_t res = old - imm;
+            *reg = res;
+            iters++;
+            update_sub_flags(old, imm, res);
+            if (!jit_cond_true(block->fused_cond, cpu.xpsr)) break;
+            if (iters > 0xFFFFFFu) break; /* safety: periodic exit */
+        }
+        cpu.r[15] = block->fused_exit;
+        timing_tick(iters * block->fused_cycles);
+        return pre + iters * 2;
+    }
+    if (block->fused_kind == 2) {
+        uint32_t addr = cpu.r[13] + block->fused_mem_addr;
+        uint32_t val = mem_read32(addr);
+        uint32_t cmp_imm = (block->fused_cycles >> 8) & 0xFF;
+        uint32_t per = block->fused_cycles & 0xFF;
+        uint32_t shadow = val;
+        for (;;) {
+            uint32_t old = shadow;
+            shadow = old + (uint32_t)block->fused_step;
+            update_add_flags(old, (uint32_t)block->fused_step, shadow);
+            /* CMP Rt,#imm sets flags from Rt-imm */
+            update_sub_flags(shadow, cmp_imm, shadow - cmp_imm);
+            iters++;
+            if (!jit_cond_true(block->fused_cond, cpu.xpsr)) break;
+            if (iters > 0xFFFFFFu) break;
+        }
+        mem_write32(addr, shadow);
+        cpu.r[block->fused_mem_reg] = shadow;
+        cpu.r[15] = block->fused_exit;
+        timing_tick(iters * per);
+        return pre + iters * 5;
+    }
+    return (uint32_t)pre;
 }
 
 /* Execute a compiled block.
@@ -404,6 +565,42 @@ static void __attribute__((hot)) jit_execute(jit_block_t *block) {
     const int len = block->length;
     const uint16_t *instrs = block->instrs;
     int i;
+
+    if (block->fused_kind) {
+        int fused_start = (block->fused_kind == 1) ? len - 2 : len - 5;
+        for (i = 0; i < fused_start; i++) {
+            const uint16_t instr = instrs[i];
+            cpu.r[15] = pc;
+            pc_updated = 0;
+            dispatch_table[instr >> 8](instr);
+            if (__builtin_expect(pc_updated || cpu.r[15] != pc, 0)) {
+                total_cycles += block->cycles[i] ? block->cycles[i]
+                    : timing_instruction_cycles(instr, cpu.r[15] != pc + 2);
+                i++;
+                cpu.step_count += (uint32_t)i;
+                jit_block_exec++;
+                jit_insns_saved += i > 1 ? (uint64_t)(i - 1) : 0;
+                timing_tick(total_cycles);
+                return;
+            }
+            total_cycles += block->cycles[i] ? block->cycles[i]
+                          : timing_instruction_cycles(instr, 0);
+            pc += 2;
+        }
+        {
+            if (getenv("PICOEMU_JIT_TRACE"))
+                fprintf(stderr, "[JIT] fused kind=%u top=%08x exit=%08x reg=%u step=%d cond=%u cycles=%u len=%u\n",
+                        block->fused_kind, block->fused_top, block->fused_exit,
+                        block->fused_reg, block->fused_step, block->fused_cond,
+                        block->fused_cycles, block->length);
+            uint32_t done_insns = jit_execute_fused(block, i);
+            cpu.step_count += done_insns;
+            jit_block_exec++;
+            jit_insns_saved += done_insns > 1 ? (uint64_t)(done_insns - 1) : 0;
+            timing_tick(total_cycles);
+            return;
+        }
+    }
 
     for (i = 0; i < len - 1; i++) {
         /* Non-terminal instructions: no branch check needed.
@@ -421,12 +618,9 @@ static void __attribute__((hot)) jit_execute(jit_block_t *block) {
             goto done;
         }
 
-        /* Use LUT for static-cost instructions; fall back for dynamic
-         * (PUSH/POP/LDMIA/STMIA where cost = 1 + popcount of reg list) */
-        {
-            uint8_t cyc = timing_lut[instr >> 8];
-            total_cycles += cyc ? cyc : timing_instruction_cycles(instr, 0);
-        }
+        /* Precomputed per-insn cycles (0 = dynamic: PUSH/POP/LDM/STM) */
+        total_cycles += block->cycles[i] ? block->cycles[i]
+                      : timing_instruction_cycles(instr, 0);
         pc += 2;
     }
 
@@ -439,8 +633,7 @@ static void __attribute__((hot)) jit_execute(jit_block_t *block) {
         dispatch_table[instr >> 8](instr);
 
         int branch_taken = pc_updated ? (cpu.r[15] != pc + 2) : 0;
-        uint8_t base_cycles = timing_lut[instr >> 8];
-        total_cycles += base_cycles ? base_cycles
+        total_cycles += block->cycles[i] ? block->cycles[i]
                       : timing_instruction_cycles(instr, branch_taken);
         i++;
 
