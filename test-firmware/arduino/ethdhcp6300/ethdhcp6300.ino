@@ -1,4 +1,5 @@
 #include <W6300lwIP.h>
+#include <lwip/sys.h>  // sys_check_timeouts() loop pump (see loop())
 // pico-w6300 DHCP prove-out (WIZnet W6300-EVB-Pico/Pico2).
 // FQBN pico (M0+): rp2040:rp2040:wiznet_6300_evb_pico
 // FQBN pico2 (M33): rp2040:rp2040:wiznet_6300_evb_pico2
@@ -23,11 +24,25 @@
 // wire behavior (DORA + HTTP-DONE green).
 Wiznet6300lwIP eth(16, SPI, 15);
 
+// The INT-wired W6300lwIP library only processes lwIP timers from its
+// polled packet handler (registered only on INT-less boards) or on
+// INT-pin activity, so against a dead/slow DHCP server nothing drives
+// retransmit. Pump sys_check_timeouts() from loop() (throttled in the
+// busy-pump too) so DHCP fine/coarse timers always progress.
+static void pump_timeouts() {
+  static unsigned long last_pump = 0;
+  unsigned long now = millis();
+  if (now - last_pump >= 20) {
+    last_pump = now;
+    sys_check_timeouts();
+  }
+}
+
 static unsigned long spin_until(unsigned long ms) {
   // Busy-pump instead of WFI sleep: keeps guest time at wall pace so the
   // async-context lwIP pump + DHCP timers track the wall-ms peer replies.
   unsigned long t0 = millis();
-  while (millis() - t0 < ms) { /* spin */ }
+  while (millis() - t0 < ms) { pump_timeouts(); /* spin */ }
   return millis();
 }
 
@@ -40,6 +55,7 @@ void setup() {
 }
 
 void loop() {
+  pump_timeouts();
   static unsigned long last = 0;
   static int phase = 0;
   unsigned long now = millis();

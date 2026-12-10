@@ -54,7 +54,12 @@ NETWORKING.md.
 Dead-server DHCP retransmit stall root-caused to the Arduino
 W6300lwIP library (timeouts processed only on INT/poll activity
 on INT-wired boards) — identical on real hardware, emulator
-alarm/async machinery verified by probes. See NETWORKING.md.
+alarm/async machinery verified by probes. Completed by fixing
+the in-repo guest: `ethdhcp6300.ino` now pumps
+`sys_check_timeouts()` from its loop, retransmitting with
+correct backoff against a silent peer while DORA stays green;
+rebuilt `web/ethdhcp6300_arduino.uf2` (+pico2). See
+NETWORKING.md.
 
 
 ### Added - SMP Secure Connections pairing (P-256 ECDH)
