@@ -510,6 +510,239 @@ int rv_cpu_step(rv_cpu_state_t *cpu) {
         if (rv_icache_lookup(icache, pc, &instr, &isize)) {
             lo = (uint16_t)instr;
             is_compressed = (isize == 2);
+            /* Predecoded fast path (icache entries carry class+fields
+             * from insert time). Covered classes execute here;
+             * anything else falls through to the full decode below
+             * with identical semantics. */
+            {
+                const rv_icache_entry_t *e =
+                    &icache->entries[(pc >> 1) & RV_ICACHE_MASK];
+                if (e->tag == pc && e->cls != RVCLS_NONE) {
+                    uint32_t npc = pc + e->size;
+                    uint32_t rd = e->rd, rs1 = e->rs1, rs2 = e->rs2;
+                    int32_t imm = e->imm;
+                    switch (e->cls) {
+                    case RVCLS_C_ADDI: if (rd) cpu->x[rd] += (uint32_t)imm; break;
+                    case RVCLS_C_LI: if (rd) cpu->x[rd] = (uint32_t)imm; break;
+                    case RVCLS_C_LUI: if (rd) cpu->x[rd] = (uint32_t)imm; break;
+                    case RVCLS_C_ADDI16SP: cpu->x[2] += (uint32_t)imm; break;
+                    case RVCLS_C_SRLI: cpu->x[rd] >>= (imm & 0x1F); break;
+                    case RVCLS_C_SRAI: cpu->x[rd] = (uint32_t)((int32_t)cpu->x[rd] >> (imm & 0x1F)); break;
+                    case RVCLS_C_ANDI: cpu->x[rd] &= (uint32_t)imm; break;
+                    case RVCLS_C_SUB: cpu->x[rd] -= cpu->x[rs2]; break;
+                    case RVCLS_C_XOR: cpu->x[rd] ^= cpu->x[rs2]; break;
+                    case RVCLS_C_OR: cpu->x[rd] |= cpu->x[rs2]; break;
+                    case RVCLS_C_AND: cpu->x[rd] &= cpu->x[rs2]; break;
+                    case RVCLS_C_LW: {
+                        uint32_t addr = cpu->x[rs1] + (uint32_t)imm;
+                        if (addr & 3) { rv_trap_enter(cpu, MCAUSE_LOAD_MISALIGNED, addr); return 0; }
+                        if (rd) cpu->x[rd] = rv_read32(cpu, addr);
+                        break;
+                    }
+                    case RVCLS_C_SW: {
+                        uint32_t addr = cpu->x[rs1] + (uint32_t)imm;
+                        if (addr & 3) { rv_trap_enter(cpu, MCAUSE_STORE_MISALIGNED, addr); return 0; }
+                        rv_write32(cpu, addr, cpu->x[rs2]);
+                        break;
+                    }
+                    case RVCLS_C_LWSP: {
+                        uint32_t addr = cpu->x[2] + (uint32_t)imm;
+                        if (addr & 3) { rv_trap_enter(cpu, MCAUSE_LOAD_MISALIGNED, addr); return 0; }
+                        cpu->x[rd] = rv_read32(cpu, addr);
+                        break;
+                    }
+                    case RVCLS_C_SWSP: {
+                        uint32_t addr = cpu->x[2] + (uint32_t)imm;
+                        if (addr & 3) { rv_trap_enter(cpu, MCAUSE_STORE_MISALIGNED, addr); return 0; }
+                        rv_write32(cpu, addr, cpu->x[rs2]);
+                        break;
+                    }
+                    case RVCLS_C_SLLI: if (rd) cpu->x[rd] <<= (imm & 0x1F); break;
+                    case RVCLS_C_MV: if (rd) cpu->x[rd] = cpu->x[rs2]; break;
+                    case RVCLS_C_ADD: cpu->x[rd] += cpu->x[rs2]; break;
+                    case RVCLS_C_JR: npc = cpu->x[rd] & ~1u; break;
+                    case RVCLS_C_JALR: cpu->x[1] = pc + 2; npc = cpu->x[rd] & ~1u; break;
+                    case RVCLS_C_BEQZ: if (cpu->x[rs1] == 0) npc = pc + (uint32_t)imm; break;
+                    case RVCLS_C_BNEZ: if (cpu->x[rs1] != 0) npc = pc + (uint32_t)imm; break;
+                    case RVCLS_C_J: npc = pc + (uint32_t)imm; break;
+                    case RVCLS_C_JAL:
+                        cpu->x[1] = pc + 2;
+                        npc = pc + (uint32_t)imm;
+                        if (npc & 1) { rv_trap_enter(cpu, MCAUSE_INSTR_MISALIGNED, npc); return 0; }
+                        break;
+                    case RVCLS_OP_LUI: if (rd) cpu->x[rd] = (uint32_t)imm; break;
+                    case RVCLS_OP_AUIPC: if (rd) cpu->x[rd] = pc + (uint32_t)imm; break;
+                    case RVCLS_OP_JAL:
+                        if (rd) cpu->x[rd] = pc + 4;
+                        npc = pc + (uint32_t)imm;
+                        if (npc & 1) { rv_trap_enter(cpu, MCAUSE_INSTR_MISALIGNED, npc); return 0; }
+                        break;
+                    case RVCLS_OP_JALR:
+                        if (rd) cpu->x[rd] = pc + 4;
+                        npc = (cpu->x[rs1] + (uint32_t)imm) & ~1u;
+                        break;
+                    case RVCLS_OP_BRANCH: {
+                        uint32_t a = cpu->x[rs1], b = cpu->x[rs2];
+                        int taken;
+                        switch (e->f3) {
+                        case 0: taken = (a == b); break;
+                        case 1: taken = (a != b); break;
+                        case 4: taken = ((int32_t)a < (int32_t)b); break;
+                        case 5: taken = ((int32_t)a >= (int32_t)b); break;
+                        case 6: taken = (a < b); break;
+                        case 7: taken = (a >= b); break;
+                        default: goto decode;
+                        }
+                        if (taken) {
+                            npc = pc + (uint32_t)imm;
+                            if (npc & 1) { rv_trap_enter(cpu, MCAUSE_INSTR_MISALIGNED, npc); return 0; }
+                        }
+                        break;
+                    }
+                    case RVCLS_OP_LOAD: {
+                        uint32_t addr = cpu->x[rs1] + (uint32_t)imm;
+                        uint32_t val;
+                        switch (e->f3) {
+                        case 0: val = (uint32_t)(int32_t)(int8_t)rv_read8(cpu, addr); break;
+                        case 1:
+                            if (addr & 1) { rv_trap_enter(cpu, MCAUSE_LOAD_MISALIGNED, addr); return 0; }
+                            val = (uint32_t)(int32_t)(int16_t)rv_read16(cpu, addr); break;
+                        case 2:
+                            if (addr & 3) { rv_trap_enter(cpu, MCAUSE_LOAD_MISALIGNED, addr); return 0; }
+                            val = rv_read32(cpu, addr); break;
+                        case 4: val = rv_read8(cpu, addr); break;
+                        case 5:
+                            if (addr & 1) { rv_trap_enter(cpu, MCAUSE_LOAD_MISALIGNED, addr); return 0; }
+                            val = rv_read16(cpu, addr); break;
+                        default: goto decode;
+                        }
+                        if (rd) cpu->x[rd] = val;
+                        break;
+                    }
+                    case RVCLS_OP_STORE: {
+                        uint32_t addr = cpu->x[rs1] + (uint32_t)imm;
+                        if (e->f3 == 0) rv_write8(cpu, addr, (uint8_t)cpu->x[rs2]);
+                        else if (e->f3 == 1) {
+                            if (addr & 1) { rv_trap_enter(cpu, MCAUSE_STORE_MISALIGNED, addr); return 0; }
+                            rv_write16(cpu, addr, (uint16_t)cpu->x[rs2]);
+                        } else if (e->f3 == 2) {
+                            if (addr & 3) { rv_trap_enter(cpu, MCAUSE_STORE_MISALIGNED, addr); return 0; }
+                            rv_write32(cpu, addr, cpu->x[rs2]);
+                        } else goto decode;
+                        break;
+                    }
+                    case RVCLS_OP_IMM: {
+                        uint32_t src = cpu->x[rs1];
+                        uint32_t res;
+                        switch (e->f3) {
+                        case 0: res = src + (uint32_t)imm; break;
+                        case 2: res = ((int32_t)src < imm) ? 1 : 0; break;
+                        case 3: res = (src < (uint32_t)imm) ? 1 : 0; break;
+                        case 4: res = src ^ (uint32_t)imm; break;
+                        case 6: res = src | (uint32_t)imm; break;
+                        case 7: res = src & (uint32_t)imm; break;
+                        case 1:
+                            if (imm < 0 || (imm >> 5) != 0) goto decode; /* SLLI only (f7=0) */
+                            res = src << (rs2 & 0x1F); break;
+                        case 5: {
+                            uint32_t f7 = (uint32_t)imm >> 5;
+                            if (f7 == 0) res = src >> (rs2 & 0x1F);
+                            else if (f7 == 0x20) res = (uint32_t)((int32_t)src >> (rs2 & 0x1F));
+                            else goto decode;
+                            break;
+                        }
+                        default: goto decode;
+                        }
+                        if (rd) cpu->x[rd] = res;
+                        break;
+                    }
+                    case RVCLS_OP_REG: {
+                        uint32_t a = cpu->x[rs1], b = cpu->x[rs2], res;
+                        if (imm == 0x20) {
+                            switch (e->f3) {
+                            case 0: res = a - b; break;
+                            case 5: res = (uint32_t)((int32_t)a >> (b & 0x1F)); break;
+                            case 4: res = a ^ ~b; break;
+                            case 6: res = a | ~b; break;
+                            case 7: res = a & ~b; break;
+                            default: goto decode;
+                            }
+                        } else {
+                            switch (e->f3) {
+                            case 0: res = a + b; break;
+                            case 1: res = a << (b & 0x1F); break;
+                            case 2: res = ((int32_t)a < (int32_t)b) ? 1 : 0; break;
+                            case 3: res = (a < b) ? 1 : 0; break;
+                            case 4: res = a ^ b; break;
+                            case 5: res = a >> (b & 0x1F); break;
+                            case 6: res = a | b; break;
+                            case 7: res = a & b; break;
+                            default: goto decode;
+                            }
+                        }
+                        if (rd) cpu->x[rd] = res;
+                        break;
+                    }
+                    case RVCLS_SYSTEM: {
+                        /* CSR ops + ECALL/EBREAK/WFI/MRET family:
+                         * delegate field semantics to the same helpers
+                         * the slow path uses, discriminated by funct3
+                         * and imm122 (csr addr / fence bits). */
+                        uint32_t f3 = e->f3;
+                        if (f3 == 0) {
+                            uint32_t imm12 = (uint32_t)imm & 0xFFF;
+                            if (instr == 0x00100073) { /* ECALL */
+                                goto decode; /* trap entry identical via slow path */
+                            } else if (instr == 0x00100073u) {
+                                goto decode;
+                            } else if (imm12 == 0x001) { /* EBREAK-ish / WFI 0x105 */
+                                goto decode;
+                            } else if (imm12 == 0x105) { /* WFI */
+                                goto decode;
+                            } else if (imm12 == 0x302) { /* MRET */
+                                goto decode;
+                            } else if (imm12 == 0x000 || imm12 == 0x00F) {
+                                cpu->pc = npc; /* FENCE/NOP */
+                                cpu->x[0] = 0;
+                                cpu->step_count++; cpu->cycle_count++; cpu->instret_count++;
+                                return 0;
+                            } else {
+                                goto decode;
+                            }
+                        }
+                        {
+                            uint16_t csr = (uint16_t)(imm & 0xFFF);
+                            uint32_t old_val = rv_csr_read(cpu, csr);
+                            uint32_t new_val;
+                            uint32_t src = (f3 >= 5) ? rs1 : cpu->x[rs1];
+                            int do_write = 1;
+                            switch (f3) {
+                            case 1: new_val = src; break;                        /* CSRRW */
+                            case 2: new_val = old_val | src; break;              /* CSRRS */
+                            case 3: new_val = old_val & ~src; break;             /* CSRRC */
+                            case 5: new_val = src; break;                        /* CSRRWI */
+                            case 6: new_val = old_val | src; break;              /* CSRRSI */
+                            case 7: new_val = old_val & ~src; break;             /* CSRRCI */
+                            default: goto decode;
+                            }
+                            if (f3 == 2 || f3 == 3 || f3 == 6 || f3 == 7) {
+                                if (src == 0 && (f3 == 2 || f3 == 3)) do_write = 0;
+                                if (rs1 == 0 && f3 >= 5) do_write = (f3 == 5);
+                            }
+                            if (do_write) rv_csr_write(cpu, csr, new_val);
+                            if (rd) cpu->x[rd] = old_val;
+                        }
+                        break;
+                    }
+                    default:
+                        goto decode;
+                    }
+                    cpu->pc = npc;
+                    cpu->x[0] = 0;
+                    cpu->step_count++; cpu->cycle_count++; cpu->instret_count++;
+                    return 0;
+                }
+            }
             goto decode;
         }
     }
