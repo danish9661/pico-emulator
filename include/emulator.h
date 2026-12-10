@@ -343,6 +343,7 @@ void icache_report_stats(void);
 
 /* JIT basic block cache */
 void jit_init(void);
+void jit_stats(uint64_t *execs, uint64_t *compiles, uint64_t *insns_saved, int *enabled);
 void jit_enable(int enable);
 void jit_invalidate_addr(uint32_t addr);
 void jit_invalidate_range(uint32_t addr, uint32_t size);
