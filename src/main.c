@@ -437,6 +437,8 @@ int main(int argc, char **argv) {
         fprintf(stderr, "  -bond-file <path>             Persistent SMP bond store (or PICOEMU_BONDS env)\n");
         fprintf(stderr, "  -load-state <path>            Restore save-state at boot (after firmware load)\n");
         fprintf(stderr, "  -save-state <path>            Write save-state at exit                   \n");
+        fprintf(stderr, "  -raw <path> <addr>            Load raw binary at addr (RV32 Linux Image)\n");
+        fprintf(stderr, "  -dtb <path>                   Load DTB at 0x20080000, hand off in a1      \n");
         fprintf(stderr, "  -tap <ifname>               Bridge WiFi to TAP interface (implies -wifi, sudo)\n");
         fprintf(stderr, "  -nodhcp                     Bridge DHCP/DNS to vnet/TAP (gateway provides them)\n");
         fprintf(stderr, "  -mac AA:BB:CC:DD:EE:FF      Override CYW43 MAC (implies -wifi)\n");
@@ -502,6 +504,9 @@ int main(int argc, char **argv) {
     char *flash_path = NULL;
     const char *load_state_path = NULL;
     const char *save_state_path = NULL;
+    const char *raw_path = NULL;
+    uint32_t raw_addr = 0;
+    const char *dtb_path = NULL;
     char *mount_path = NULL;
     uint32_t mount_offset = 0x100000; /* Default: CircuitPython 1MB offset */
     int mount_offset_set = 0;
@@ -697,6 +702,13 @@ int main(int argc, char **argv) {
             }
         } else if (strcmp(argv[i], "-wifi") == 0) {
             cyw43.enabled = 1;
+        } else if (strcmp(argv[i], "-raw") == 0) {
+            if (i + 2 < argc) {
+                raw_path = argv[++i];
+                raw_addr = (uint32_t)strtoul(argv[++i], NULL, 0);
+            }
+        } else if (strcmp(argv[i], "-dtb") == 0) {
+            if (i + 1 < argc) dtb_path = argv[++i];
         } else if (strcmp(argv[i], "-load-state") == 0) {
             if (i + 1 < argc) load_state_path = argv[++i];
         } else if (strcmp(argv[i], "-save-state") == 0) {
@@ -996,8 +1008,22 @@ int main(int argc, char **argv) {
     int loaded = 0;
     size_t path_len = strlen(firmware_path);
 
-    /* Try ELF if filename ends with .elf */
-    if (path_len > 4 && strcmp(firmware_path + path_len - 4, ".elf") == 0) {
+    /* Raw binary load (e.g. RISC-V Linux Image) at explicit address */
+    if (raw_path) {
+        FILE *rf = fopen(raw_path, "rb");
+        if (!rf) { perror("[RAW] open"); return EXIT_FAILURE; }
+        size_t rn = fread(cpu.flash, 1, FLASH_SIZE, rf);
+        fclose(rf);
+        /* rebase: image loaded at raw_addr in flash window */
+        uint32_t flash_off = raw_addr - FLASH_BASE;
+        if (raw_addr < FLASH_BASE || flash_off + rn > FLASH_SIZE) {
+            fprintf(stderr, "[RAW] image does not fit flash window\n");
+            return EXIT_FAILURE;
+        }
+        memmove(cpu.flash + flash_off, cpu.flash, rn);
+        fprintf(stderr, "[RAW] loaded %zu bytes at 0x%08X\n", rn, raw_addr);
+        loaded = 1;
+    } else if (path_len > 4 && strcmp(firmware_path + path_len - 4, ".elf") == 0) {
         loaded = load_elf(firmware_path);
     } else {
         loaded = load_uf2(firmware_path);
@@ -1444,6 +1470,26 @@ skip_fuse:
             fprintf(stderr, "[RV] Picobin boot: PC=0x%08X SP=0x%08X (%s)\n",
                     pbi.entry_pc, pbi.entry_sp,
                     pbi.is_riscv ? "RISC-V" : "ARM");
+        } else if (raw_path) {
+            /* Raw image boot (Linux): entry = raw_addr, a0=hartid,
+             * a1=DTB physical address (RISC-V boot protocol). */
+            rv_cpu_reset(&rv_cores[0], raw_addr);
+            rv_cores[0].x[10] = 0; /* a0 = hartid */
+            uint32_t dtb_addr = 0;
+            if (dtb_path) {
+                FILE *df = fopen(dtb_path, "rb");
+                if (df) {
+                    dtb_addr = 0x20080000u; /* RAM near top */
+                    size_t dn = fread(cpu.ram + (dtb_addr - RAM_BASE), 1,
+                                      RAM_SIZE - (dtb_addr - RAM_BASE), df);
+                    fclose(df);
+                    fprintf(stderr, "[DTB] loaded %zu bytes at 0x%08X\n", dn, dtb_addr);
+                } else {
+                    perror("[DTB] open");
+                }
+            }
+            rv_cores[0].x[11] = dtb_addr; /* a1 */
+            fprintf(stderr, "[RV] Raw boot: PC=0x%08X a0=0 a1=0x%08X\n", raw_addr, dtb_addr);
         } else {
             /* Fallback: boot from ROM (bootrom sets SP and jumps to flash) */
             rv_cpu_reset(&rv_cores[0], 0x00000000);
