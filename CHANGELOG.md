@@ -22,7 +22,13 @@
   (threshold stricter under WASM). Measured in Node against the
   browser module: interpreter ~75 -> ~149 MIPS after the bind
   fix; JIT wins on loop-heavy code, stands down on branchy OS
-  code (littleos) where blocks average ~3 insns.
+  code (littleos) where blocks average ~3 insns. RV32 wasm path
+  batches PIO/USB/UART (64), CLINT tick/check (16) and board
+  polls (4096): littleos_riscv 0.24x -> 0.47x realtime,
+  hello_rv32 0.26x -> 0.59x at 1x. Board matrix (1x): M0+
+  littleos 1.19x, M33 littleos 0.92x, MicroPython 1.01x,
+  hello_usb 1.19x; SPI-polling eth guests stay interpreter-bound
+  at 0.3-0.6x (same ratio natively).
 Bench (tests/benchmark.c): ICache+JIT 125 -> ~840 MIPS
 (fused loops), i.e. ~6.7x real-time headroom at 125 MHz on
 compute-bound code; 2x (400M cycles/s) needs 400 MIPS and is

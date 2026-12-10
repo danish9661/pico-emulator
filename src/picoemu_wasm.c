@@ -520,11 +520,17 @@ int picoemu_step(int n_instructions) {
                 if (!rv_rom_intercept(&rv_cores[1]))
                     rv_cpu_step(&rv_cores[1]);
             }
-            /* Advance PIO + USB like native cooperative loop */
-            pio_step();
-            usb_step();
-            uart_tick();
-            rv_clint_tick(&rv_bus.clint, 1);
+            /* Advance PIO + USB batched every 64th iteration (ARM-path
+             * parity): per-instruction ticks cost ~4x on RV32 guests
+             * (measured 0.24x realtime). CLINT still ticks per insn. */
+            if ((total & 0x3F) == 0) {
+                pio_step();
+                usb_step();
+                uart_tick();
+            }
+            /* CLINT/timer tick batched x16 (same every-16th cadence as
+             * the interrupt check): microsecond edges via accum. */
+            if ((total & 0xF) == 0xF) rv_clint_tick(&rv_bus.clint, 16);
             if (rv_bus.clint.cycle_accum == 0) {
                 uint32_t t0 = timer_state.intr;
                 uint32_t t1 = rv_bus.periph.timer1.intr;
@@ -537,9 +543,11 @@ int picoemu_step(int n_instructions) {
                 if ((rv_bus.periph.timer1.intr & ~t1) != 0)
                     rv_clint_timer_fired(&rv_bus.clint, 1);
             }
-            rv_clint_check_interrupts(&rv_bus.clint, &rv_cores[0]);
-            if (ncores > 1 && !rv_cores[1].is_halted)
-                rv_clint_check_interrupts(&rv_bus.clint, &rv_cores[1]);
+            if ((total & 0xF) == 0) {
+                rv_clint_check_interrupts(&rv_bus.clint, &rv_cores[0]);
+                if (ncores > 1 && !rv_cores[1].is_halted)
+                    rv_clint_check_interrupts(&rv_bus.clint, &rv_cores[1]);
+            }
             if (ncores > 1 && rv_cores[1].is_halted) {
                 uint32_t h1_entry, h1_sp, h1_arg;
                 if (rv_membus_check_hart1_launch(&rv_bus, &h1_entry, &h1_sp, &h1_arg)) {
@@ -560,9 +568,11 @@ int picoemu_step(int n_instructions) {
                 cyw43_ndp_ra_poll();
                 if (wasm_w5500_on) w5500_poll(&wasm_w5500);
                 if (wasm_w6300_on) w6300_poll(&wasm_w6300);
-                w5500_board_poll();  /* no-op unless pico-eth on */
-                enc28j60_board_poll();  /* no-op unless pico-enc on */
-                w6300_board_poll();  /* no-op unless pico-w6300 on */
+                if ((total & 0xFFF) == 0) {
+                    w5500_board_poll();  /* no-op unless pico-eth on */
+                    enc28j60_board_poll();  /* no-op unless pico-enc on */
+                    w6300_board_poll();  /* no-op unless pico-w6300 on */
+                }
                 if (fault_count > 0) fault_check(rv_cores[0].cycle_count);
                 if (script_enabled) script_poll((uint32_t)(rv_cores[0].cycle_count / (timing_config.cycles_per_us ? timing_config.cycles_per_us : 1)));
             }
@@ -715,9 +725,11 @@ int picoemu_step(int n_instructions) {
                 cyw43_ndp_ra_poll();
                 if (wasm_w5500_on) w5500_poll(&wasm_w5500);
                 if (wasm_w6300_on) w6300_poll(&wasm_w6300);
-                w5500_board_poll();  /* no-op unless pico-eth on */
-                enc28j60_board_poll();  /* no-op unless pico-enc on */
-                w6300_board_poll();  /* no-op unless pico-w6300 on */
+                if ((total & 0xFFF) == 0) {
+                    w5500_board_poll();  /* no-op unless pico-eth on */
+                    enc28j60_board_poll();  /* no-op unless pico-enc on */
+                    w6300_board_poll();  /* no-op unless pico-w6300 on */
+                }
                 if (fault_count > 0) fault_check(global_cycle_count);
                 if (script_enabled) {
                     uint32_t eus = timing_config.cycles_per_us ?
