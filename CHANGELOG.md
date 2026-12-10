@@ -14,7 +14,15 @@
 - DMA transfers charge start+beat latency; XIP reads charge
   access latency (`timing_advance_cycles`).
 - WASM: `jit_init()` at boot, `_picoemu_jit_stats` export,
-  ARM peripheral ticks batched per 64 instructions.
+  ARM peripheral ticks batched per 64 instructions, and the
+  step loop now binds core context once per 64-instruction chunk
+  (was per-instruction via `cpu_step_core`, a ~2.5x wasm tax on
+  both paths). Adaptive JIT gate stands the block cache down
+  when average executed block length is too short to pay
+  (threshold stricter under WASM). Measured in Node against the
+  browser module: interpreter ~75 -> ~149 MIPS after the bind
+  fix; JIT wins on loop-heavy code, stands down on branchy OS
+  code (littleos) where blocks average ~3 insns.
 Bench (tests/benchmark.c): ICache+JIT 125 -> ~840 MIPS
 (fused loops), i.e. ~6.7x real-time headroom at 125 MHz on
 compute-bound code; 2x (400M cycles/s) needs 400 MIPS and is

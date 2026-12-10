@@ -662,10 +662,40 @@ int picoemu_step(int n_instructions) {
                 }
                 total += chunk_us * cpus;
             } else {
-                if (!cores[0].is_wfi) cpu_step_core(0);
-                total++;
-                if (ncores > 1 && !cpu_is_halted_core(1) && !cores[1].is_wfi)
-                    cpu_step_core(1);
+                /* Bind once per 64-step chunk (native corepool
+                 * pattern): cpu_step_core() copies the full register
+                 * file + VFP state per call — per-instruction binds
+                 * cost more than the JIT blocks save (measured: wasm
+                 * JIT 3.5x slower than interp with per-insn binds;
+                 * per-chunk binds recover most of it). Peripheral
+                 * ticks already batch at this granularity below. */
+                cpu_bind_context_t bctx;
+                if (!cores[0].is_wfi && cpu_bind_core_context(0, &bctx)) {
+                    uint32_t sc0 = cpu.step_count;
+                    int run = n_instructions - total;
+                    if (run > 64) run = 64;
+                    for (int k = 0; k < run && !cores[0].is_wfi; k++) {
+                        cpu_step();
+                        if (cpu.r[15] == 0xFFFFFFFF) break;
+                    }
+                    int adv = (int)(cpu.step_count - sc0);
+                    total += adv > 0 ? adv : run;
+                    cpu_unbind_core_context(0, &bctx);
+                } else {
+                    total++;
+                }
+                if (ncores > 1 && !cpu_is_halted_core(1) && !cores[1].is_wfi) {
+                    cpu_bind_context_t bctx1;
+                    if (cpu_bind_core_context(1, &bctx1)) {
+                        int run1 = n_instructions - total;
+                        if (run1 > 64) run1 = 64;
+                        for (int k = 0; k < run1 && !cores[1].is_wfi; k++) {
+                            cpu_step();
+                            if (cpu.r[15] == 0xFFFFFFFF) break;
+                        }
+                        cpu_unbind_core_context(1, &bctx1);
+                    }
+                }
             }
             /* Batch peripheral ticks: every 64th ARM iteration. */
             if ((total & 0x3F) == 0) {

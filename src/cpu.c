@@ -646,6 +646,28 @@ done:
     jit_block_exec++;
     jit_insns_saved += i > 1 ? (uint64_t)(i - 1) : 0;
     timing_tick(total_cycles);
+    /* Adaptive gate: real workloads with 2-4 insn blocks (Thumb-2
+     * heavy, branchy) lose to the interpreter because per-block
+     * overhead exceeds saved fetch cost. If average executed block
+     * length stays low after warmup, stand the JIT down (native
+     * -jit users can re-enable; wasm default benefits). */
+    if (jit_block_exec == 50000) {
+        uint64_t total_insns = jit_insns_saved + jit_block_exec;
+        uint64_t avg_x100 = (total_insns * 100) / jit_block_exec;
+        /* WASM per-block overhead is higher (dispatch + bind-free but
+         * call-heavy), so demand longer average blocks there. */
+#ifdef __EMSCRIPTEN__
+        const uint64_t min_avg_x100 = 800;
+#else
+        const uint64_t min_avg_x100 = 300;
+#endif
+        if (avg_x100 < min_avg_x100) {
+            jit_enabled = 0;
+            if (getenv("PICOEMU_JIT_TRACE"))
+                fprintf(stderr, "[JIT] adaptive off: avg block %.2f insns\n",
+                        (double)total_insns / (double)jit_block_exec);
+        }
+    }
 }
 
 /* Invalidate JIT blocks that overlap a written address.
