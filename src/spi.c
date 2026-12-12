@@ -13,6 +13,7 @@
 #include "spi.h"
 #include "nvic.h"
 #include "emulator.h"
+#include "sdd.h"
 
 spi_state_t spi_state[2];
 
@@ -121,9 +122,10 @@ void spi_device_cs(int spi_num, int cs_active) {
         s->device.cs(s->device.ctx, cs_active);
 }
 
-int spi_device_cs_attached(int spi_num) {
+int spi_device_watch_cs(int spi_num) {
     if (spi_num < 0 || spi_num > 1) return 0;
-    return spi_state[spi_num].device.cs != NULL;
+    spi_state_t *s = &spi_state[spi_num];
+    return s->device.cs && s->device.cs != sdd_spimirror_cs_fn();
 }
 
 /* Update interrupt status based on FIFO state */

@@ -106,10 +106,11 @@ void spi_detach_all_devices(void);
 /* Report a CS line change to the attached device (for guests whose
  * GPIO path bypasses the shared gpio_write32 watch, e.g. RV32 SIO). */
 void spi_device_cs(int spi_num, int cs_active);
-/* True when an SPI device with a CS callback is attached to the bus.
- * Callers on hot GPIO paths (gpio.c SS-pad watch) gate on this so the
- * watch is inert when no SPI device exists (e.g. parallel-LCD circuits
- * where GP17 is a data pin, not a chip-select). */
-int spi_device_cs_attached(int spi_num);
+/* True when the gpio.c SS-pad watch should mirror GP17 CS into the
+ * attached device: a CS callback exists AND it is not the SPI mirror's
+ * (mirror CS framing is runner-side; firing it on every SIO write
+ * pushed CS events for parallel-LCD data pins, e.g. GP17=D4, and
+ * corrupted HD44780 decode). */
+int spi_device_watch_cs(int spi_num);
 
 #endif /* SPI_H */

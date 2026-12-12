@@ -114,6 +114,8 @@ static void spimirror_spi_cs(void *ctx, int cs_active) {
                              : SPIMIRROR_EVT_CS_DEASSERT(d->spi_bus));
 }
 
+spi_device_cs_fn sdd_spimirror_cs_fn(void) { return spimirror_spi_cs; }
+
 static void spimirror_cleanup(void *ctx) {
     free(ctx);
 }

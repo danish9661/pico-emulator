@@ -2,6 +2,7 @@
 #define SDD_H
 
 #include <stdint.h>
+#include "spi.h"
 
 /* ========================================================================
  * Pico-emu Software-Defined Device (SDD) Framework
@@ -127,6 +128,9 @@ void jsmirror_reset(void);
 /* Create an SPI-mirror slave (MOSI observe + MISO inject, see above).
  * Replaces any sdcard/emmc on that bus (single PL022 device slot). */
 int  sdd_create_spimirror(int spi_bus);
+/* The mirror's SPI CS callback (identity probe for spi_device_watch_cs:
+ * the SS-pad watch must not fire into the mirror). */
+spi_device_cs_fn sdd_spimirror_cs_fn(void);
 
 /* SPI-mirror ring: 0x100|spi = CS assert, 0x200|spi = CS deassert,
  * 0x00-0xFF = MOSI byte. MISO replies come from the inject queue

@@ -58,6 +58,9 @@ static uint32_t gpio_edge_drops;
 static uint32_t gpio_edge_last_mask;
 static uint32_t gpio_edge_last_high;
 static double   gpio_edge_last_cycle;
+/* Driven-LOW dwell tracking for the release-edge gate (bank0 pins). */
+static double   gpio_low_since[32];
+static uint32_t gpio_low_active;
 
 static inline double gpio_now_cycles(void) {
     uint32_t cpus = timing_config.cycles_per_us ? timing_config.cycles_per_us : 1;
@@ -86,6 +89,7 @@ void gpio_edges_reset(void) {
     gpio_edge_last_mask = 0;
     gpio_edge_last_high = 0;
     gpio_edge_last_cycle = 0;
+    gpio_low_active = 0;
 }
 
 int picoemu_gpio_edge_pending(void) {
@@ -640,29 +644,39 @@ void gpio_write32(uint32_t addr, uint32_t val) {
             }
             i2c_bb_observe(old_pins, gpio_effective_pins());
         }
-        /* Release transitions only: an OE release must also register its
-         * HIGH edge (released pin pulled up by the restore above), otherwise
-         * host-release protocols (DHT22 wake: host pulls low, releases,
-         * sensor ACKs) never see the release — the ring carried only the
-         * driven LOW. Recorded as a second delta restricted to released
-         * pins so all other edges keep the original pre-restore semantics
-         * (moving the main record after the restore perturbed HD44780
-         * parallel-LCD RS/D decoding with spurious pulses). */
+        /* Release transitions (host-release protocols: DHT wake):
+         * record the restored HIGH only after a long LOW dwell
+         * (>=1M cycles ≈ 5ms; DHT wake is 18ms). Shorter releases are
+         * init-cascade OE toggles on multi-pin strobed buses whose
+         * spurious edges corrupted HD44780 nibble decode (bisected:
+         * unguarded/20k/50k gates garble, 1M passes LCD+DHT+DS18B20;
+         * 1-Wire reset detection rides stamps, not this edge). */
         {
             uint32_t released_mask = old_oe & ~gpio_state.gpio_oe;
             if (released_mask) {
                 uint32_t rel_new = gpio_effective_pins();
                 uint32_t rel_changed = (pre_restore_pins ^ rel_new) & released_mask;
-                if (rel_changed) gpio_edge_record(rel_changed, rel_new);
+                double now = gpio_now_cycles();
+                while (rel_changed) {
+                    int b = __builtin_ctz(rel_changed); rel_changed &= rel_changed - 1;
+                    if ((gpio_low_active & (1u << b)) && (now - gpio_low_since[b]) >= 1000000.0)
+                        gpio_edge_record(1u << b, rel_new);
+                }
             }
         }
-        /* SS-pad watch (SPI0 CSn = GP17): mirror the CS level into the
-         * attached SPI device so bit-banged-CS guests get correct mirror
-         * framing. Scoped by device.cs != NULL — with no SPI device
-         * attached (parallel-LCD circuits where GP17 is a data pin) the
-         * watch must stay inert; unconditional calls perturbed HD44780
-         * decode. spimirror_spi_cs dedups same-level reports. */
-        if (spi_device_cs_attached(0)) {
+        /* Track driven-LOW dwell starts (release gate above). */
+        {
+            uint32_t now_drv_low = (gpio_state.gpio_oe & ~gpio_effective_pins()) & 0x3FFFFFFFu;
+            uint32_t entered = now_drv_low & ~gpio_low_active;
+            double now = gpio_now_cycles();
+            while (entered) { int b = __builtin_ctz(entered); entered &= entered - 1; gpio_low_since[b] = now; }
+            gpio_low_active = now_drv_low;
+        }
+        /* SS-pad watch (SPI0 CSn = GP17), identity-scoped: mirror
+         * framing is runner-side; firing into the mirror pushed CS
+         * events for parallel-LCD data pins (GP17=D4) and corrupted
+         * HD44780 decode. */
+        if (spi_device_watch_cs(0)) {
             uint32_t eff = gpio_effective_pins();
             spi_device_cs(0, ((eff >> 17) & 1u) ? 0 : 1);
         }
