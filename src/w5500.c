@@ -331,6 +331,7 @@ static void w5500_process_socket_cmd(w5500_t *dev, int sock) {
     w5500_socket_t *s = &dev->sockets[sock];
     uint8_t cmd = s->regs[W5500_Sn_CR];
     uint8_t mode = s->regs[W5500_Sn_MR];
+    uint8_t sr_before = s->regs[W5500_Sn_SR];
 
     if (cmd == 0) return;
 
@@ -648,6 +649,13 @@ static void w5500_process_socket_cmd(w5500_t *dev, int sock) {
 
     /* Command register auto-clears after execution */
     s->regs[W5500_Sn_CR] = 0x00;
+    /* Sn_CR/Sn_SR transition trace (same env gate as the SPI trace):
+     * names the stall point for socket-mode guests (SR stuck in
+     * SYN_SENT/LISTEN) and stays silent for MACRAW guests. */
+    if (w5500_tr_enabled())
+        fprintf(stderr, "[W5500-CMD] sock%d CR=0x%02X MR=0x%02X SR 0x%02X->0x%02X IR=0x%02X\n",
+                sock, cmd, mode, sr_before, s->regs[W5500_Sn_SR],
+                s->regs[W5500_Sn_IR]);
     /* pico-eth: INTn (active-low GPIO21) follows socket IR. The static
      * refresh probes whether this command targeted the board device. */
     w5500_board_refresh_int();
