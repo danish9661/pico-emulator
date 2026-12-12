@@ -51,6 +51,7 @@ gpio_state_t gpio_state;
 static uint32_t gpio_edge_mask[GPIO_EDGE_RING];
 static uint32_t gpio_edge_high[GPIO_EDGE_RING];
 static double   gpio_edge_cycle[GPIO_EDGE_RING];
+static uint8_t  gpio_edge_kind[GPIO_EDGE_RING]; /* 0=normal edge, 1=OE-release restore edge */
 static uint32_t gpio_edge_head;   /* next write */
 static uint32_t gpio_edge_tail;   /* next read */
 static uint32_t gpio_edge_drops;
@@ -58,9 +59,7 @@ static uint32_t gpio_edge_drops;
 static uint32_t gpio_edge_last_mask;
 static uint32_t gpio_edge_last_high;
 static double   gpio_edge_last_cycle;
-/* Driven-LOW dwell tracking for the release-edge gate (bank0 pins). */
-static double   gpio_low_since[32];
-static uint32_t gpio_low_active;
+static uint8_t  gpio_edge_last_kind;
 
 static inline double gpio_now_cycles(void) {
     uint32_t cpus = timing_config.cycles_per_us ? timing_config.cycles_per_us : 1;
@@ -68,7 +67,7 @@ static inline double gpio_now_cycles(void) {
          + (double)timing_config.cycle_accumulator;
 }
 
-static inline void gpio_edge_record(uint32_t changed, uint32_t new_driven) {
+static inline void gpio_edge_record_kind(uint32_t changed, uint32_t new_driven, uint8_t kind) {
     if (!changed) return;
     uint32_t next = (gpio_edge_head + 1u) % GPIO_EDGE_RING;
     if (next == gpio_edge_tail) {
@@ -79,7 +78,11 @@ static inline void gpio_edge_record(uint32_t changed, uint32_t new_driven) {
     gpio_edge_mask[gpio_edge_head] = changed;
     gpio_edge_high[gpio_edge_head] = new_driven;
     gpio_edge_cycle[gpio_edge_head] = gpio_now_cycles();
+    gpio_edge_kind[gpio_edge_head] = kind;
     gpio_edge_head = next;
+}
+static inline void gpio_edge_record(uint32_t changed, uint32_t new_driven) {
+    gpio_edge_record_kind(changed, new_driven, 0);
 }
 
 void gpio_edges_reset(void) {
@@ -89,7 +92,7 @@ void gpio_edges_reset(void) {
     gpio_edge_last_mask = 0;
     gpio_edge_last_high = 0;
     gpio_edge_last_cycle = 0;
-    gpio_low_active = 0;
+    gpio_edge_last_kind = 0;
 }
 
 int picoemu_gpio_edge_pending(void) {
@@ -103,6 +106,7 @@ int picoemu_gpio_edge_pop(void) {
     gpio_edge_last_mask = gpio_edge_mask[gpio_edge_tail];
     gpio_edge_last_high = gpio_edge_high[gpio_edge_tail];
     gpio_edge_last_cycle = gpio_edge_cycle[gpio_edge_tail];
+    gpio_edge_last_kind = gpio_edge_kind[gpio_edge_tail];
     gpio_edge_tail = (gpio_edge_tail + 1u) % GPIO_EDGE_RING;
     return 1;
 }
@@ -110,6 +114,7 @@ int picoemu_gpio_edge_pop(void) {
 uint32_t picoemu_gpio_edge_mask(void) { return gpio_edge_last_mask; }
 uint32_t picoemu_gpio_edge_high(void) { return gpio_edge_last_high; }
 double picoemu_gpio_edge_cycle(void) { return gpio_edge_last_cycle; }
+uint32_t picoemu_gpio_edge_kind(void) { return gpio_edge_last_kind; }
 uint32_t picoemu_gpio_edge_drops(void) { return gpio_edge_drops; }
 
 /* Pins the emulator itself drives as inputs (W5500 INTn GPIO21,
@@ -644,33 +649,19 @@ void gpio_write32(uint32_t addr, uint32_t val) {
             }
             i2c_bb_observe(old_pins, gpio_effective_pins());
         }
-        /* Release transitions (host-release protocols: DHT wake):
-         * record the restored HIGH only after a long LOW dwell
-         * (>=1M cycles ≈ 5ms; DHT wake is 18ms). Shorter releases are
-         * init-cascade OE toggles on multi-pin strobed buses whose
-         * spurious edges corrupted HD44780 nibble decode (bisected:
-         * unguarded/20k/50k gates garble, 1M passes LCD+DHT+DS18B20;
-         * 1-Wire reset detection rides stamps, not this edge). */
+        /* Release transitions (host-release protocols: DHT/1-Wire
+         * wake): record the restored HIGH as a KIND=1 edge. No dwell
+         * gate — dwell windows overlap with init-cascade OE toggles
+         * on strobed buses (bisected 20k/50k/200k/1M). The runner
+         * drops kind=1 edges for parallel-HD44780 endpoints only;
+         * host-release protocol models (DHT/1-Wire) consume them. */
         {
             uint32_t released_mask = old_oe & ~gpio_state.gpio_oe;
             if (released_mask) {
                 uint32_t rel_new = gpio_effective_pins();
                 uint32_t rel_changed = (pre_restore_pins ^ rel_new) & released_mask;
-                double now = gpio_now_cycles();
-                while (rel_changed) {
-                    int b = __builtin_ctz(rel_changed); rel_changed &= rel_changed - 1;
-                    if ((gpio_low_active & (1u << b)) && (now - gpio_low_since[b]) >= 1000000.0)
-                        gpio_edge_record(1u << b, rel_new);
-                }
+                if (rel_changed) gpio_edge_record_kind(rel_changed, rel_new, 1);
             }
-        }
-        /* Track driven-LOW dwell starts (release gate above). */
-        {
-            uint32_t now_drv_low = (gpio_state.gpio_oe & ~gpio_effective_pins()) & 0x3FFFFFFFu;
-            uint32_t entered = now_drv_low & ~gpio_low_active;
-            double now = gpio_now_cycles();
-            while (entered) { int b = __builtin_ctz(entered); entered &= entered - 1; gpio_low_since[b] = now; }
-            gpio_low_active = now_drv_low;
         }
         /* SS-pad watch (SPI0 CSn = GP17), identity-scoped: mirror
          * framing is runner-side; firing into the mirror pushed CS

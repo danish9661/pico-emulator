@@ -128,6 +128,7 @@ void gpio_edges_reset(void);
 int  picoemu_gpio_edge_pending(void);
 int  picoemu_gpio_edge_pop(void);
 uint32_t picoemu_gpio_edge_mask(void);
+uint32_t picoemu_gpio_edge_kind(void); /* 0=normal, 1=OE-release restore edge */
 uint32_t picoemu_gpio_edge_high(void);
 double   picoemu_gpio_edge_cycle(void);
 uint32_t picoemu_gpio_edge_drops(void);
