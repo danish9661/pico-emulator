@@ -1471,7 +1471,10 @@ skip_fuse:
         /* Scan for picobin IMAGE_DEF block to get entry point */
         picobin_info_t pbi = picobin_scan(cpu.flash, 4096);
         if (pbi.found && pbi.entry_pc != 0) {
-            /* Direct boot from picobin entry point */
+            /* Direct boot from picobin entry point. Bootrom first
+             * copies the boot2 region (16KB) to SRAM — second-stage
+             * helpers are called at their SRAM addresses. */
+            memcpy(rv_bus.sram, cpu.flash, 0x4000);
             rv_cpu_reset(&rv_cores[0], pbi.entry_pc);
             if (pbi.entry_sp != 0)
                 rv_cores[0].x[2] = pbi.entry_sp;  /* SP */

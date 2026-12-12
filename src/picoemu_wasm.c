@@ -231,6 +231,10 @@ void picoemu_reset(void) {
             rv_cpu_reset(&rv_cores[0], elf_entry_point_get());
             if (pbi.found && pbi.entry_sp != 0) rv_cores[0].x[2] = pbi.entry_sp;
         } else if (pbi.found && pbi.entry_pc != 0) {
+            /* RP2350 bootrom copies the boot2 region (first 16KB of
+             * flash: picobin + second stage) to SRAM before entry;
+             * second-stage helpers are called at SRAM addresses. */
+            memcpy(rv_bus.sram, cpu.flash, 0x4000);
             rv_cpu_reset(&rv_cores[0], pbi.entry_pc);
             if (pbi.entry_sp != 0) rv_cores[0].x[2] = pbi.entry_sp;
             /* RP2350 bootrom handoff: a0 = boot flags (0), a1 = picobin
@@ -893,6 +897,11 @@ void picoemu_set_debug(int on, int core) {
     }
 }
 void picoemu_set_semihosting(int on) { semihosting_enabled = on ? 1 : 0; }
+/* RVDIAG-TEMP: hart0 register peek for boot tracing (remove after). */
+uint32_t picoemu_rv_reg(int n) {
+    if (current_arch != ARCH_RV32 || n < 0 || n > 31) return 0;
+    return rv_cores[0].x[n];
+}
 
 /* Flash persistence via MEMFS (/flash.bin + /persist for IDBFS) */
 int picoemu_flash_save(void) {
