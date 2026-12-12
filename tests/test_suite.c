@@ -10059,9 +10059,11 @@ TEST(test_spi_rp2350_base_routes_spi0_w6300) {
     mem_write32(0x40080000 + 0x000, 0x07);
     mem_write32(0x40080000 + 0x010, 0x02);
     mem_write32(0x40080000 + 0x004, 0x02);
-    /* RP2350 SIO map (interleaved): OE_SET=0x38, OUT_CLR=0x20. */
-    mem_write32(SIO_BASE_GPIO + 0x38, (1u << 16));
-    mem_write32(SIO_BASE_GPIO + 0x20, (1u << 16));
+    /* CS16 low via gpio_write32 (OE first): mem_write32 SIO aliases route
+     * to sio_write32, which does NOT forward to the gpio CS watch — the
+     * driver's gpio_put does (same pattern as the PIO-QSPI bridge test). */
+    gpio_write32(SIO_BASE_GPIO + 0x38, (1u << 16)); /* OE_SET (RP2350 interleaved map) */
+    gpio_write32(SIO_BASE_GPIO + 0x20, (1u << 16)); /* OUT_CLR: CS low */
     mem_write32(0x40080000 + 0x008, W6300_OPCODE(0, 0));
     (void)mem_read32(0x40080000 + 0x008);
     mem_write32(0x40080000 + 0x008, (W6300_CIDR2 >> 8) & 0xFF);
@@ -10072,7 +10074,7 @@ TEST(test_spi_rp2350_base_routes_spi0_w6300) {
     (void)mem_read32(0x40080000 + 0x008);
     mem_write32(0x40080000 + 0x008, 0xFF);
     uint8_t cidr2 = (uint8_t)mem_read32(0x40080000 + 0x008);
-    mem_write32(SIO_BASE_GPIO + 0x18, (1u << 16)); /* OUT_SET: release CS */
+    gpio_write32(SIO_BASE_GPIO + 0x18, (1u << 16)); /* OUT_SET: release CS */
     membus_rp2350_mode = 0;
     w6300_board_detach();
     ASSERT_EQ(0x11, (int)cidr2, "CIDR2 should read 0x11 over RP2350 SPI0 base");
