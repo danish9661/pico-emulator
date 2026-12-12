@@ -27,6 +27,27 @@
 #include <string.h>
 #include "sdd.h"
 
+#ifdef __EMSCRIPTEN__
+#include <emscripten/emscripten.h>
+/* Synchronous JS exchange hook: returns the MISO byte for this clock
+ * (0..255) or -1 when no JS model is registered, letting the runner's
+ * bridge models answer full-duplex protocols (MFRC522/SD/MCP3008)
+ * in the same byte the guest clocks — the post-hoc ring drain is one
+ * byte late for simultaneous-exchange models. The runner installs
+ * globalThis.__picoemuSpiXfer = (mosi, byteIndex) => byte|null. */
+EM_JS(int, picoemu_spimirror_js_xfer, (int mosi, int idx), {
+    var fn = globalThis.__picoemuSpiXfer;
+    if (typeof fn !== 'function') return -1;
+    var r = fn(mosi & 0xff, idx);
+    return (typeof r === 'number' && isFinite(r)) ? (r & 0xff) : -1;
+});
+static int spimirror_js_xfer(uint8_t mosi, int idx) {
+    return picoemu_spimirror_js_xfer((int)mosi, idx);
+}
+#else
+static int spimirror_js_xfer(uint8_t mosi, int idx) { (void)mosi; (void)idx; return -1; }
+#endif
+
 #define SPIMIRROR_RING_BITS  12
 #define SPIMIRROR_RING_SIZE  (1u << SPIMIRROR_RING_BITS)
 #define SPIMIRROR_RING_MASK  (SPIMIRROR_RING_SIZE - 1u)
@@ -62,9 +83,18 @@ typedef struct {
     int spi_bus;
 } sdd_spimirror_devctx_t;
 
+static int spimirror_frame_idx = 0;
+
 static uint8_t spimirror_spi_xfer(void *ctx, uint8_t mosi) {
     (void)ctx;
+    (void)ctx;
     spimirror_push((uint16_t)mosi);
+    /* Synchronous JS model answer for THIS byte (when registered). The
+     * ring entry above remains the observer/protocol-lane record; the
+     * runner must not re-exchange drained bytes when the hook is live
+     * (it checks its own registration flag). */
+    int jr = spimirror_js_xfer(mosi, spimirror_frame_idx++);
+    if (jr >= 0) return (uint8_t)jr;
     if (spimirror_inj_tail != spimirror_inj_head) {
         uint8_t v = spimirror_inject[spimirror_inj_tail %
                                      SPIMIRROR_INJECT_SIZE];
@@ -79,6 +109,7 @@ static void spimirror_spi_cs(void *ctx, int cs_active) {
     if (!d || d->spi_bus < 0 || d->spi_bus > 1) return;
     if (spimirror_last_cs[d->spi_bus] == (cs_active ? 1 : 0)) return;
     spimirror_last_cs[d->spi_bus] = cs_active ? 1 : 0;
+    if (cs_active) spimirror_frame_idx = 0;
     spimirror_push(cs_active ? SPIMIRROR_EVT_CS_ASSERT(d->spi_bus)
                              : SPIMIRROR_EVT_CS_DEASSERT(d->spi_bus));
 }
@@ -93,6 +124,7 @@ void spimirror_reset(void) {
     spimirror_head = spimirror_tail = spimirror_drops = 0;
     spimirror_inj_head = spimirror_inj_tail = 0;
     spimirror_last_cs[0] = spimirror_last_cs[1] = -1;
+    spimirror_frame_idx = 0;
 }
 
 int picoemu_spimirror_pending(void) {

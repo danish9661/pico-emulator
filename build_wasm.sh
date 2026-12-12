@@ -66,7 +66,7 @@ EXPORTS='[
   "_picoemu_sdcard_load","_picoemu_emmc_load",
   "_picoemu_net_enable","_picoemu_net_enable6300","_picoemu_sdd_add","_picoemu_sdd_add_keep","_picoemu_sdd_reset",  "_picoemu_eth_push_rx",
   "_picoemu_jsmirror_pending","_picoemu_jsmirror_drops","_picoemu_jsmirror_pop",
-  "_picoemu_jsmirror_set_map",
+  "_picoemu_jsmirror_set_map","_picoemu_jsmirror_set_regmap",
   "_picoemu_spimirror_pending","_picoemu_spimirror_drops","_picoemu_spimirror_pop",
   "_picoemu_spimirror_inject",
   "_picoemu_adc_set","_picoemu_adc_get","_picoemu_pwm_read","_picoemu_cycle_count","_picoemu_time_us",

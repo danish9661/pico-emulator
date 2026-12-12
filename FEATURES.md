@@ -1,0 +1,180 @@
+# What pico-emu Emulates
+
+This page lists what works on each chip and what is not emulated yet. The
+browser build (`web/picoemu.wasm.js` / `web/picoemu.wasm.wasm`, built by
+`build_wasm.sh`) is what the OpenHW Studio simulator loads; the frontend
+keeps byte-identical mirrors in `src/engines/pico-emu/` and
+`public/vendor/board-engines/pico-emu/` (sha256 in the build commit).
+
+## Support matrix
+
+<!-- chip-matrix:begin -->
+✅ works &nbsp;·&nbsp; ⏳ on the chip, not emulated yet &nbsp;·&nbsp; — not on this chip
+
+| | RP2040 (M0+) | RP2350 (M33) | RP2350 (RV32/Hazard3) |
+|---|:---:|:---:|:---:|
+| CPU | ✅ | ✅ | ⏳ |
+| **Buses and storage** | | | |
+| GPIO (SIO) · UART · I2C · SPI | ✅ | ✅ | ✅ |
+| PIO (SM0–3 ×2 blocks) | ✅ | ✅ | ✅ |
+| PWM (8 slices) | ✅ | ✅ | ✅ |
+| ADC (4 ch + temp) | ✅ | ✅ | ✅ |
+| DMA (12 ch) | ✅ | ✅ | ✅ |
+| Timers · Watchdog · RTC | ✅ | ✅ | ✅ |
+| USB device (CDC) | ✅ | ✅ | ✅ |
+| SD/eMMC (SPI device) | ✅ | ✅ | ✅ |
+| **Wireless and network** | | | |
+| Wi-Fi via CYW43 (Pico W / 2 W boards) | ✅ | ✅ | — |
+| Bluetooth LE via CYW43 | ⏳ | ⏳ | — |
+| Ethernet via W5500 (Pico-Eth boards) | ✅ | ✅ | — |
+| **Analog and audio** | | | |
+| I2S (no HW block; PIO-based) | ✅ | ✅ | ✅ |
+| **Clocks** | | | |
+| PLL · clocks/YAML freq | ✅ | ✅ | ✅ |
+| Flash load (UF2/ELF, bounds-checked) | ✅ | ✅ | ✅ |
+<!-- chip-matrix:end -->
+
+- Pico W / Pico 2 W carry the CYW43 Wi-Fi/BLE chip; plain Pico / Pico 2 do
+  not. Pico-Eth boards carry a W5500 Ethernet controller on SPI.
+- RP2040/RP2350 have **no hardware I2S peripheral**: I2S is PIO-based on
+  silicon, and the simulator taps PIO/GPIO pin streams to decode it (see
+  I2S below).
+- There is **no LTDC (or any parallel-RGB LCD controller) on RP2040 or
+  RP2350 silicon** — that peripheral is STM32-only and not emulated here.
+
+## Chips
+
+| Chip | CPU | Notes |
+|------|-----|-------|
+| RP2040 | Cortex-M0+ ×2 @ up to 200 MHz (sim) | Pico, Pico W, Pico-Eth boards. Dual-core PIO, 8×PWM, 4×ADC (GP26–29). |
+| RP2350 (ARM) | Cortex-M33 ×2 @ up to 150 MHz (sim) | Pico 2, Pico 2 W, Pico 2-Eth. FPU present in silicon; the M33 core here has no FPU (firmware using FPUs at runtime will misbehave — known limitation, float math in guest code must be avoided or emulated). |
+| RP2350 (RISC-V) | Hazard3 RV32IMA(Zicsr) ×2 | Alternate personality of the same silicon; `arch=rv32` board attr. |
+
+Every chip starts the way real silicon does: the bootrom image loads from
+flash (UF2/ELF), the vector table from flash[0] is honoured, and app code
+runs from SRAM/flash as linked. Firmware that relies on absolute-address
+RP2350 “pad” blocks is handled by the UF2 loader (skipped, bounds-checked).
+
+## CPU and memory
+
+- **M0+** (`cpu.c`/`instructions.c`): O(1) dispatch, thumb-1 + selected
+  thumb-2, SIO atomic bit-band aliases, WFI fast-forward (counted in cycle
+  units). Integrated cache + optional JIT (`-jit` native; browser build
+  uses the fused-loop JIT paths in `picoemu_wasm.c`).
+- **M33** (`rp2350_arm/m33_cpu.c`): Thumb-2, NVIC, MPU; **no FPU** — see
+  known limitations.
+- **RV32** (`rp2350_rv/`): Hazard3 RV32IMAC(Zicsr), CLINT, own membus/periph
+  layer for the RP2350 memory map.
+- **Interrupts**: NVIC models with correct IRQ numbering per chip
+  (e.g. IO-BANK0 on IRQ21 for RP2350 vs 13 for RP2040).
+
+## PIO
+
+- Both PIO blocks with full instruction execution (SM0–3 each), pin
+  direction/value/funcmux, IRQ flag/tx/rx FIFOs (`pio.c`).
+- The simulator runner pumps PIO state machines that drive WS2812-style
+  single-wire protocols via the RX-FIFO mirror (NeoPixel cells pass).
+
+## Timers, PWM, watchdog, RTC
+
+- 4× 64-bit timers with alarms, xosc/llp clocks (`timer.c`/`clocks.c`);
+  the runner pins the guest clock at boot (reboots reset it to the 1 MHz
+  fast-forward default otherwise).
+- 8 PWM slices (fractional divider, phase-correct) — servo/buzzer cells
+  pass via hardware-PWM register programming.
+- Watchdog: registers modelled; the *countdown* is driven by the runner
+  poll (the core has no decrement path) — expiry sets WDT TRIGGER for a
+  true reboot (`pico-runner.ts` WDT poll).
+
+## ADC
+
+- 4-channel SAR + temperature sensor (`adc.c`); the runner injects GP26–28
+  levels per tick (`_picoemu_adc_set`). GP29 is the internal temp channel.
+
+## I2C · SPI · UART
+
+- Dual DW-apb I2C and dual PL022 SPI (`i2c.c`, `spi.c`): transfers execute
+  synchronously at DR/FIFO writes; attached SDD devices answer in-byte.
+- **JS mirrors (browser build)**: `sdd_jsmirror.c` (I2C slaves) and
+  `sdd_spimirror.c` (SPI slave) expose ring buffers + a synchronous JS
+  exchange hook to the runner, so host component models answer in the
+  same byte the guest clocks. The I2C mirror supports three addressing
+  models per address — legacy byte-stream (1-byte registers), register
+  map with stride (`picoemu_jsmirror_set_regmap`, multi-byte registers),
+  and pointer-less stream (command devices) — selected per device by the
+  runner from the component's declared mirror mode.
+- Dual PL011 UART with RX/TX fifos; USB-CDC device mode via `usbdev.c`.
+
+## USB stdio
+
+- USB device controller + CDC (`usbdev.c`): Pico USB-Serial (`Serial`)
+  enumerates when the board attr `usbCdc` is set; host input injects into
+  the CDC OUT endpoint.
+
+## Wireless (CYW43) status
+
+- The CYW43 model (`cyw43.c`, SPI to the PSoC) is in the engine; the
+  runner enables it for Pico W boards and relays traffic to the unified
+  gateway (`netLink`, `pico-runner.ts`). With a gateway room configured,
+  static-IP STA joins and TCP echo pass (`pico-wifi-lan.spec.js`).
+- BLE: HCI transport runs over the CYW43 bus; the runner's HCI uplink is
+  opt-in (board attr `ble: hci`). No gateway ⇒ no RF peer — cells must
+  not be marked passed on association alone.
+
+## I2S tap
+
+- There is no I2S hardware block on RP2040/RP2350; firmware bit-bangs or
+  PIO-generates I2S. The runner decodes BCK/WS/DATA pin-edge streams
+  (edge ring) into frames for MAX98357/PCM5102 models, and mic models
+  (INMP441/SPH0645) drive SD/DOUT on SCK falling edges at replay
+  granularity. Proven by bit-bang cells (`pico1-engproof.spec.js`:
+  exact sample values 0x40000000 → 0.5, frame counts).
+
+## Clocks / PLL
+
+- XOSC/PLL models (`clocks.c`); `_picoemu_set_clock` pins the active
+  clock (200 MHz RP2040 / 150 MHz RP2350 / tickMHz override). Tick
+  budgeting is in retired cycles (`_picoemu_cycle_count`) so guest
+  `micros()` timing matches cycle-accurate expectations.
+
+## Flash / UF2 loading
+
+- UF2 loader bounds-checks every block (magic, payload ≤256 B page,
+  256 B alignment, target inside flash with overflow-safe arithmetic);
+  RP2350 Absolute pad blocks are skipped. ELF loader checks program-header
+  table and segment file ranges against the file size and validates
+  destination regions before copying.
+
+## Known limitations
+
+- **M33 FPU not emulated**: runtime floating-point on RP2350-ARM returns
+  wrong results (integer-only firmware unaffected).
+- **SD over SPI (wire protocol) works** — CMD0/8/41/58/16/9/17/24 proven
+  byte-exact — but the SdFat **library** bulk-read path (DMA) does not
+  complete volume mount against the engine DMA pacing; raw-protocol
+  cells are the current proof surface (`pico1-engproof.spec.js`).
+- **DHT-family timing** now works on Pico (release-edge recording +
+  stamp-forwarding + fine slicing); on Pico 2 (RP2350) it is covered by
+  the variant sweep.
+- **SPI byte order is firmware-driver dependent**: browser-pack firmware
+  arrives bit-reversed in the mirror (pack SPI driver reverses in
+  software); the runner compensates when the compile source is the
+  browser pack. Backend-compiled firmware arrives correct. Do not apply
+  a global reversal.
+- **LTDC display is N/A-BY-SILICON** on RP2040/RP2350 (no such peripheral;
+  the model is an STM32F4-runner framebuffer sink with only VCC/GND pins).
+
+## Build and test pointers
+
+- Browser build: `bash build_wasm.sh` (pinned Emscripten in
+  `emsdk-version`; output `web/picoemu.wasm.js` + `web/picoemu.wasm.wasm`).
+- Native tests: `cmake -S . -B build-native && cmake --build build-native -j2 && ctest --test-dir build-native`.
+- Simulator cells: frontend `tests/e2e/pico-components.spec.js`,
+  `pico1-missing.spec.js`, `pico1-isolates.spec.js`, `pico1-engproof.spec.js`.
+
+## Version and mirrors
+
+- Engine HEAD: see `git log` in this repo (branch of record per release).
+- Browser mirrors (byte-identical, sha256-verified at publish time):
+  frontend `src/engines/pico-emu/` (primary) and
+  `public/vendor/board-engines/pico-emu/` (runtime fallback).

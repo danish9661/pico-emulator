@@ -121,6 +121,11 @@ void spi_device_cs(int spi_num, int cs_active) {
         s->device.cs(s->device.ctx, cs_active);
 }
 
+int spi_device_cs_attached(int spi_num) {
+    if (spi_num < 0 || spi_num > 1) return 0;
+    return spi_state[spi_num].device.cs != NULL;
+}
+
 /* Update interrupt status based on FIFO state */
 static void spi_update_irq(int spi_num) {
     spi_state_t *s = &spi_state[spi_num];

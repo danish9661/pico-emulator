@@ -7,6 +7,7 @@
 #include "devtools.h"
 #include "i2c.h"
 #include "i2c_bitbang.h"
+#include "spi.h"
 #include "timer.h"
 
 /* pico-eth (W5500-EVB-Pico) GPIO hook. w5500.c is always linked into
@@ -623,6 +624,7 @@ void gpio_write32(uint32_t addr, uint32_t val) {
             uint32_t new_driven = gpio_effective_pins();
             gpio_edge_record(old_pins ^ new_driven, new_driven);
         }
+        uint32_t pre_restore_pins = gpio_effective_pins();
         /* Open-drain release restore + bit-bang I2C slave bridge.
          * Real silicon with pulls-up returns a released line HIGH;
          * without this the IN latch keeps the last driven level and
@@ -637,6 +639,32 @@ void gpio_write32(uint32_t addr, uint32_t val) {
                 gpio_state.gpio_in |= (released & ~gpio_driven_mask);
             }
             i2c_bb_observe(old_pins, gpio_effective_pins());
+        }
+        /* Release transitions only: an OE release must also register its
+         * HIGH edge (released pin pulled up by the restore above), otherwise
+         * host-release protocols (DHT22 wake: host pulls low, releases,
+         * sensor ACKs) never see the release — the ring carried only the
+         * driven LOW. Recorded as a second delta restricted to released
+         * pins so all other edges keep the original pre-restore semantics
+         * (moving the main record after the restore perturbed HD44780
+         * parallel-LCD RS/D decoding with spurious pulses). */
+        {
+            uint32_t released_mask = old_oe & ~gpio_state.gpio_oe;
+            if (released_mask) {
+                uint32_t rel_new = gpio_effective_pins();
+                uint32_t rel_changed = (pre_restore_pins ^ rel_new) & released_mask;
+                if (rel_changed) gpio_edge_record(rel_changed, rel_new);
+            }
+        }
+        /* SS-pad watch (SPI0 CSn = GP17): mirror the CS level into the
+         * attached SPI device so bit-banged-CS guests get correct mirror
+         * framing. Scoped by device.cs != NULL — with no SPI device
+         * attached (parallel-LCD circuits where GP17 is a data pin) the
+         * watch must stay inert; unconditional calls perturbed HD44780
+         * decode. spimirror_spi_cs dedups same-level reports. */
+        if (spi_device_cs_attached(0)) {
+            uint32_t eff = gpio_effective_pins();
+            spi_device_cs(0, ((eff >> 17) & 1u) ? 0 : 1);
         }
         /* Detect edge/level events from pin value changes */
         gpio_detect_events(old_pins, gpio_effective_pins());
