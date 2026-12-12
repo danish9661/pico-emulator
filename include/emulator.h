@@ -124,7 +124,7 @@ typedef struct {
                                      * TST); set per-step in cpu_step, cleared
                                      * by exempt handlers. Transient. */
     uint32_t vfp_s[32];             /* VFP single-precision reg file (bits) */
-    uint32_t vfp_fpscr;             /* FPSCR: only NZCV (bits 31:28) modeled */
+    uint32_t vfp_fpscr;             /* FPSCR: NZCV/QC + DN/FZ/RMode + cumulative exception flags */
     /* MVE-Helium vector state (M33, integer subset): 8x128-bit Q regs
      * overlaid on the VFP S file (Q[n] = S[4n..4n+3], little-endian),
      * plus VPR (predication/mask, P0) and FPSCR.QC. Saved across
