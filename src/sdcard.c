@@ -419,13 +419,6 @@ uint8_t sdcard_spi_xfer(void *ctx, uint8_t mosi) {
     /* If we have a queued response, send it */
     if (sd->resp_pos < sd->resp_len) {
         uint8_t out = sd->resp[sd->resp_pos++];
-        if (getenv("PICOFLU_SD_TRACE") || getenv("PICOEMU_SD_TRACE")) {
-            static int budget18;
-            if (sd->resp_pos <= 20 && budget18 < 60) {
-                budget18++;
-                fprintf(stderr, "[SD] tx resp byte %02x (mosi=%02x pos=%d len=%d state=%d)\n", out, mosi, sd->resp_pos, sd->resp_len, sd->state);
-            }
-        }
 
         /* Check if we finished sending the response */
         if (sd->resp_pos >= sd->resp_len) {
@@ -512,11 +505,6 @@ uint8_t sdcard_spi_xfer(void *ctx, uint8_t mosi) {
     if (sd->cmd_pos >= 6) {
         /* Complete command received */
         sd->cmd_pos = 0;
-        if (getenv("PICOEMU_SD_TRACE"))
-            fprintf(stderr, "[SD] CMD%u arg=%08x crc=%02x\n",
-                    sd->cmd_buf[0] & 0x3F,
-                    (uint32_t)sd->cmd_buf[1] << 24 | sd->cmd_buf[2] << 16 |
-                    sd->cmd_buf[3] << 8 | sd->cmd_buf[4], sd->cmd_buf[5]);
         process_command(sd);
     }
 
@@ -543,8 +531,6 @@ void sdcard_gpio_hook(uint32_t eff_pins) {
     int lvl = (eff_pins >> sd_cs_pin) & 1u;
     if (lvl != sd_cs_level) {
         sd_cs_level = lvl;
-        if (getenv("PICOEMU_SD_TRACE"))
-            fprintf(stderr, "[SD] CS pin%d -> %d\n", sd_cs_pin, lvl);
         sdcard_spi_cs(sd_watch_card, lvl == 0);
     }
 }

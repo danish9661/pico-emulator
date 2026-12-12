@@ -74,14 +74,6 @@ static void rx_push(spi_state_t *s, uint16_t val) {
 }
 
 static uint16_t rx_pop(spi_state_t *s) {
-    if (getenv("PICOEMU_SD_TRACE")) {
-        static int budget = 400;
-        if (budget > 0) {
-            budget--;
-            fprintf(stderr, "[SPI] rx_pop spi=%d count=%d val=%02x\n", (int)(s - spi_state), s->rx_count,
-                    s->rx_count ? s->rx_fifo[s->rx_tail] : 0);
-        }
-    }
     if (s->rx_count == 0) return 0;
     uint16_t val = s->rx_fifo[s->rx_tail];
     s->rx_tail = (s->rx_tail + 1) % SPI_FIFO_SIZE;
