@@ -13,7 +13,7 @@ keeps byte-identical mirrors in `src/engines/pico-emu/` and
 
 | | RP2040 (M0+) | RP2350 (M33) | RP2350 (RV32/Hazard3) |
 |---|:---:|:---:|:---:|
-| CPU | ✅ | ✅ | ⏳ |
+| CPU | ✅ | ✅ | ✅ |
 | **Buses and storage** | | | |
 | GPIO (SIO) · UART · I2C · SPI | ✅ | ✅ | ✅ |
 | PIO (SM0–3 ×2 blocks) | ✅ | ✅ | ✅ |
@@ -26,7 +26,7 @@ keeps byte-identical mirrors in `src/engines/pico-emu/` and
 | SD/eMMC (SPI device) | ✅ | ✅ | ✅ |
 | **Wireless and network** | | | |
 | Wi-Fi via CYW43 (Pico W / 2 W boards) | ✅ | ✅ | — |
-| Bluetooth LE via CYW43 | ⏳ | ⏳ | — |
+| Bluetooth LE via CYW43 | ✅ | ✅ | — |
 | Ethernet via W5500 (Pico-Eth boards) | ✅ | ✅ | — |
 | **Analog and audio** | | | |
 | I2S (no HW block; PIO-based) | ✅ | ✅ | ✅ |
@@ -64,7 +64,10 @@ RP2350 “pad” blocks is handled by the UF2 loader (skipped, bounds-checked).
   uses the fused-loop JIT paths in `picoemu_wasm.c`).
 - **M33** (`rp2350_arm/m33_cpu.c`): Thumb-2, NVIC, MPU; **no FPU** — see
   known limitations.
-- **RV32** (`rp2350_rv/`): Hazard3 RV32IMAC(Zicsr), CLINT, own membus/periph
+- **RV32** (`rp2350_rv/`): Hazard3 RV32IMAC(Zicsr) + Zba/Zbb/Zbs/Zcb
+  subsets, CLINT, picobin LOAD_MAP segment-load emulation in the reset
+  path (SDK images boot to crt0/app entry; arch detected from picobin
+  IMAGE_TYPE / ELF machine type, not UF2 family), own membus/periph
   layer for the RP2350 memory map.
 - **Interrupts**: NVIC models with correct IRQ numbering per chip
   (e.g. IO-BANK0 on IRQ21 for RP2350 vs 13 for RP2040).
@@ -118,9 +121,13 @@ RP2350 “pad” blocks is handled by the UF2 loader (skipped, bounds-checked).
   runner enables it for Pico W boards and relays traffic to the unified
   gateway (`netLink`, `pico-runner.ts`). With a gateway room configured,
   static-IP STA joins and TCP echo pass (`pico-wifi-lan.spec.js`).
-- BLE: HCI transport runs over the CYW43 bus; the runner's HCI uplink is
-  opt-in (board attr `ble: hci`). No gateway ⇒ no RF peer — cells must
-  not be marked passed on association alone.
+- BLE: full in-engine stack over the CYW43 bus — GATT responder
+  (loopback + room), legacy + Secure Connections (P-256 ECDH, f4/f5/f6)
+  + OOB SMP pairing with file-backed bonding (`-bond-file`), and HCI
+  forwarding to external controllers (RootCanal/Bumble/physical/VHCI/
+  Zephyr verified). The runner's HCI uplink is opt-in (board attr
+  `ble: hci`). No gateway ⇒ no RF peer — cells must not be marked
+  passed on association alone.
 
 ## I2S tap
 
@@ -150,10 +157,13 @@ RP2350 “pad” blocks is handled by the UF2 loader (skipped, bounds-checked).
 
 - **M33 FPU not emulated**: runtime floating-point on RP2350-ARM returns
   wrong results (integer-only firmware unaffected).
-- **SD over SPI (wire protocol) works** — CMD0/8/41/58/16/9/17/24 proven
-  byte-exact — but the SdFat **library** bulk-read path (DMA) does not
-  complete volume mount against the engine DMA pacing; raw-protocol
-  cells are the current proof surface (`pico1-engproof.spec.js`).
+- **SD over SPI works end-to-end with the SdFat library**: CS is
+  driven from the guest's GPIO (pin-scoped watch), R1 responses carry
+  the spec fill byte, CMD12 stops multi-block streams mid-flight,
+  CMD59-gated real CRC16-CCITT data blocks, and SPI-RX DMA is
+  streaming (byte-paced) rather than snapshot-at-trigger. Diag guest
+  `test-firmware/arduino/sdfatdiag` mounts + reads (MOUNT-OK,
+  READ=23); raw-protocol cells remain green.
 - **DHT-family timing** now works on Pico (OE-release edges recorded
   kind=1 in the edge ring; the runner suppresses kind=1 edges only for
   parallel-HD44780 endpoints, whose init OE toggles otherwise corrupt
@@ -169,9 +179,13 @@ RP2350 “pad” blocks is handled by the UF2 loader (skipped, bounds-checked).
 
 ## Performance baselines (measured 2026-12-12, host node, engine wasm only)
 
-- RP2350-RV tick image: ~160 MIPS step throughput; RP2350-M33 busy
-  guest (gpio test): ~35 MIPS step-returned (WFI-adjacent sleeps
-  included — indicative only).
+- Browser module (Node, unpaced step throughput): RV32 littleos
+  ~144 MIPS; paced realtime at 1x throttle: M0+ littleos ~1.2x,
+  M33 littleos ~0.9x, RV32 littleos ~0.5x (simple RV32 loop guests
+  ~0.8x), MicroPython ~1.0x. The 2x throttle delivers >1x on ARM
+  heavy guests (M33 ~1.8x). Native bench (`picoemu_bench`):
+  interpreter ~75 MIPS, block JIT ~125 MIPS, fused loops ~840
+  MIPS on synthetic compute loops.
 - Engine process RSS (node, wasm module + one boot): ~90–160 MB.
   Full simulator page + Pico run in Chromium: ~0.8 GB renderer
   (watchdog-observed) — within the ≤512 MB engine / ≤2 GB page
