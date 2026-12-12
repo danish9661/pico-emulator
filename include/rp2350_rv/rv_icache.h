@@ -28,6 +28,8 @@ enum {
     RVCLS_C_SRLI, RVCLS_C_SRAI, RVCLS_C_ANDI,
     RVCLS_C_SUB, RVCLS_C_XOR, RVCLS_C_OR, RVCLS_C_AND,
     RVCLS_C_LW, RVCLS_C_SW, RVCLS_C_LWSP, RVCLS_C_SWSP,
+    RVCLS_C_ADDI4SPN, RVCLS_C_LBU, RVCLS_C_LHU, RVCLS_C_LH,
+    RVCLS_C_SB, RVCLS_C_SH,
     RVCLS_C_SLLI, RVCLS_C_MV, RVCLS_C_ADD, RVCLS_C_JR, RVCLS_C_JALR,
     RVCLS_C_BEQZ, RVCLS_C_BNEZ, RVCLS_C_J, RVCLS_C_JAL,
     RVCLS_OP_LUI, RVCLS_OP_AUIPC, RVCLS_OP_JAL, RVCLS_OP_JALR,
@@ -156,6 +158,23 @@ static inline void rv_icache_predecode(rv_icache_entry_t *e) {
             } else if (f3c == 6) {
                 e->imm = (int32_t)(((ci >> 7) & 0x38) | ((ci >> 4) & 0x4) | ((ci << 1) & 0x40));
                 e->cls = RVCLS_C_SW;
+            } else if (f3c == 0) {
+                uint32_t nzuimm = ((ci >> 1) & 0x3C0) | ((ci >> 7) & 0x30) |
+                                  ((ci >> 2) & 0x8) | ((ci >> 4) & 0x4);
+                if (nzuimm != 0) {
+                    e->imm = (int32_t)nzuimm;
+                    e->cls = RVCLS_C_ADDI4SPN;
+                } else {
+                    /* Zcb: op=(ci>>5)&3: 0=C.LBU 1=C.LHU 2=C.LH (3=reserved/SB/SH space) */
+                    uint32_t op = (ci >> 5) & 3;
+                    if (op == 0) e->cls = RVCLS_C_LBU;
+                    else if (op == 1) e->cls = RVCLS_C_LHU;
+                    else if (op == 2) e->cls = RVCLS_C_LH;
+                }
+            } else if (f3c == 1) {
+                e->cls = RVCLS_C_SB;
+            } else if (f3c == 3) {
+                e->cls = RVCLS_C_SH;
             }
             return;
         }

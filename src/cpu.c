@@ -1353,6 +1353,13 @@ void jit_invalidate_addr(uint32_t addr) {
     if (!jit_enabled) return;
     /* RAM writes: JIT blocks never contain RAM PCs, so nothing to do */
     if (addr >= RAM_BASE && addr < RAM_TOP) return;
+    /* Peripheral/other stores can never overlap a compiled block
+     * (blocks exist only at flash/ROM PCs) — gating the 16K-entry
+     * scan to those windows avoids a full-cache sweep per MMIO
+     * store (measured ~100x slowdown on the W6300 guest in WASM). */
+    if (!((addr >= FLASH_BASE && addr < FLASH_BASE + FLASH_SIZE) ||
+          addr < ROM_SIZE))
+        return;
     /* Rare: flash/ROM write (e.g. ROM flash_range_program) */
     for (int i = 0; i < JIT_CACHE_BLOCKS; i++) {
         if (jit_cache[i].start_pc == ICACHE_TAG_EMPTY) continue;
@@ -1366,6 +1373,10 @@ void jit_invalidate_addr(uint32_t addr) {
 void jit_invalidate_range(uint32_t addr, uint32_t size) {
     if (!jit_enabled) return;
     if (addr >= RAM_BASE && addr < RAM_TOP) return;
+    if (!((addr >= FLASH_BASE && addr < FLASH_BASE + FLASH_SIZE) ||
+          (addr + size >= FLASH_BASE && addr < FLASH_BASE + FLASH_SIZE) ||
+          addr < ROM_SIZE))
+        return;
     for (int i = 0; i < JIT_CACHE_BLOCKS; i++) {
         if (jit_cache[i].start_pc == ICACHE_TAG_EMPTY) continue;
         uint32_t blk_end = jit_cache[i].start_pc + (uint32_t)jit_cache[i].length * 2;

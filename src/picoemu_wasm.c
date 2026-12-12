@@ -620,11 +620,12 @@ int picoemu_step(int n_instructions) {
                 if (!rv_rom_intercept(&rv_cores[1]))
                     rv_run_block(&rv_cores[1], 1024);
             }
-            /* Advance PIO + USB batched every 64th iteration (ARM-path
-             * parity): per-instruction ticks cost ~4x on RV32 guests
-             * (measured 0.24x realtime). CLINT still ticks per insn. */
+            /* PIO every iteration (W6300 PIO-QSPI bridge depends on
+             * per-step SM progression; batching it starved DMA
+             * completion — measured eth6300 guest stuck). USB/UART
+             * batched every 64th (ARM-path parity). */
+            pio_step();
             if ((total & 0x3F) == 0) {
-                pio_step();
                 usb_step();
                 uart_tick();
             }
@@ -818,9 +819,11 @@ int picoemu_step(int n_instructions) {
                     }
                 }
             }
-            /* Batch peripheral ticks: every 64th ARM iteration. */
+            /* PIO every iteration (W6300 PIO-QSPI bridge needs
+             * per-step SM progression — batching starved DMA
+             * completion, measured eth6300 stuck). USB/UART batched. */
+            pio_step();
             if ((total & 0x3F) == 0) {
-                pio_step();
                 usb_step();
                 uart_tick();
             }

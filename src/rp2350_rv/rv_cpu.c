@@ -546,6 +546,33 @@ int rv_cpu_step(rv_cpu_state_t *cpu) {
                         rv_write32(cpu, addr, cpu->x[rs2]);
                         break;
                     }
+                    case RVCLS_C_ADDI4SPN:
+                        if (rd) cpu->x[rd] = cpu->x[2] + (uint32_t)imm;
+                        break;
+                    case RVCLS_C_LBU:
+                        if (rd) cpu->x[rd] = rv_read8(cpu, cpu->x[rs1]);
+                        break;
+                    case RVCLS_C_LHU: {
+                        uint32_t addr = cpu->x[rs1];
+                        if (addr & 1) { rv_trap_enter(cpu, MCAUSE_LOAD_MISALIGNED, addr); return 0; }
+                        if (rd) cpu->x[rd] = rv_read16(cpu, addr);
+                        break;
+                    }
+                    case RVCLS_C_LH: {
+                        uint32_t addr = cpu->x[rs1];
+                        if (addr & 1) { rv_trap_enter(cpu, MCAUSE_LOAD_MISALIGNED, addr); return 0; }
+                        if (rd) cpu->x[rd] = (uint32_t)(int32_t)(int16_t)rv_read16(cpu, addr);
+                        break;
+                    }
+                    case RVCLS_C_SB:
+                        rv_write8(cpu, cpu->x[rs1], (uint8_t)cpu->x[rs2]);
+                        break;
+                    case RVCLS_C_SH: {
+                        uint32_t addr = cpu->x[rs1];
+                        if (addr & 1) { rv_trap_enter(cpu, MCAUSE_STORE_MISALIGNED, addr); return 0; }
+                        rv_write16(cpu, addr, (uint16_t)cpu->x[rs2]);
+                        break;
+                    }
                     case RVCLS_C_LWSP: {
                         uint32_t addr = cpu->x[2] + (uint32_t)imm;
                         if (addr & 3) { rv_trap_enter(cpu, MCAUSE_LOAD_MISALIGNED, addr); return 0; }
@@ -2073,6 +2100,29 @@ int rv_run_block(rv_cpu_state_t *cpu, int budget) {
                         int taken = (f3c == 6) ? (v == 0) : (v != 0);
                         cpu->pc = taken ? pc + (uint32_t)off : pc + 2;
                         fast_done = 1;
+                    } else if (quad == 0 && f3c == 0) { /* C.ADDI4SPN / Zcb loads */
+                        uint32_t nzuimm = ((ci >> 1) & 0x3C0) | ((ci >> 7) & 0x30)
+                                        | ((ci >> 2) & 0x8) | ((ci >> 4) & 0x4);
+                        uint32_t rdp = 8 + ((ci >> 2) & 7);
+                        if (nzuimm != 0) {
+                            cpu->x[rdp] = cpu->x[2] + nzuimm;
+                            fast_done = 1; cpu->pc = pc + 2;
+                        } else {
+                            uint32_t op = (ci >> 5) & 3;
+                            uint32_t addr = cpu->x[8 + ((ci >> 7) & 7)];
+                            if (op == 0) { cpu->x[rdp] = rv_read8(cpu, addr); fast_done = 1; cpu->pc = pc + 2; }
+                            else if (op == 1 && !(addr & 1)) { cpu->x[rdp] = rv_read16(cpu, addr); fast_done = 1; cpu->pc = pc + 2; }
+                            else if (op == 2 && !(addr & 1)) { cpu->x[rdp] = (uint32_t)(int32_t)(int16_t)rv_read16(cpu, addr); fast_done = 1; cpu->pc = pc + 2; }
+                        }
+                    } else if (quad == 0 && f3c == 1) { /* C.SB (Zcb) */
+                        rv_write8(cpu, cpu->x[8 + ((ci >> 7) & 7)], (uint8_t)cpu->x[8 + ((ci >> 2) & 7)]);
+                        fast_done = 1; cpu->pc = pc + 2;
+                    } else if (quad == 0 && f3c == 3) { /* C.SH (Zcb) */
+                        uint32_t addr = cpu->x[8 + ((ci >> 7) & 7)];
+                        if (!(addr & 1)) {
+                            rv_write16(cpu, addr, (uint16_t)cpu->x[8 + ((ci >> 2) & 7)]);
+                            fast_done = 1; cpu->pc = pc + 2;
+                        }
                     } else if (quad == 0 && f3c == 2) { /* C.LW */
                         uint32_t off = ((ci >> 7) & 0x38) | ((ci >> 4) & 0x4) | ((ci << 1) & 0x40);
                         uint32_t addr = cpu->x[8 + ((ci >> 7) & 7)] + off;
