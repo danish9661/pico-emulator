@@ -106,4 +106,11 @@ uint32_t rv_bootrom_init(uint8_t *rom, uint32_t rom_size,
  * Returns 1 if intercepted (PC advanced to return address), 0 if not a ROM function. */
 int rv_rom_intercept(rv_cpu_state_t *cpu);
 
+/* 1 if pc is a ROM lookup/stub address that rv_rom_intercept() handles.
+ * The block runner stops BEFORE executing such a pc so the caller's
+ * intercept check runs it natively (executing the RET stub mid-block
+ * would return with argument registers untouched — e.g. the SDK's
+ * rom_func_lookup wrapper then jumps to the lookup code itself). */
+int rv_rom_is_stub_pc(uint32_t pc);
+
 #endif /* RV_BOOTROM_H */

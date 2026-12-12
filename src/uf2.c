@@ -2,6 +2,7 @@
 #include <string.h>
 #include <stdint.h>
 #include "emulator.h"
+#include "rp2350_rv/picobin.h"
 
 /* UF2 Block Structure (512 bytes) */
 typedef struct {
@@ -166,6 +167,30 @@ int load_uf2(const char *filename) {
 
     if (!family_detected)
         fprintf(stderr, "[LOADER] No family ID found — assuming RP2040\n");
+
+    /* Arch priority: the picobin IMAGE_TYPE in the payload is
+     * authoritative over the UF2 family magic. Browser/backend UF2
+     * packers emit wrong families for RISC-V images (RP2040
+     * 0xE48BFF56, RP2350-ARM) while the payload is RISC-V; the
+     * bootrom itself boots by IMAGE_TYPE. Only a single-arch block
+     * loop overrides — universal binaries carrying both ARM and
+     * RISC-V blocks keep the family-derived arch. (ELF loads get
+     * the same priority from e_machine in elf.c.) */
+    if (blocks_loaded > 0) {
+        picobin_info_t pbi = picobin_scan(cpu.flash, 4096);
+        int picobin_arch = FW_ARCH_UNKNOWN;
+        if (pbi.has_riscv_block && !pbi.has_arm_block) {
+            picobin_arch = FW_ARCH_RV32;
+        } else if (pbi.has_arm_block && !pbi.has_riscv_block) {
+            picobin_arch = pbi.is_rp2350 ? FW_ARCH_ARM_M33 : FW_ARCH_ARM_M0P;
+        }
+        if (picobin_arch != FW_ARCH_UNKNOWN && picobin_arch != detected_arch) {
+            fprintf(stderr,
+                    "[LOADER] Picobin IMAGE_TYPE overrides UF2 family arch %d -> %d\n",
+                    detected_arch, picobin_arch);
+            detected_arch = picobin_arch;
+        }
+    }
 
     /* DEBUG: Show first words of flash */
     uint32_t flash0, flash4;
