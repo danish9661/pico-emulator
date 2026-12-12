@@ -1468,16 +1468,22 @@ skip_fuse:
             rv_cores[1].debug_enabled = 1;
         }
 
-        /* Scan for picobin IMAGE_DEF block to get entry point */
-        picobin_info_t pbi = picobin_scan(cpu.flash, 4096);
+        /* Scan for the RISC-V picobin IMAGE_DEF block to get entry
+         * point + LOAD_MAP. Bootrom semantics: apply the block's
+         * LOAD_MAP (copy flash->SRAM per segment, clear storage==0
+         * regions) before jumping to the entry point with the
+         * bootrom handoff regs (a0=boot flags, a1=block address).
+         * Replaces build24's blind 16KB flash->SRAM pre-copy (not
+         * bootrom behavior; SDK flash images self-copy via crt0). */
+        picobin_info_t pbi = picobin_scan_arch(cpu.flash, 4096, 1);
         if (pbi.found && pbi.entry_pc != 0) {
-            /* Direct boot from picobin entry point. Bootrom first
-             * copies the boot2 region (16KB) to SRAM — second-stage
-             * helpers are called at their SRAM addresses. */
-            memcpy(rv_bus.sram, cpu.flash, 0x4000);
+            picobin_apply_load_map(&pbi, cpu.flash, rv_bus.flash_size,
+                                   rv_bus.sram, RV_SRAM_SIZE);
             rv_cpu_reset(&rv_cores[0], pbi.entry_pc);
             if (pbi.entry_sp != 0)
                 rv_cores[0].x[2] = pbi.entry_sp;  /* SP */
+            rv_cores[0].x[10] = 0;                /* a0 = boot flags */
+            rv_cores[0].x[11] = pbi.block_addr;   /* a1 = picobin block */
             fprintf(stderr, "[RV] Picobin boot: PC=0x%08X SP=0x%08X (%s)\n",
                     pbi.entry_pc, pbi.entry_sp,
                     pbi.is_riscv ? "RISC-V" : "ARM");
@@ -1502,8 +1508,17 @@ skip_fuse:
             rv_cores[0].x[11] = dtb_addr; /* a1 */
             fprintf(stderr, "[RV] Raw boot: PC=0x%08X a0=0 a1=0x%08X\n", raw_addr, dtb_addr);
         } else if (elf_entry_point_get()) {
-            /* ELF-loaded RISC-V image (no picobin): boot at ELF entry. */
+            /* ELF-loaded RISC-V image (no picobin entry): sync the
+             * ELF RAM segments load_elf placed in cpu.ram into the
+             * RV SRAM, apply any LOAD_MAP, boot at the ELF entry. */
+            memcpy(rv_bus.sram, cpu.ram,
+                   RAM_SIZE < RV_SRAM_SIZE ? RAM_SIZE : RV_SRAM_SIZE);
+            if (pbi.found)
+                picobin_apply_load_map(&pbi, cpu.flash, rv_bus.flash_size,
+                                       rv_bus.sram, RV_SRAM_SIZE);
             rv_cpu_reset(&rv_cores[0], elf_entry_point_get());
+            if (pbi.found && pbi.entry_sp != 0)
+                rv_cores[0].x[2] = pbi.entry_sp;  /* SP */
             fprintf(stderr, "[RV] ELF boot: PC=0x%08X\n", elf_entry_point_get());
         } else {
             /* Fallback: boot from ROM (bootrom sets SP and jumps to flash) */

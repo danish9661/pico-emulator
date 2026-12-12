@@ -223,24 +223,37 @@ void picoemu_reset(void) {
     jsmirror_reset();
     spimirror_reset();
     if (current_arch == ARCH_RV32) {
-        picobin_info_t pbi = picobin_scan(cpu.flash, 4096);
+        /* Select the RISC-V block of the picobin loop (universal
+         * binaries carry ARM+RISC-V blocks); its LOAD_MAP is the
+         * bootrom's copy/clear list applied before entry. This
+         * replaces build24's blind 16KB flash->SRAM pre-copy, which
+         * is not bootrom behavior and clobbers low SRAM (<16KB)
+         * belonging to .data/.bss: verified unnecessary — SDK
+         * flash images self-copy via crt0, RAM images need only
+         * their LOAD_MAP regions. */
+        picobin_info_t pbi = picobin_scan_arch(cpu.flash, 4096, 1);
         if (elf_entry_point_get()) {
             /* ELF-loaded RISC-V image: boot crt0 at ELF entry directly
              * (the picobin second stage in flash crashes without full
-             * bootrom handoff/QSPI emulation; crt0 self-initializes). */
+             * bootrom handoff/QSPI emulation; crt0 self-initializes).
+             * load_elf placed RAM segments in cpu.ram — sync them into
+             * the RV SRAM the hart actually executes from, then let any
+             * picobin LOAD_MAP (no-flash images) copy/clear on top. */
+            memcpy(rv_bus.sram, cpu.ram, RAM_SIZE < RV_SRAM_SIZE ? RAM_SIZE : RV_SRAM_SIZE);
+            if (pbi.found)
+                picobin_apply_load_map(&pbi, cpu.flash, FLASH_SIZE_MAX,
+                                       rv_bus.sram, RV_SRAM_SIZE);
             rv_cpu_reset(&rv_cores[0], elf_entry_point_get());
             if (pbi.found && pbi.entry_sp != 0) rv_cores[0].x[2] = pbi.entry_sp;
         } else if (pbi.found && pbi.entry_pc != 0) {
-            /* RP2350 bootrom copies the boot2 region (first 16KB of
-             * flash: picobin + second stage) to SRAM before entry;
-             * second-stage helpers are called at SRAM addresses. */
-            memcpy(rv_bus.sram, cpu.flash, 0x4000);
+            picobin_apply_load_map(&pbi, cpu.flash, FLASH_SIZE_MAX,
+                                   rv_bus.sram, RV_SRAM_SIZE);
             rv_cpu_reset(&rv_cores[0], pbi.entry_pc);
             if (pbi.entry_sp != 0) rv_cores[0].x[2] = pbi.entry_sp;
             /* RP2350 bootrom handoff: a0 = boot flags (0), a1 = picobin
              * block address in flash (second stage may consult it). */
             rv_cores[0].x[10] = 0;
-            rv_cores[0].x[11] = RP2350_FLASH_BASE;
+            rv_cores[0].x[11] = pbi.block_addr;
         } else {
             rv_cpu_reset(&rv_cores[0], 0x00000000);
         }
