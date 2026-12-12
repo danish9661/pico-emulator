@@ -30,9 +30,22 @@ const u8 = new Uint8Array(fs.readFileSync(file));
 const FAM = { 0xe48bff56: 0, 0xe48bff59: 2, 0xe48bff5a: 1 };
 let arch = { auto: -1, m0: 0, rv32: 1, m33: 2 }[opt('--arch', 'auto')] ?? -1;
 if (arch < 0) {
-  const fam = u8.length >= 32
-    ? (u8[28] | (u8[29] << 8) | (u8[30] << 16) | (u8[31] << 24)) >>> 0
-    : 0;
+  // RP2350 UF2s start with an Absolute pad block (family 0xE48BFF57,
+  // unmapped) — reading only block 0 fell back to M0+ and hung RP2350
+  // guests. Scan blocks for the first payload family instead; the
+  // engine also detects arch from picobin/ELF, this just picks init.
+  let fam = 0;
+  for (let off = 0; off + 32 <= u8.length; off += 512) {
+    const m0 = (u8[off] | (u8[off+1] << 8) | (u8[off+2] << 16) | (u8[off+3] << 24)) >>> 0;
+    if (m0 !== 0x0A324655) break;
+    const flags = (u8[off+8] | (u8[off+9] << 8) | (u8[off+10] << 16) | (u8[off+11] << 24)) >>> 0;
+    const f = (u8[off+28] | (u8[off+29] << 8) | (u8[off+30] << 16) | (u8[off+31] << 24)) >>> 0;
+    if ((flags & 0x2000) === 0 && (f === 0xe48bff56 || f === 0xe48bff57 || f === 0xe48bff5a)) {
+      fam = f;
+      break;
+    }
+    if (f && !fam) fam = f;
+  }
   arch = FAM[fam] ?? 0;
 }
 const clock = parseInt(opt('--clock', '125'), 10);

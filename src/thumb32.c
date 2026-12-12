@@ -1554,7 +1554,13 @@ static float vfp_finish32(double d, uint32_t nan_bits, int div0) {
     return r;
 }
 /* F64 result: NaN propagation + FZ flush (+ OFC when finite inputs
- * overflowed; caller clears src_finite for div-by-zero lanes). */
+ * overflowed; caller clears src_finite for div-by-zero lanes).
+ * Rounding modes: the F64 ops are computed in host double (RN).
+ * When an exact residual is available (long double wider than
+ * double — native x86_64/aarch64), directed modes adjust by one
+ * ulp via nextafter toward the exact value; where long double ==
+ * double (WASM), directed adjustment is a no-op (RN preserved,
+ * documented limitation). Inexact directed roundings set IXC. */
 static double vfp_finish64(double d, uint64_t nan_bits, int div0, int src_finite) {
     if (isnan(d)) {
         if (nan_bits) { if (vfp_snan64(nan_bits & ~0x0008000000000000ULL)) vfp_exc(VFP_EXC_IOC); }
@@ -1569,6 +1575,33 @@ static double vfp_finish64(double d, uint64_t nan_bits, int div0, int src_finite
         d = copysign(0.0, d);
     }
     return d;
+}
+
+/* Directed-rounding adjustment for F64 ops whose exact result is
+ * supplied as long double (native only; no-op when long double is
+ * no wider than double, e.g. WASM). `exact` is the true result;
+ * `rn` is the host double RN result. Returns adjusted double and
+ * sets IXC when inexact under a directed mode. */
+static double vfp_finish64_rm(double rn, long double exact) {
+#if defined(__SIZEOF_LONG_DOUBLE__) && (__SIZEOF_LONG_DOUBLE__ > 8)
+    if (!isfinite((double)exact) || isnan((double)exact)) return rn;
+    int mode = vfp_rmode();
+    if (mode == 0) return rn;
+    long double d = exact - (long double)rn;
+    if (d == 0.0L) return rn;
+    vfp_exc(VFP_EXC_IXC);
+    switch (mode) {
+    case 1: return d > 0 ? nextafter(rn, INFINITY) : rn;   /* RP: toward +inf */
+    case 2: return d < 0 ? nextafter(rn, -INFINITY) : rn;  /* RM: toward -inf */
+    case 3:                                                  /* RZ: toward zero */
+        return d > 0 ? (rn >= 0 ? rn : nextafter(rn, INFINITY))
+                     : (rn <= 0 ? rn : nextafter(rn, -INFINITY));
+    default: return rn;
+    }
+#else
+    (void)rn; (void)exact;
+    return rn;
+#endif
 }
 /* Round to integral double. mode: 0 RN-even, 1 RP, 2 RM, 3 RZ, 4 ties-away. */
 static double vfp_rnd_int(double v, int mode) {
@@ -2161,7 +2194,9 @@ static int t32_vfp(uint32_t pc, uint16_t upper, uint16_t lower) {
                     double a1 = negacc ? -d : d;
                     if (fused) {
                         r = fma(N ? -n : n, m, a1);
-                        r = vfp_finish64(r, vfp_nan64(d, n, m), 0, src_finite);
+                        long double exact = fmal(N ? -(long double)n : (long double)n,
+                                                 (long double)m, (long double)a1);
+                        r = vfp_finish64(vfp_finish64_rm(r, exact), vfp_nan64(d, n, m), 0, src_finite);
                     } else {
                         double prod = vfp_finish64(N ? -n * m : n * m,
                                                    vfp_nan64(n, m, 0.0), 0,
@@ -2172,13 +2207,26 @@ static int t32_vfp(uint32_t pc, uint16_t upper, uint16_t lower) {
                     }
                     break;
                 }
-                case 2: r = vfp_finish64(N ? -n * m : n * m, vfp_nan64(n, m, 0.0), 0,
-                                         isfinite(n) && isfinite(m)); break;
-                case 3: r = vfp_finish64(N ? n - m : n + m, vfp_nan64(n, m, 0.0), 0,
-                                         isfinite(n) && isfinite(m)); break;
+                case 2: {
+                    double px = N ? -n * m : n * m;
+                    long double exact = N ? -(long double)n * (long double)m
+                                          : (long double)n * (long double)m;
+                    r = vfp_finish64(vfp_finish64_rm(px, exact), vfp_nan64(n, m, 0.0), 0,
+                                     isfinite(n) && isfinite(m));
+                    break;
+                }
+                case 3: {
+                    double sx = N ? n - m : n + m;
+                    long double exact = N ? (long double)n - (long double)m
+                                          : (long double)n + (long double)m;
+                    r = vfp_finish64(vfp_finish64_rm(sx, exact), vfp_nan64(n, m, 0.0), 0,
+                                     isfinite(n) && isfinite(m));
+                    break;
+                }
                 case 4: {
                     int div0 = (m == 0.0 && n != 0.0 && isfinite(n));
-                    r = vfp_finish64(n / m, vfp_nan64(n, m, 0.0), div0,
+                    long double exact = (long double)n / (long double)m;
+                    r = vfp_finish64(vfp_finish64_rm(n / m, exact), vfp_nan64(n, m, 0.0), div0,
                                      div0 ? 0 : (isfinite(n) && isfinite(m)));
                     break;
                 }

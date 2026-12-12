@@ -5900,6 +5900,34 @@ TEST(test_vfp_cmp_zero) {
     PASS();
 }
 
+TEST(test_vfp_f64_rounding_modes) {
+    /* Directed rounding for F64 DP: 1.0 + 2^-53 is inexact;
+     * RN -> 1.0, RP -> 1.0+ulp, RM -> 1.0, RZ -> 1.0 (native only;
+     * wasm long double == double keeps RN, so gate on platform). */
+    reset_cpu();
+    uint32_t pc = RAM_BASE + 0x1000;
+#if defined(__SIZEOF_LONG_DOUBLE__) && (__SIZEOF_LONG_DOUBLE__ > 8)
+    /* d2=1.0, d3=2^-53 */
+    vfp_t_set_d(2, 0x3FF0000000000000ULL);
+    vfp_t_set_d(3, 0x3CA0000000000000ULL); /* 2^-53 */
+    /* set FPSCR.RMode=RP(1) via VMRS-style direct write */
+    cpu.vfp_fpscr = (cpu.vfp_fpscr & ~0x00C00000u) | (1u << 22);
+    vfp_t_put(pc, 0xEE32, 0x1B03); cpu_step(); /* vadd.f64 d1,d2,d3 (RP) */
+    VFP_T_ASSERT_D(1, 0x3FF0000000000001ULL, "vadd.f64 RP rounds up by 1 ulp");
+    ASSERT_TRUE((cpu.vfp_fpscr & (1u << 4)) != 0, "RP inexact sets IXC (model bit4)");
+    /* RZ mode */
+    cpu.vfp_fpscr = (cpu.vfp_fpscr & ~0x00C00000u) | (3u << 22);
+    vfp_t_put(pc, 0xEE32, 0x1B03); cpu_step();
+    VFP_T_ASSERT_D(1, 0x3FF0000000000000ULL, "vadd.f64 RZ keeps 1.0");
+    /* RN mode */
+    cpu.vfp_fpscr &= ~0x00C00000u;
+    vfp_t_put(pc, 0xEE32, 0x1B03); cpu_step();
+    VFP_T_ASSERT_D(1, 0x3FF0000000000000ULL, "vadd.f64 RN ties-to-even 1.0");
+#else
+    (void)pc;
+#endif
+    PASS();
+}
 TEST(test_vfp_f64_arith) {
     /* Double-precision DP over D regs (sz=1 encodings, Dn=hw1[3:0],
      * Dd=hw2[15:12], Dm=hw2[3:0]). Pre-fix these NOP'd (stale regs). */
@@ -12807,6 +12835,7 @@ int main(void) {
     RUN_TEST(test_vfp_negated_fma_family);
     RUN_TEST(test_vfp_cmp_zero);
     RUN_TEST(test_vfp_f64_arith);
+    RUN_TEST(test_vfp_f64_rounding_modes);
     RUN_TEST(test_vfp_cvt_s_d_int);
     RUN_TEST(test_vfp_vrint_vmaxnm);
     RUN_TEST(test_vfp_cvt_fixed_and_rounding);

@@ -172,12 +172,13 @@ RP2350 “pad” blocks is handled by the UF2 loader (skipped, bounds-checked).
 
 - **M33 FPU rounding approximations**: F32 results are computed in host
   double and rounded per FPSCR RMode (a rare double-rounding edge is
-  possible for div/sqrt/FMA sums); F64 arithmetic uses host
-  round-to-nearest (FPSCR RMode not applied) and its IXC flag covers
-  overflow/flush/div0/invalid cases only. Not implemented: FP16
-  conversions/DP (absent on FPv5-SP-D16 silicon), banked-register
-  transfers, and non-MVE NEON shapes (NOP). Proven by the VFP unit
-  tests in `tests/test_suite.c` (`test_vfp_*`).
+  possible for div/sqrt/FMA sums); F64 directed rounding (RP/RM/RZ)
+  applies natively via long-double residuals (WASM keeps RN — no
+  wider type there) and its IXC covers overflow/flush/div0/invalid
+  plus directed inexactness. Not implemented: FP16 conversions/DP
+  (absent on FPv5-SP-D16 silicon), banked-register transfers, and
+  non-MVE NEON shapes (NOP). Proven by the VFP unit tests in
+  `tests/test_suite.c` (`test_vfp_*`).
 - **SD over SPI works end-to-end with the SdFat library**: CS is
   driven from the guest's GPIO (pin-scoped watch), R1 responses carry
   the spec fill byte, CMD12 stops multi-block streams mid-flight,
