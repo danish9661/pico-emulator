@@ -318,10 +318,15 @@ static void reboot_from_watchdog(const char *tap_name,
                                  sdcard_t *sdcard, const char *sdcard_path, int sdcard_spi,
                                  emmc_t *emmc_dev, const char *emmc_path, int emmc_spi) {
     fprintf(stderr, "[Watchdog] Reboot triggered\n");
+    /* Scratch+REASON survive a silicon watchdog reset (clocks_init in the
+     * reset below would clear them); snapshot/restore around it. */
+    watchdog_snapshot_t wdog_snap;
+    watchdog_snapshot(&wdog_snap);
     watchdog_reboot_pending = 0;
     clocks_state.wdog_ctrl &= ~(1u << 31);
 
     reset_runtime_peripherals(tap_name);
+    watchdog_restore(&wdog_snap);
     /* spi_init cleared the slots; the board keeps its state, storage
      * re-attaches explicitly below (explicit flags win on conflict). */
     w5500_board_reattach();
