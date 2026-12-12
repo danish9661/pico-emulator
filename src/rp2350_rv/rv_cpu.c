@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <math.h>
 #include "rp2350_rv/rv_cpu.h"
+#include "rp2350_rv/rv_bootrom.h"
 #include "rp2350_rv/rv_membus.h"
 #include "rp2350_rv/rv_icache.h"
 #include "emulator.h"
@@ -1896,6 +1897,12 @@ int rv_run_block(rv_cpu_state_t *cpu, int budget) {
     while (n < budget) {
         if (cpu->is_halted || cpu->is_wfi) break;
         uint32_t pc = cpu->pc;
+        /* Stop before a ROM stub: callers run rv_rom_intercept()
+         * between blocks, and executing the stub's RET here would
+         * return with result registers untouched (WASM budget>1
+         * boots escaped to a ROM sled via the SDK rom_func_lookup
+         * wrapper jr'ing to the lookup code 0x5253). */
+        if (rv_rom_is_stub_pc(pc)) break;
         /* Fused countdown peek (icache-resident code only, so fetch
          * is a direct array read with no bus traffic). */
         rv_icache_t *ic = (rv_icache_t *)cpu->icache;

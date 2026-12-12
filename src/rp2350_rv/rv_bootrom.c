@@ -86,7 +86,7 @@ static uint16_t rv_rom_flash_devinfo_word(uint32_t flash_size) {
     return (uint16_t)(0x0080u | (rv_rom_flash_size_code(flash_size) << 8));
 }
 
-static int rv_rom_is_stub_pc(uint32_t pc) {
+int rv_rom_is_stub_pc(uint32_t pc) {
     return pc == RV_ROM_FN_TABLE_LOOKUP ||
            pc == RV_ROM_FN_TABLE_LOOKUP_ENTRY ||
            (pc >= RV_ROM_FN_MEMCPY && pc < RV_ROM_FN_LAST);
