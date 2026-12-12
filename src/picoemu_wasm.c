@@ -190,8 +190,11 @@ int picoemu_load_uf2(const uint8_t *data, int len) {
     fclose(f);
     elf_entry_point_set(0); /* UF2 boots via picobin, not the ELF entry */
     int ret = load_uf2("/tmp/fw.uf2");
-    // load_uf2 sets detected_arch and flash; sync membus mode if RP2350
-    if (loader_detected_arch() == FW_ARCH_RV32) membus_rp2350_mode = 1;
+    /* load_uf2 sets detected_arch (picobin IMAGE_TYPE overrides the
+     * UF2 family inside the loader); sync membus mode if RP2350. */
+    if (loader_detected_arch() == FW_ARCH_RV32 ||
+        loader_detected_arch() == FW_ARCH_ARM_M33)
+        membus_rp2350_mode = 1;
     return ret;
 }
 
@@ -200,7 +203,13 @@ int picoemu_load_elf(const uint8_t *data, int len) {
     if (!f) return 0;
     fwrite(data, 1, len, f);
     fclose(f);
-    return load_elf("/tmp/fw.elf");
+    int ret = load_elf("/tmp/fw.elf");
+    /* load_elf sets detected_arch from e_machine (priority over any
+     * UF2 family); sync membus mode if RP2350. */
+    if (loader_detected_arch() == FW_ARCH_RV32 ||
+        loader_detected_arch() == FW_ARCH_ARM_M33)
+        membus_rp2350_mode = 1;
+    return ret;
 }
 
 void picoemu_reset(void) {
