@@ -663,14 +663,12 @@ void gpio_write32(uint32_t addr, uint32_t val) {
                 if (rel_changed) gpio_edge_record_kind(rel_changed, rel_new, 1);
             }
         }
-        /* SS-pad watch (SPI0 CSn = GP17), identity-scoped: mirror
-         * framing is runner-side; firing into the mirror pushed CS
-         * events for parallel-LCD data pins (GP17=D4) and corrupted
-         * HD44780 decode. */
-        if (spi_device_watch_cs(0)) {
-            uint32_t eff = gpio_effective_pins();
-            spi_device_cs(0, ((eff >> 17) & 1u) ? 0 : 1);
-        }
+        /* No SS-pad watch here: mirror CS framing is runner-side, and
+         * native SPI devices (W5500/W6300/ENC boards) already get CS
+         * via their dedicated board watches below. A GP17 watch
+         * double-fires CS into those devices (eth-lan stall) and into
+         * the mirror for parallel-LCD data pins (GP17=D4). The
+         * spi_device_watch_cs helper remains for future scoped use. */
         /* Detect edge/level events from pin value changes */
         gpio_detect_events(old_pins, gpio_effective_pins());
         /* pico-eth CSn/RSTn watch: firmware bit-bangs these via OUT with

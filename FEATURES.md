@@ -153,9 +153,11 @@ RP2350 “pad” blocks is handled by the UF2 loader (skipped, bounds-checked).
   byte-exact — but the SdFat **library** bulk-read path (DMA) does not
   complete volume mount against the engine DMA pacing; raw-protocol
   cells are the current proof surface (`pico1-engproof.spec.js`).
-- **DHT-family timing** now works on Pico (release-edge recording +
-  stamp-forwarding + fine slicing); on Pico 2 (RP2350) it is covered by
-  the variant sweep.
+- **DHT-family timing** now works on Pico (OE-release edges recorded
+  kind=1 in the edge ring; the runner suppresses kind=1 edges only for
+  parallel-HD44780 endpoints, whose init OE toggles otherwise corrupt
+  nibble decode; + stamp-forwarding + fine slicing); on Pico 2
+  (RP2350) it is covered by the variant sweep.
 - **SPI byte order is firmware-driver dependent**: browser-pack firmware
   arrives bit-reversed in the mirror (pack SPI driver reverses in
   software); the runner compensates when the compile source is the
