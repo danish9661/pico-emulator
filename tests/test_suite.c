@@ -5763,10 +5763,11 @@ TEST(test_vfp_f64_arith) {
     vfp_t_set_d(2, 0xBFF8000000000000ULL); /* -1.5 */
     vfp_t_put(pc, 0xEEB0, 0x1BC2); cpu_step(); /* vabs.f64 d1,d2 */
     VFP_T_ASSERT_D(1, 0x3FF8000000000000ULL, "vabs.f64 = 1.5");
+    vfp_t_set_d(2, 0x3FF8000000000000ULL); /* d2 = +1.5 */
     vfp_t_put(pc, 0xEEB1, 0x1B42); cpu_step(); /* vneg.f64 d1,d2 */
     VFP_T_ASSERT_D(1, 0xBFF8000000000000ULL, "vneg.f64 = -1.5");
     vfp_t_put(pc, 0xEEB0, 0x1B42); cpu_step(); /* vmov.f64 d1,d2 */
-    VFP_T_ASSERT_D(1, 0xBFF8000000000000ULL, "vmov.f64 reg copy");
+    VFP_T_ASSERT_D(1, 0x3FF8000000000000ULL, "vmov.f64 reg copy");
     vfp_t_set_d(2, 0x4002000000000000ULL); /* 2.25 */
     vfp_t_put(pc, 0xEEB1, 0x1BC2); cpu_step(); /* vsqrt.f64 d1,d2 */
     VFP_T_ASSERT_D(1, 0x3FF8000000000000ULL, "vsqrt.f64 2.25=1.5");
@@ -5836,7 +5837,7 @@ TEST(test_vfp_vrint_vmaxnm) {
     ASSERT_EQ(0x40000000u, cpu.vfp_s[1], "vrintn 2.5 ties-even -> 2.0");
     cpu.vfp_s[2] = 0x40600000u; /* 3.5 */
     vfp_t_put(pc, 0xFEF9, 0x0A41); cpu_step();
-    ASSERT_EQ(0x40600000u, cpu.vfp_s[1], "vrintn 3.5 ties-even -> 4.0");
+    ASSERT_EQ(0x40800000u, cpu.vfp_s[1], "vrintn 3.5 ties-even -> 4.0");
     cpu.vfp_s[2] = 0x40066666u; /* 2.1 */
     vfp_t_put(pc, 0xFEFA, 0x0A41); cpu_step(); /* vrintp.f32 */
     ASSERT_EQ(0x40400000u, cpu.vfp_s[1], "vrintp 2.1 -> 3.0");
@@ -5947,7 +5948,7 @@ TEST(test_vfp_fpscr_flags) {
     cpu.vfp_s[2] = 0x7149F2CAu; cpu.vfp_s[3] = 0x7149F2CAu; /* 1e30f */
     vfp_t_put(pc, 0xEE61, 0x0A21); cpu_step(); /* vmul.f32 */
     ASSERT_EQ(0x7F800000u, cpu.vfp_s[1], "1e30*1e30 overflows to +Inf");
-    ASSERT_TRUE((cpu.vfp_fpscr & 0x15u) == 0x15u, "overflow sets OFC|IXC");
+    ASSERT_TRUE((cpu.vfp_fpscr & 0x14u) == 0x14u, "overflow sets OFC|IXC");
     cpu.vfp_fpscr = 0;
     cpu.vfp_s[2] = 0x3F800000u; cpu.vfp_s[3] = 0x33800000u; /* 1 + 2^-24 */
     vfp_t_put(pc, 0xEE71, 0x0A21); cpu_step();
