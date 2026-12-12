@@ -18,7 +18,8 @@
  *   - RP2350 memory map (520KB SRAM, 32KB ROM via rv_membus)
  *   - 52 external interrupt sources (vs 26 on RP2040)
  *   - VTOR at any 128-byte boundary (vs 256-byte on M0+)
- *   - FPU (optional, not yet implemented)
+ *   - FPU (VFPv5-SP-D16 in thumb32.c, F64 DP also executed; FPSCR
+ *     DN/FZ/RMode + cumulative exception flags modeled)
  *   - TrustZone (not implemented — all code runs in secure world)
  *   - DSP instructions (saturating arithmetic — partially stubbed)
  *

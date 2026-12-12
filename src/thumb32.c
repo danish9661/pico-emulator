@@ -1394,19 +1394,21 @@ unhandled_ldst:
 }
 
 /* ========================================================================
- * VFP single-precision (M33 FPU, fpv5-sp-d16)
+ * VFP (M33 FPU, fpv5-sp-d16 silicon; F64 DP also executed here)
  *
  * littleOS Pico 2 builds with -mfloat-abi=softfp: float arithmetic uses
- * VFP S-regs while doubles use softfloat helpers. The old blanket NOP
- * left every float computation on stale register garbage (supervisor
- * "Memory usage high: 1800%", "Temperature: 1800C" from %f prints).
+ * VFP S-regs while doubles use RP2350 DCP softfloat helpers. The old
+ * blanket NOP left every float computation on stale register garbage
+ * (supervisor "Memory usage high: 1800%", "Temperature: 1800C").
  *
- * Register numbering (verified mechanically against arm-none-eabi-as):
+ * Register numbering (verified mechanically against clang assembler):
  *   Sd[4:1] = lower[15:12], Sd[0] = upper[6]      (i.e. Sd = Vd:D)
  *   Sn[4:1] = upper[3:0],   Sn[0] = lower[7]      (i.e. Sn = Vn:N)
  *   Sm[4:1] = lower[3:0],   Sm[0] = lower[5]      (i.e. Sm = Vm:M)
- *   Dd/Dm (64-bit moves only) = lower[15:12] / lower[3:0]
- * S[d] layout: D[d] = S[2d] (low) | S[2d+1]<<32. Only FPSCR NZCV modeled.
+ *   F64 forms (sz = lower[8]): Dd = lower[15:12], Dn = upper[3:0],
+ *   Dm = lower[3:0]; upper[6]/lower[7]/lower[5] are opcode bits there.
+ * S[d] layout: D[d] = S[2d] (low) | S[2d+1]<<32.
+ * FPSCR: NZCV+QC, DN/FZ/RMode honored, cumulative IDC/IXC/UFC/OFC/DZC/IOC.
  * 32-bit VFP insns honor IT predication via the generic cpu_step path.
  * VFP/MVE state is saved across dual-core context switches (bind/unbind
  * carries vfp_s/fpscr/vpr); concurrent FP on both cores stays correct.
@@ -1450,21 +1452,171 @@ static uint32_t vfp_expand_imm(uint8_t imm8) {
     return (a << 31) | (exp << 23) | frac;
 }
 
-/* float -> int32, round toward zero, NaN -> 0, saturate (ARM VCVT rule). */
-static int32_t vfp_f2i(float f) {
-    if (isnan(f)) return 0;
-    if (f >= 2147483648.0f) return INT32_MAX;
-    if (f <= -2147483648.0f) return INT32_MIN;
-    return (int32_t)f;
+/* ========================================================================
+ * FPSCR model: NZCV (31:28), QC (27, MVE), DN (25), FZ (24), RMode
+ * (23:22: 00 RN-even, 01 RP, 10 RM, 11 RZ) and the cumulative exception
+ * flags IDC (9), IXC (4), UFC (3), OFC (2), DZC (1), IOC (0).
+ * Arithmetic is computed in host double (exact for F32 +,-,* and FMA
+ * products; div/sqrt/FMA-sum have a negligible double-rounding edge)
+ * and rounded to F32 per RMode. VMSR-writable bits are exactly the
+ * modeled ones. F64 rounding-mode adjustment is not done (host RN);
+ * F64 flags cover invalid/div0/overflow/flush cases.
+ * ======================================================================== */
+#define VFP_EXC_IOC (1u << 0)
+#define VFP_EXC_DZC (1u << 1)
+#define VFP_EXC_OFC (1u << 2)
+#define VFP_EXC_UFC (1u << 3)
+#define VFP_EXC_IXC (1u << 4)
+#define VFP_EXC_IDC (1u << 9)
+static inline void vfp_exc(uint32_t bits) { cpu.vfp_fpscr |= bits; }
+static inline int vfp_rmode(void) { return (int)((cpu.vfp_fpscr >> 22) & 3u); }
+static inline int vfp_fz(void) { return (int)((cpu.vfp_fpscr >> 24) & 1u); }
+static inline int vfp_dn(void) { return (int)((cpu.vfp_fpscr >> 25) & 1u); }
+static inline float vfp_flt(uint32_t b) { float f; memcpy(&f, &b, 4); return f; }
+static inline uint32_t vfp_flt_bits(float f) { uint32_t b; memcpy(&b, &f, 4); return b; }
+static inline double vfp_dbl(uint64_t b) { double d; memcpy(&d, &b, 8); return d; }
+static inline uint64_t vfp_dbl_bits(double d) { uint64_t b; memcpy(&b, &d, 8); return b; }
+static inline int vfp_denorm32(uint32_t b) {
+    return (b & 0x7F800000u) == 0 && (b & 0x007FFFFFu) != 0;
 }
-
-/* float -> uint32, round toward zero, NaN -> 0, saturate (ARM VCVT rule). */
-static uint32_t vfp_f2u(float f) {
-    if (isnan(f)) return 0;
-    if (f <= 0.0f) return 0;
-    if (f >= 4294967296.0f) return UINT32_MAX;
-    if (f < 2147483648.0f) return (uint32_t)(int32_t)f;
-    return (uint32_t)((int32_t)(f - 2147483648.0f)) + 0x80000000u;
+static inline int vfp_denorm64(uint64_t b) {
+    return (b & 0x7FF0000000000000ULL) == 0 && (b & 0x000FFFFFFFFFFFFFULL) != 0;
+}
+static inline int vfp_snan32(uint32_t b) {
+    return (b & 0x7F800000u) == 0x7F800000u && (b & 0x007FFFFFu) != 0 &&
+           !(b & 0x00400000u);
+}
+static inline int vfp_snan64(uint64_t b) {
+    return (b & 0x7FF0000000000000ULL) == 0x7FF0000000000000ULL &&
+           (b & 0x000FFFFFFFFFFFFFULL) != 0 && !(b & 0x0008000000000000ULL);
+}
+/* Operand read with FZ/DN flushing (IDC flags denormal inputs). */
+static float vfp_in32(uint32_t b) {
+    if (vfp_denorm32(b)) {
+        vfp_exc(VFP_EXC_IDC);
+        if (vfp_fz()) return vfp_flt(b & 0x80000000u);
+    } else if (vfp_dn() && isnan(vfp_flt(b))) {
+        return vfp_flt(0x7FC00000u);
+    }
+    return vfp_flt(b);
+}
+static double vfp_in64(uint64_t b) {
+    if (vfp_denorm64(b)) {
+        vfp_exc(VFP_EXC_IDC);
+        if (vfp_fz()) return vfp_dbl(b & 0x8000000000000000ULL);
+    } else if (vfp_dn() && isnan(vfp_dbl(b))) {
+        return vfp_dbl(0x7FF8000000000000ULL);
+    }
+    return vfp_dbl(b);
+}
+static inline float vfp_in32s(int s) { return vfp_in32(vfp_s_get(s)); }
+static inline double vfp_in64d(int d) { return vfp_in64(vfp_d_get(d)); }
+/* First NaN operand (quieted) for payload propagation, 0 if none. */
+static uint32_t vfp_nan32(float a, float b, float c) {
+    if (isnan(a)) return vfp_flt_bits(a) | 0x00400000u;
+    if (isnan(b)) return vfp_flt_bits(b) | 0x00400000u;
+    if (isnan(c)) return vfp_flt_bits(c) | 0x00400000u;
+    return 0;
+}
+static uint64_t vfp_nan64(double a, double b, double c) {
+    if (isnan(a)) return vfp_dbl_bits(a) | 0x0008000000000000ULL;
+    if (isnan(b)) return vfp_dbl_bits(b) | 0x0008000000000000ULL;
+    if (isnan(c)) return vfp_dbl_bits(c) | 0x0008000000000000ULL;
+    return 0;
+}
+/* Round a double-scope result to F32 honoring RMode/FZ and set the
+ * cumulative exception flags. div0 != 0 maps overflow to DZC. */
+static float vfp_finish32(double d, uint32_t nan_bits, int div0) {
+    if (isnan(d)) {
+        if (nan_bits) { if (vfp_snan32(nan_bits & ~0x00400000u)) vfp_exc(VFP_EXC_IOC); }
+        else vfp_exc(VFP_EXC_IOC | VFP_EXC_IXC);
+        return vfp_flt(nan_bits ? nan_bits : 0x7FC00000u);
+    }
+    if (isfinite(d) && isinf((float)d)) vfp_exc((div0 ? VFP_EXC_DZC : VFP_EXC_OFC) | VFP_EXC_IXC);
+    float r = (float)d;
+    switch (vfp_rmode()) {
+    case 1: if ((double)r < d) r = nextafterf(r, INFINITY); break;
+    case 2: if ((double)r > d) r = nextafterf(r, -INFINITY); break;
+    case 3: if (fabs((double)r) > fabs(d)) r = nextafterf(r, copysignf(0.0f, (float)d)); break;
+    default: break;
+    }
+    uint32_t rb = vfp_flt_bits(r);
+    if (isfinite(d) && (double)r != d) {
+        vfp_exc(VFP_EXC_IXC);
+        if (d != 0.0 && (r == 0.0f || vfp_denorm32(rb))) vfp_exc(VFP_EXC_UFC);
+    } else if (div0 && isinf(r)) {
+        vfp_exc(VFP_EXC_DZC | VFP_EXC_IXC);
+    }
+    if (vfp_fz() && vfp_denorm32(rb)) {
+        vfp_exc(VFP_EXC_UFC | VFP_EXC_IXC);
+        r = copysignf(0.0f, r);
+    }
+    return r;
+}
+/* F64 result: NaN propagation + FZ flush (+ OFC when finite inputs
+ * overflowed; caller clears src_finite for div-by-zero lanes). */
+static double vfp_finish64(double d, uint64_t nan_bits, int div0, int src_finite) {
+    if (isnan(d)) {
+        if (nan_bits) { if (vfp_snan64(nan_bits & ~0x0008000000000000ULL)) vfp_exc(VFP_EXC_IOC); }
+        else vfp_exc(VFP_EXC_IOC | VFP_EXC_IXC);
+        return vfp_dbl(nan_bits ? nan_bits : 0x7FF8000000000000ULL);
+    }
+    if (div0) vfp_exc(VFP_EXC_DZC | VFP_EXC_IXC);
+    else if (src_finite && isinf(d)) vfp_exc(VFP_EXC_OFC | VFP_EXC_IXC);
+    uint64_t db = vfp_dbl_bits(d);
+    if (vfp_fz() && vfp_denorm64(db)) {
+        vfp_exc(VFP_EXC_UFC | VFP_EXC_IXC);
+        d = copysign(0.0, d);
+    }
+    return d;
+}
+/* Round to integral double. mode: 0 RN-even, 1 RP, 2 RM, 3 RZ, 4 ties-away. */
+static double vfp_rnd_int(double v, int mode) {
+    switch (mode) {
+    case 1: return ceil(v);
+    case 2: return floor(v);
+    case 3: return trunc(v);
+    case 4: return copysign(floor(fabs(v) + 0.5), v);
+    default: return nearbyint(v);
+    }
+}
+/* FP -> fixed int32/uint32 bits: saturate, NaN/overflow -> IOC, inexact -> IXC. */
+static uint32_t vfp_to_int(double v, int mode, int unsig) {
+    if (isnan(v)) { vfp_exc(VFP_EXC_IOC); return 0; }
+    double r = vfp_rnd_int(v, mode);
+    if (r != v) vfp_exc(VFP_EXC_IXC);
+    if (unsig) {
+        if (r < 0.0) { vfp_exc(VFP_EXC_IOC); return 0; }
+        if (r > 4294967295.0) { vfp_exc(VFP_EXC_IOC); return UINT32_MAX; }
+        return (uint32_t)r;
+    }
+    if (r > 2147483647.0) { vfp_exc(VFP_EXC_IOC); return (uint32_t)INT32_MAX; }
+    if (r < -2147483648.0) { vfp_exc(VFP_EXC_IOC); return (uint32_t)INT32_MIN; }
+    return (uint32_t)(int32_t)r;
+}
+/* VCVT F32->F64 exact widening with NaN quieting/payload widen. */
+static uint64_t vfp_widen64(float f) {
+    uint32_t b = vfp_flt_bits(f);
+    if (!isnan(f)) return vfp_dbl_bits((double)f);
+    uint64_t r = ((uint64_t)(b >> 31) << 63) | 0x7FF0000000000000ULL |
+                 (((uint64_t)(b & 0x007FFFFFu)) << 29) | 0x0008000000000000ULL;
+    return r;
+}
+/* VCVT F64->F32 NaN payload narrowing (for vfp_finish32 propagation). */
+static uint32_t vfp_narrow32_bits(double d) {
+    uint64_t b = vfp_dbl_bits(d);
+    return ((uint32_t)(b >> 32) & 0x80000000u) | 0x7F800000u |
+           ((uint32_t)(b >> 29) & 0x007FFFFFu) | 0x00400000u;
+}
+/* VFPExpandImm for 64-bit VMOV immediate (imm8 = abcdefgh). */
+static uint64_t vfp_expand_imm64(uint8_t imm8) {
+    uint32_t a = ((uint32_t)imm8 >> 7) & 1u;
+    uint32_t b = ((uint32_t)imm8 >> 6) & 1u;
+    uint32_t not_b = b ^ 1u;
+    uint64_t exp = ((uint64_t)not_b << 10) | (b ? 0x3FCULL : 0) |
+                   ((((uint32_t)imm8 >> 5) & 1u) << 1) | (((uint32_t)imm8 >> 4) & 1u);
+    uint64_t frac = (uint64_t)(imm8 & 0xFu) << 48;
+    return ((uint64_t)a << 63) | (exp << 52) | frac;
 }
 
 /* double -> int32/uint32 for DCP RDIC/RDUC (round mode: 0 trunc, 1 near). */
@@ -1485,17 +1637,32 @@ static uint32_t dcp_d2u(double f, int rnd) {
     return (uint32_t)((int32_t)(r - 2147483648.0)) + 0x80000000u;
 }
 
-/* VCMP(E).F32: NZCV into FPSCR (V always 0). ARM rule: C is set for
- * equal and unordered ONLY, not greater-than (unlike SUB borrow!).
- * GT must yield all-clear or BHI/BLS invert (littleOS shell crash).
- * APSR is untouched (a following VMRS makes flags visible). */
-static void vfp_cmp(float a, float b) {
+/* VCMP(E): NZCV into FPSCR (V always 0; other FPSCR bits preserved).
+ * ARM rule: C is set for equal and unordered ONLY, not greater-than
+ * (unlike SUB borrow!). GT must yield all-clear or BHI/BLS invert
+ * (littleOS shell crash). Unordered sets IOC. APSR is untouched
+ * (a following VMRS makes flags visible). */
+static void vfp_cmp32(float a, float b) {
     uint32_t nzcv;
-    if (isnan(a) || isnan(b))      nzcv = FLAG_C;
+    if (isnan(a) || isnan(b)) {
+        nzcv = FLAG_C;
+        vfp_exc(VFP_EXC_IOC);
+    }
     else if (a == b)               nzcv = FLAG_Z | FLAG_C;
     else if (a < b)                nzcv = FLAG_N;
     else                           nzcv = 0;
-    cpu.vfp_fpscr = nzcv;
+    cpu.vfp_fpscr = (cpu.vfp_fpscr & ~0xF0000000u) | nzcv;
+}
+static void vfp_cmp64(double a, double b) {
+    uint32_t nzcv;
+    if (isnan(a) || isnan(b)) {
+        nzcv = FLAG_C;
+        vfp_exc(VFP_EXC_IOC);
+    }
+    else if (a == b)               nzcv = FLAG_Z | FLAG_C;
+    else if (a < b)                nzcv = FLAG_N;
+    else                           nzcv = 0;
+    cpu.vfp_fpscr = (cpu.vfp_fpscr & ~0xF0000000u) | nzcv;
 }
 
 /* ========================================================================
@@ -1909,43 +2076,10 @@ static int t32_vfp(uint32_t pc, uint16_t upper, uint16_t lower) {
             return 1;
         }
 
-        /* 3-operand data processing: opc = {U[7],U[5],U[4]}, N = L[6].
-         * (The old (u74&~4)==3 gate only matched VADD/VSUB and silently
-         * NOP'd VMUL/VDIV/VMLA/VFMA.) */
-        {
-            int opc3 = (((upper >> 7) & 1) << 2) | ((upper >> 4) & 3);
-            if (((lower >> 8) & 0xF) == 0xA && (opc3 <= 4 || opc3 == 6)) {
-            int opc = opc3;
-            int N = (lower >> 6) & 1;
-            int Sn = vfp_Sn(upper, lower), Sm = vfp_Sm(upper, lower);
-            float n = vfp_f_get(Sn), m = vfp_f_get(Sm), d = vfp_f_get(Sd), r = 0;
-            switch (opc) {
-            case 0: r = N ? d - n * m : d + n * m; break;          /* VMLS/VMLA */
-            case 1: r = N ? -(d - n * m) : -(d + n * m); break;    /* VNMLS/VNMLA */
-            case 2: r = n * m; if (N) r = -r; break;               /* VMUL/VNMUL */
-            case 3: r = N ? n - m : n + m; break;                  /* VSUB/VADD */
-            case 4: r = n / m; break;                              /* VDIV */
-            case 6: { /* VFMA/VFMS: fused (single rounding via double) */
-                double dd = (double)d + (N ? -1.0 : 1.0) * (double)n * (double)m;
-                r = (float)dd;
-                break;
-            }
-            default:
-                if (cpu.debug_enabled)
-                    fprintf(stderr, "[T32] VFP unhandled 3-op opc=%d @ PC=0x%08X\n",
-                            opc, pc);
-                return 1;
-            }
-            vfp_f_set(Sd, r);
-            return 1;
-            }
-        }
-
-        /* VMRS/VMSR: U = EEF1/EEE1, L[11:0] == 0xA10. Checked BEFORE the
-         * 1-register group below: EEF1 FA10 also matches that group's
-         * gate and would execute as VNEG (vmrs never ran, so VCMP-set
-         * flags never reached APSR). Exact match collides with nothing:
-         * 1-reg ops use L[7:0] 0x41/0x40/0xC0/0xC1/0xE7/0xC7/0x67/0x47. */
+        /* VMRS/VMSR FPSCR: U = EEF1/EEE1, L[11:0] == 0xA10. Checked
+         * BEFORE the 3-operand decode: EEE1 would otherwise match
+         * opc=6 (VFMA) and vmsr would never execute. Writable mask =
+         * NZCV|QC|DN|FZ|RMode|IDC|IXC|UFC|OFC|DZC|IOC. */
         if (((upper == 0xEEF1) || (upper == 0xEEE1)) &&
             (lower & 0x0FFF) == 0x0A10) {
             int Rt = (lower >> 12) & 0xF;
@@ -1954,47 +2088,229 @@ static int t32_vfp(uint32_t pc, uint16_t upper, uint16_t lower) {
                                                  (cpu.vfp_fpscr & 0xF0000000u);
                 else cpu.r[Rt] = cpu.vfp_fpscr;
             } else {               /* VMSR */
-                cpu.vfp_fpscr = (cpu.vfp_fpscr & ~0xF8000000u) |
-                                (cpu.r[Rt] & 0xF8000000u);
+                const uint32_t vm = 0xF8000000u | (1u << 25) | (1u << 24) |
+                                    (3u << 22) | (1u << 9) | 0x1Fu;
+                cpu.vfp_fpscr = (cpu.vfp_fpscr & ~vm) | (cpu.r[Rt] & vm);
             }
             return 1;
         }
 
-        /* 1-register ops + VCMP + VCVT-int: U[7:4] 1011/1111 (D-masked) */
-        if ((u74 & ~0x4) == 0xB && ((lower >> 8) & 0xF) == 0xA) {
-            /* VCVT between float and int: U[3] == 1 */
-            if (upper & 0x0008) {
-                int to_fp = ((upper >> 2) & 1) == 0; /* U[2]: 0 int->fp */
-                if (to_fp) {
-                    int sgned = (lower >> 7) & 1;    /* L[7]: 1 signed */
-                    int Sm = vfp_Sm(upper, lower);
-                    uint32_t iv = vfp_s_get(Sm);     /* integer bit pattern */
-                    vfp_f_set(Sd, sgned ? (float)(int32_t)iv : (float)iv);
-                } else {
-                    int sgned = upper & 1;           /* U[0]: 1 signed */
-                    int Sm = vfp_Sm(upper, lower);
-                    float f = vfp_f_get(Sm);
-                    uint32_t iv = sgned ? (uint32_t)vfp_f2i(f) : vfp_f2u(f);
-                    vfp_s_set(Sd, iv);
+        /* VMRS special registers: EEFx 0A10 (x=1 FPSCR handled above;
+         * x=0 FPSID, 5 MVFR2, 6 MVFR1, 7 MVFR0).
+         * SP-D16 values: MVFR0 SP=1/DP=0, MVFR1 FTZ|DN present. */
+        if ((upper & 0xFFF0) == 0xEEF0 && (lower & 0x0FFF) == 0x0A10 &&
+            (upper & 0xF) != 1) {
+            int Rt = (lower >> 12) & 0xF;
+            uint32_t v = 0;
+            switch (upper & 0xF) {
+            case 6: v = 0x00000011u; break; /* MVFR1: FTZ + DN */
+            case 7: v = 0x00000001u; break; /* MVFR0: SP=1, DP=0 */
+            default: v = 0; break;          /* FPSID (impl-def), MVFR2 */
+            }
+            if (Rt != 15) cpu.r[Rt] = v;
+            return 1;
+        }
+
+        /* 3-operand data processing: opc = {U[7],U[5],U[4]}, N = L[6],
+         * sz = L[8] (0=F32: Sd/Sn/Sm; 1=F64: Dd/Dn/Dm). opc 7 is the
+         * 2-register group below. FMA sign rule (ARM pseudocode):
+         * result = (negacc ? -acc : acc) + (N ? -n : n) * m, with
+         * negacc for opc 1 (VNMLA/VNMLS stepwise) and opc 5
+         * (VFNMA/VFNMS fused); opc 0/6 are VMLA/VMLS and VFMA/VFMS. */
+        {
+            int opc3 = (((upper >> 7) & 1) << 2) | ((upper >> 4) & 3);
+            if (((lower >> 9) & 7) == 5 && opc3 <= 6) {
+            int sz64 = (lower >> 8) & 1;
+            int N = (lower >> 6) & 1;
+            int negacc = (opc3 == 1 || opc3 == 5);
+            int fused = (opc3 == 6 || opc3 == 5);
+            if (!sz64) {
+                int Sn = vfp_Sn(upper, lower), Sm = vfp_Sm(upper, lower);
+                float n = vfp_in32s(Sn), m = vfp_in32s(Sm), d = vfp_in32s(Sd);
+                double dn = (double)n, dm = (double)m, da = (double)d;
+                float r;
+                switch (opc3) {
+                case 0: case 1: case 5: case 6: {
+                    double a1 = negacc ? -da : da;
+                    if (fused) {
+                        double dd = a1 + (N ? -dn * dm : dn * dm);
+                        r = vfp_finish32(dd, vfp_nan32(d, n, m), 0);
+                    } else {
+                        float prod = vfp_finish32(N ? -dn * dm : dn * dm,
+                                                  vfp_nan32(n, m, 0.0f), 0);
+                        r = vfp_finish32(a1 + (double)prod,
+                                         vfp_nan32(vfp_flt(vfp_flt_bits(d) ^
+                                             (negacc ? 0x80000000u : 0)), prod, 0.0f), 0);
+                    }
+                    break;
+                }
+                case 2: r = vfp_finish32(N ? -dn * dm : dn * dm, vfp_nan32(n, m, 0.0f), 0); break;
+                case 3: r = vfp_finish32(N ? dn - dm : dn + dm, vfp_nan32(n, m, 0.0f), 0); break;
+                case 4: r = vfp_finish32(dn / dm, vfp_nan32(n, m, 0.0f),
+                                         dm == 0.0 && n != 0.0f && !isnan(n)); break;
+                default: r = 0; break;
+                }
+                vfp_f_set(Sd, r);
+            } else {
+                int Dd = (lower >> 12) & 0xF, Dn = upper & 0xF, Dm = lower & 0xF;
+                double n = vfp_in64d(Dn), m = vfp_in64d(Dm), d = vfp_in64d(Dd);
+                int src_finite = isfinite(n) && isfinite(m) && isfinite(d);
+                double r;
+                switch (opc3) {
+                case 0: case 1: case 5: case 6: {
+                    double a1 = negacc ? -d : d;
+                    if (fused) {
+                        r = fma(N ? -n : n, m, a1);
+                        r = vfp_finish64(r, vfp_nan64(d, n, m), 0, src_finite);
+                    } else {
+                        double prod = vfp_finish64(N ? -n * m : n * m,
+                                                   vfp_nan64(n, m, 0.0), 0,
+                                                   isfinite(n) && isfinite(m));
+                        r = vfp_finish64(a1 + prod,
+                                         vfp_nan64(negacc ? -d : d, prod, 0.0), 0,
+                                         src_finite);
+                    }
+                    break;
+                }
+                case 2: r = vfp_finish64(N ? -n * m : n * m, vfp_nan64(n, m, 0.0), 0,
+                                         isfinite(n) && isfinite(m)); break;
+                case 3: r = vfp_finish64(N ? n - m : n + m, vfp_nan64(n, m, 0.0), 0,
+                                         isfinite(n) && isfinite(m)); break;
+                case 4: {
+                    int div0 = (m == 0.0 && n != 0.0 && isfinite(n));
+                    r = vfp_finish64(n / m, vfp_nan64(n, m, 0.0), div0,
+                                     div0 ? 0 : (isfinite(n) && isfinite(m)));
+                    break;
+                }
+                default: r = 0; break;
+                }
+                vfp_d_set(Dd, vfp_dbl_bits(r));
+            }
+            return 1;
+            }
+        }
+
+        /* 2-register group: U[7:4] 1011/1111 (D-masked), opD = U[3:0],
+         * sz = L[8]. Sub-decodes by opD[3:1] (fixed-point pre-checked
+         * by opD[3]&opD[1]); f<->f covert is opD==7 with L[6]==1. */
+        if ((u74 & ~0x4) == 0xB && (((lower >> 9) & 7) == 5)) {
+            int sz64 = (lower >> 8) & 1;
+            int Dd = (lower >> 12) & 0xF, Dm = lower & 0xF;
+            int Sm = vfp_Sm(upper, lower);
+            int opD = upper & 0xF;
+            /* VMOV.F64 immediate: sz=1, L[7:4]==0000 */
+            if (sz64 && ((lower >> 4) & 0xF) == 0) {
+                uint8_t imm8 = (uint8_t)(((upper & 0xF) << 4) | (lower & 0xF));
+                vfp_d_set(Dd, vfp_expand_imm64(imm8));
+                return 1;
+            }
+            /* VCVT F32<->F64: opD==7, L[7]==1 (L[7]==0 is VRINTX) */
+            if (opD == 7 && ((lower >> 7) & 1)) {
+                if (sz64) { /* vcvt.f32.f64 Sd, Dm */
+                    double s = vfp_in64d(Dm);
+                    uint32_t nb = isnan(s) ? vfp_narrow32_bits(s) : 0;
+                    if (isnan(s) && vfp_snan64(vfp_dbl_bits(s)))
+                        vfp_exc(VFP_EXC_IOC);
+                    vfp_f_set(Sd, vfp_finish32(s, nb, 0));
+                } else {    /* vcvt.f64.f32 Dd, Sm */
+                    float s = vfp_in32s(Sm);
+                    if (isnan(s) && vfp_snan32(vfp_flt_bits(s)))
+                        vfp_exc(VFP_EXC_IOC);
+                    vfp_d_set(Dd, vfp_widen64(s));
                 }
                 return 1;
             }
-            /* VCMP(E): U[2] == 1, E = L[7] */
-            if (upper & 0x0004) {
-                int Sm = vfp_Sm(upper, lower);
-                vfp_cmp(vfp_f_get(Sd), vfp_f_get(Sm));
+            /* VCVT fixed-point: opD[3]=1, opD[1]=1 (Sd==Sm; imm5
+             * shares the Vm/M fields: imm5=(L[4:0]<<1)|L[5], fbits=32-imm5) */
+            if ((opD & 0xA) == 0xA) {
+                if (!sz64) {
+                    int dir = (opD >> 2) & 1;    /* 0: int->fp, 1: fp->int */
+                    int unsig = opD & 1;
+                    int imm5 = (((lower & 0x1F) << 1) | ((lower >> 5) & 1));
+                    int fbits = 32 - imm5;
+                    if (!dir) {
+                        uint32_t iv = vfp_s_get(Sd);
+                        double dv = unsig ? (double)iv : (double)(int32_t)iv;
+                        vfp_f_set(Sd, vfp_finish32(ldexp(dv, -fbits), 0, 0));
+                    } else {
+                        double sv = ldexp((double)vfp_in32s(Sd), fbits);
+                        vfp_s_set(Sd, vfp_to_int(sv, vfp_rmode(), unsig));
+                    }
+                }
                 return 1;
             }
-            /* MOV/NEG/ABS/SQRT by {U[0], L[7]} */
-            {
-                int Sm = vfp_Sm(upper, lower);
-                float m = vfp_f_get(Sm), r = m;
-                int sel = (((upper & 1) << 1) | ((lower >> 7) & 1));
-                if (sel == 2) r = -m;                /* VNEG */
-                else if (sel == 1) r = fabsf(m);     /* VABS */
-                else if (sel == 3) r = sqrtf(m);     /* VSQRT */
-                vfp_f_set(Sd, r);
+            switch ((opD >> 1) & 7) {
+            case 0: { /* MOV/NEG/ABS/SQRT by {opD[0], L[7]} */
+                int sel = (((opD & 1) << 1) | ((lower >> 7) & 1));
+                if (!sz64) {
+                    float m = vfp_in32s(Sm);
+                    double r = (double)m;
+                    if (sel == 2) r = -(double)m;
+                    else if (sel == 1) r = fabs((double)m);
+                    else if (sel == 3) r = sqrt((double)m);
+                    vfp_f_set(Sd, vfp_finish32(r, vfp_nan32(m, 0.0f, 0.0f), 0));
+                } else {
+                    double m = vfp_in64d(Dm);
+                    double r = m;
+                    if (sel == 2) r = -m;
+                    else if (sel == 1) r = fabs(m);
+                    else if (sel == 3) r = sqrt(m);
+                    vfp_d_set(Dd, vfp_dbl_bits(vfp_finish64(r, vfp_nan64(m, 0.0, 0.0),
+                                                            0, isfinite(m))));
+                }
                 return 1;
+            }
+            case 2: { /* VCMP(E): opD=0100/0101 (0101 = compare vs 0.0) */
+                if (!sz64) {
+                    float a = vfp_in32s(Sd);
+                    float b = (opD & 1) ? 0.0f : vfp_in32s(Sm);
+                    vfp_cmp32(a, b);
+                } else {
+                    double a = vfp_in64d(Dd);
+                    double b = (opD & 1) ? 0.0 : vfp_in64d(Dm);
+                    vfp_cmp64(a, b);
+                }
+                return 1;
+            }
+            case 3: { /* VRINTZ (L7=1) / VRINTR (L7=0) / VRINTX (opD=7) */
+                int mode = (opD == 7) ? vfp_rmode()
+                         : (((lower >> 7) & 1) ? 3 : vfp_rmode());
+                int raise = (opD == 7);
+                if (!sz64) {
+                    float m = vfp_in32s(Sm);
+                    double r = vfp_rnd_int((double)m, mode);
+                    if (raise && r != (double)m && !isnan(m))
+                        vfp_exc(VFP_EXC_IXC);
+                    vfp_f_set(Sd, vfp_finish32(r, vfp_nan32(m, 0.0f, 0.0f), 0));
+                } else {
+                    double m = vfp_in64d(Dm);
+                    double r = vfp_rnd_int(m, mode);
+                    if (raise && r != m && !isnan(m)) vfp_exc(VFP_EXC_IXC);
+                    vfp_d_set(Dd, vfp_dbl_bits(
+                        isnan(m) ? vfp_nan64(m, 0.0, 0.0) : r));
+                }
+                return 1;
+            }
+            case 4: { /* VCVT int->fp: signed = L[7] */
+                int unsig = !((lower >> 7) & 1);
+                uint32_t iv = vfp_s_get(Sm);
+                double dv = unsig ? (double)iv : (double)(int32_t)iv;
+                if (!sz64) vfp_f_set(Sd, vfp_finish32(dv, 0, 0));
+                else vfp_d_set(Dd, vfp_dbl_bits(dv));
+                return 1;
+            }
+            case 6: { /* VCVT fp->int: unsigned = !opD[0] */
+                int unsig = !(opD & 1);
+                if (!sz64) {
+                    vfp_s_set(Sd, vfp_to_int((double)vfp_in32s(Sm),
+                                             vfp_rmode(), unsig));
+                } else {
+                    vfp_s_set(Sd, vfp_to_int(vfp_in64d(Dm), vfp_rmode(), unsig));
+                }
+                return 1;
+            }
+            default:
+                return 1; /* unassigned 2-reg shape: NOP */
             }
         }
     }
@@ -2404,19 +2720,85 @@ static int t32_mve(uint32_t pc, uint16_t upper, uint16_t lower) {
     return 0;
 }
 
-/* VSEL (group 0x1F, FE uppers): cond2 = U[5:4] (00 EQ, 01 VS, 10 GE, 11 GT).
- * Sd = cond ? Sn : Sm. Returns 1 if VSEL-shaped, 0 otherwise. */
+/* VMAXNM/VMINNM helpers: NaN operand suppressed (other operand wins,
+ * both NaN -> default NaN); sNaN input sets IOC. */
+static float vfp_maxnm32(float a, float b, int is_min) {
+    int an = isnan(a), bn = isnan(b);
+    if ((an && vfp_snan32(vfp_flt_bits(a))) || (bn && vfp_snan32(vfp_flt_bits(b))))
+        vfp_exc(VFP_EXC_IOC);
+    if (an && bn) return vfp_flt(0x7FC00000u);
+    if (an) return b;
+    if (bn) return a;
+    return is_min ? fminf(a, b) : fmaxf(a, b);
+}
+static double vfp_maxnm64(double a, double b, int is_min) {
+    int an = isnan(a), bn = isnan(b);
+    if ((an && vfp_snan64(vfp_dbl_bits(a))) || (bn && vfp_snan64(vfp_dbl_bits(b))))
+        vfp_exc(VFP_EXC_IOC);
+    if (an && bn) return vfp_dbl(0x7FF8000000000000ULL);
+    if (an) return b;
+    if (bn) return a;
+    return is_min ? fmin(a, b) : fmax(a, b);
+}
+
+/* FE-space F32/F64 ops (group 0x1F): VSEL (U[7]=0), VMAXNM/VMINNM
+ * (U[7]=1, U[5:4]=00, 3-reg), VRINTN/P/M + VCVTA/N (U[7:4] 1111
+ * D-masked, opD=U[3:0] 9/10/11/12/13). Returns 1 if FE FPU-shaped. */
 static int t32_vsel(uint32_t pc, uint16_t upper, uint16_t lower) {
     (void)pc;
     if ((upper & 0xFF00) != 0xFE00) return 0;
-    if (((lower >> 8) & 0xF) != 0xA) return 0;
-    int c2 = (upper >> 4) & 3;
-    int cond = (c2 == 0) ? 0x0 : (c2 == 1) ? 0x6 : (c2 == 2) ? 0xA : 0xC;
+    if (((lower >> 9) & 7) != 5) return 0;
+    int sz64 = (lower >> 8) & 1;
     int Sd = vfp_Sd(upper, lower);
     int Sn = vfp_Sn(upper, lower);
     int Sm = vfp_Sm(upper, lower);
-    vfp_s_set(Sd, t32_check_cond((uint8_t)cond) ? vfp_s_get(Sn) : vfp_s_get(Sm));
-    return 1;
+    int Dd = (lower >> 12) & 0xF, Dn = upper & 0xF, Dm = lower & 0xF;
+    if (!(upper & 0x80)) {
+        /* VSEL<F32>: cond2 = U[5:4] (00 EQ, 01 VS, 10 GE, 11 GT) */
+        if (sz64) return 0;
+        int c2 = (upper >> 4) & 3;
+        int cond = (c2 == 0) ? 0x0 : (c2 == 1) ? 0x6 : (c2 == 2) ? 0xA : 0xC;
+        vfp_s_set(Sd, t32_check_cond((uint8_t)cond) ? vfp_s_get(Sn) : vfp_s_get(Sm));
+        return 1;
+    }
+    if (((upper >> 4) & 3) == 0) {
+        /* VMAXNM (N=0) / VMINNM (N=1), 3-register */
+        int is_min = (lower >> 6) & 1;
+        if (!sz64) {
+            float r = vfp_maxnm32(vfp_in32s(Sn), vfp_in32s(Sm), is_min);
+            vfp_f_set(Sd, r);
+        } else {
+            double r = vfp_maxnm64(vfp_in64d(Dn), vfp_in64d(Dm), is_min);
+            vfp_d_set(Dd, vfp_dbl_bits(r));
+        }
+        return 1;
+    }
+    if (((upper >> 4) & 0xF & ~0x4) == 0xB) {
+        int opD = upper & 0xF;
+        if (opD >= 9 && opD <= 11) {
+            /* VRINTN (9) / VRINTP (10) / VRINTM (11) */
+            int mode = (opD == 9) ? 0 : (opD == 10) ? 1 : 2;
+            if (!sz64) {
+                float m = vfp_in32s(Sm);
+                double r = vfp_rnd_int((double)m, mode);
+                vfp_f_set(Sd, vfp_finish32(r, vfp_nan32(m, 0.0f, 0.0f), 0));
+            } else {
+                double m = vfp_in64d(Dm);
+                double r = vfp_rnd_int(m, mode);
+                vfp_d_set(Dd, vfp_dbl_bits(isnan(m) ? vfp_nan64(m, 0.0, 0.0) : r));
+            }
+            return 1;
+        }
+        if ((opD == 12 || opD == 13) && !sz64) {
+            /* VCVTA (12, ties away) / VCVTN (13, ties even) to int;
+             * unsigned = !L[7] */
+            int mode = (opD == 12) ? 4 : 0;
+            int unsig = !((lower >> 7) & 1);
+            vfp_s_set(Sd, vfp_to_int((double)vfp_in32s(Sm), mode, unsig));
+            return 1;
+        }
+    }
+    return 0;
 }
 
 /* ========================================================================

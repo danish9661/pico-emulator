@@ -5833,6 +5833,342 @@ TEST(test_vfp_push_pop) {
     PASS();
 }
 
+/* ---- FPU audit tests (encodings verified with clang -mcpu=cortex-m33
+ * -mfpu=fpv5-d16; D-reg helpers over the S file: Dn = S[2n]|S[2n+1]<<32) ---- */
+static void vfp_t_put(uint32_t pc, uint16_t h1, uint16_t h2) {
+    mem_write16(pc + 0, h1);
+    mem_write16(pc + 2, h2);
+    cpu.r[15] = pc;
+}
+static void vfp_t_set_d(int d, uint64_t v) {
+    cpu.vfp_s[2 * d] = (uint32_t)v;
+    cpu.vfp_s[2 * d + 1] = (uint32_t)(v >> 32);
+}
+static uint64_t vfp_t_get_d(int d) {
+    return (uint64_t)cpu.vfp_s[2 * d] | ((uint64_t)cpu.vfp_s[2 * d + 1] << 32);
+}
+#define VFP_T_ASSERT_D(d, bits, msg) \
+    ASSERT_TRUE(vfp_t_get_d(d) == (uint64_t)(bits), msg)
+
+TEST(test_vfp_negated_fma_family) {
+    /* VNMLA/VNMLS/VFNMA/VFNMS sign mapping + VNMUL/VFMS.
+     * acc s1=1.0, n s2=2.0, m s3=0.25 (nm=0.5):
+     * vnmla=-(1+0.5), vnmls=-(1-0.5), vfnma/vfnms fused same,
+     * vnmul=-(0.5), vfms=1-0.5.  (Pre-fix: VNMLA/VNMLS were swapped
+     * and the fused-negated pair fell into the VCVT decode.) */
+    reset_cpu();
+    uint32_t pc = RAM_BASE + 0x1000;
+    cpu.vfp_s[2] = 0x40000000u; /* 2.0 */
+    cpu.vfp_s[3] = 0x3E800000u; /* 0.25 */
+    cpu.vfp_s[1] = 0x3F800000u; /* 1.0 acc */
+    vfp_t_put(pc, 0xEE51, 0x0A61); cpu_step(); /* vnmla.f32 s1,s2,s3 */
+    ASSERT_EQ(0xBFC00000u, cpu.vfp_s[1], "vnmla = -(acc+nm) = -1.5");
+    cpu.vfp_s[1] = 0x3F800000u;
+    vfp_t_put(pc, 0xEE51, 0x0A21); cpu_step(); /* vnmls.f32 */
+    ASSERT_EQ(0xBF000000u, cpu.vfp_s[1], "vnmls = -(acc-nm) = -0.5");
+    cpu.vfp_s[1] = 0x3F800000u;
+    vfp_t_put(pc, 0xEED1, 0x0A61); cpu_step(); /* vfnma.f32 */
+    ASSERT_EQ(0xBFC00000u, cpu.vfp_s[1], "vfnma fused = -1.5");
+    cpu.vfp_s[1] = 0x3F800000u;
+    vfp_t_put(pc, 0xEED1, 0x0A21); cpu_step(); /* vfnms.f32 */
+    ASSERT_EQ(0xBF000000u, cpu.vfp_s[1], "vfnms fused = -0.5");
+    vfp_t_put(pc, 0xEE61, 0x0A61); cpu_step(); /* vnmul.f32 */
+    ASSERT_EQ(0xBF000000u, cpu.vfp_s[1], "vnmul = -(n*m) = -0.5");
+    cpu.vfp_s[1] = 0x3F800000u;
+    vfp_t_put(pc, 0xEEE1, 0x0A61); cpu_step(); /* vfms.f32 */
+    ASSERT_EQ(0x3F000000u, cpu.vfp_s[1], "vfms = acc-nm = 0.5");
+    PASS();
+}
+
+TEST(test_vfp_cmp_zero) {
+    /* vcmp.f32 s1,#0.0 (EEF5 0A40) must compare against zero, not S0,
+     * and must preserve non-NZCV FPSCR bits (QC). */
+    reset_cpu();
+    uint32_t pc = RAM_BASE + 0x1000;
+    cpu.vfp_s[0] = 0x7FC00000u; /* poison: NaN if wrongly used as operand */
+    cpu.vfp_fpscr = (1u << 27); /* QC preset */
+    cpu.vfp_s[1] = 0x00000000u; /* +0.0 */
+    vfp_t_put(pc, 0xEEF5, 0x0A40); cpu_step(); /* vcmp.f32 s1,#0.0 */
+    ASSERT_EQ(0x60000000u, cpu.vfp_fpscr & 0xF0000000u, "cmp #0: +0 == 0 -> Z|C");
+    ASSERT_TRUE((cpu.vfp_fpscr & (1u << 27)) != 0, "vcmp preserves QC bit");
+    cpu.vfp_s[1] = 0x3F800000u; /* 1.0 */
+    vfp_t_put(pc, 0xEEF5, 0x0AC0); cpu_step(); /* vcmpe.f32 s1,#0.0 */
+    ASSERT_EQ(0u, cpu.vfp_fpscr & 0xF0000000u, "cmp #0: 1.0 > 0 -> GT all clear");
+    cpu.vfp_s[1] = 0xBF800000u; /* -1.0 */
+    vfp_t_put(pc, 0xEEF5, 0x0A40); cpu_step();
+    ASSERT_EQ(0x80000000u, cpu.vfp_fpscr & 0xF0000000u, "cmp #0: -1.0 < 0 -> N");
+    PASS();
+}
+
+TEST(test_vfp_f64_arith) {
+    /* Double-precision DP over D regs (sz=1 encodings, Dn=hw1[3:0],
+     * Dd=hw2[15:12], Dm=hw2[3:0]). Pre-fix these NOP'd (stale regs). */
+    reset_cpu();
+    uint32_t pc = RAM_BASE + 0x1000;
+    vfp_t_set_d(2, 0x3FF8000000000000ULL); /* d2 = 1.5 */
+    vfp_t_set_d(3, 0x3FE0000000000000ULL); /* d3 = 0.5 */
+    vfp_t_set_d(1, 0x4000000000000000ULL); /* d1 = 2.0 acc */
+    vfp_t_put(pc, 0xEE32, 0x1B03); cpu_step(); /* vadd.f64 d1,d2,d3 */
+    VFP_T_ASSERT_D(1, 0x4000000000000000ULL, "vadd.f64 1.5+0.5=2.0");
+    vfp_t_put(pc, 0xEE32, 0x1B43); cpu_step(); /* vsub.f64 */
+    VFP_T_ASSERT_D(1, 0x3FF0000000000000ULL, "vsub.f64 1.5-0.5=1.0");
+    vfp_t_put(pc, 0xEE22, 0x1B03); cpu_step(); /* vmul.f64 */
+    VFP_T_ASSERT_D(1, 0x3FE8000000000000ULL, "vmul.f64 1.5*0.5=0.75");
+    vfp_t_put(pc, 0xEE22, 0x1B43); cpu_step(); /* vnmul.f64 */
+    VFP_T_ASSERT_D(1, 0xBFE8000000000000ULL, "vnmul.f64 = -0.75");
+    vfp_t_put(pc, 0xEE82, 0x1B03); cpu_step(); /* vdiv.f64 */
+    VFP_T_ASSERT_D(1, 0x4008000000000000ULL, "vdiv.f64 1.5/0.5=3.0");
+    vfp_t_set_d(1, 0x4000000000000000ULL);
+    vfp_t_put(pc, 0xEE02, 0x1B03); cpu_step(); /* vmla.f64 */
+    VFP_T_ASSERT_D(1, 0x4006000000000000ULL, "vmla.f64 2+0.75=2.75");
+    vfp_t_set_d(1, 0x4000000000000000ULL);
+    vfp_t_put(pc, 0xEE92, 0x1B43); cpu_step(); /* vfnma.f64 */
+    VFP_T_ASSERT_D(1, 0xC006000000000000ULL, "vfnma.f64 = -2.75");
+    vfp_t_set_d(2, 0xBFF8000000000000ULL); /* -1.5 */
+    vfp_t_put(pc, 0xEEB0, 0x1BC2); cpu_step(); /* vabs.f64 d1,d2 */
+    VFP_T_ASSERT_D(1, 0x3FF8000000000000ULL, "vabs.f64 = 1.5");
+    vfp_t_set_d(2, 0x3FF8000000000000ULL); /* d2 = +1.5 */
+    vfp_t_put(pc, 0xEEB1, 0x1B42); cpu_step(); /* vneg.f64 d1,d2 */
+    VFP_T_ASSERT_D(1, 0xBFF8000000000000ULL, "vneg.f64 = -1.5");
+    vfp_t_put(pc, 0xEEB0, 0x1B42); cpu_step(); /* vmov.f64 d1,d2 */
+    VFP_T_ASSERT_D(1, 0x3FF8000000000000ULL, "vmov.f64 reg copy");
+    vfp_t_set_d(2, 0x4002000000000000ULL); /* 2.25 */
+    vfp_t_put(pc, 0xEEB1, 0x1BC2); cpu_step(); /* vsqrt.f64 d1,d2 */
+    VFP_T_ASSERT_D(1, 0x3FF8000000000000ULL, "vsqrt.f64 2.25=1.5");
+    /* vcmp.f64 d1,d2: GT -> all clear; LT -> N; NaN -> C (unordered) */
+    vfp_t_set_d(1, 0x4000000000000000ULL); vfp_t_set_d(2, 0x3FF8000000000000ULL);
+    vfp_t_put(pc, 0xEEB4, 0x1B42); cpu_step();
+    ASSERT_EQ(0u, cpu.vfp_fpscr & 0xF0000000u, "vcmp.f64 GT clears NZCV");
+    vfp_t_set_d(1, 0x3FF0000000000000ULL);
+    vfp_t_put(pc, 0xEEB4, 0x1B42); cpu_step();
+    ASSERT_EQ(0x80000000u, cpu.vfp_fpscr & 0xF0000000u, "vcmp.f64 LT sets N");
+    vfp_t_set_d(2, 0x7FF8000000000000ULL);
+    vfp_t_put(pc, 0xEEB4, 0x1BC2); cpu_step(); /* vcmpe.f64 */
+    ASSERT_EQ(0x20000000u, cpu.vfp_fpscr & 0xF0000000u, "vcmp.f64 NaN unordered C");
+    /* VLDM/VSTM double roundtrip through RAM (d0-d3) */
+    uint32_t cell = RAM_BASE + 0x2000;
+    cpu.r[0] = cell;
+    vfp_t_set_d(0, 0x1111111122222222ULL);
+    vfp_t_put(pc, 0xECA0, 0x0B08); cpu_step(); /* vstmia r0!,{d0-d3} */
+    ASSERT_EQ(cell + 32, cpu.r[0], "vstmia d writeback +32");
+    vfp_t_set_d(0, 0);
+    cpu.r[0] = cell;
+    vfp_t_put(pc, 0xECB0, 0x0B08); cpu_step(); /* vldmia r0!,{d0-d3} */
+    VFP_T_ASSERT_D(0, 0x1111111122222222ULL, "vldmia d0 roundtrip");
+    PASS();
+}
+
+TEST(test_vfp_cvt_s_d_int) {
+    /* VCVT between F32/F64 and int<->F64 (pre-fix: silently NOP'd). */
+    reset_cpu();
+    uint32_t pc = RAM_BASE + 0x1000;
+    cpu.vfp_s[2] = 0x3FC00000u; /* s2 = 1.5f */
+    vfp_t_put(pc, 0xEEB7, 0x1AC1); cpu_step(); /* vcvt.f64.f32 d1,s2 */
+    VFP_T_ASSERT_D(1, 0x3FF8000000000000ULL, "vcvt.f64.f32 1.5");
+    vfp_t_set_d(2, 0x4004000000000000ULL); /* d2 = 2.5 */
+    vfp_t_put(pc, 0xEEF7, 0x0BC2); cpu_step(); /* vcvt.f32.f64 s1,d2 */
+    ASSERT_EQ(0x40200000u, cpu.vfp_s[1], "vcvt.f32.f64 2.5");
+    cpu.vfp_s[2] = 0xFFFFFFFDu; /* int bits in s2 = -3 */
+    vfp_t_put(pc, 0xEEB8, 0x1BC1); cpu_step(); /* vcvt.f64.s32 d1,s2 */
+    VFP_T_ASSERT_D(1, 0xC008000000000000ULL, "vcvt.f64.s32 -3");
+    vfp_t_set_d(2, 0xC008000000000000ULL); /* -3.0 */
+    vfp_t_put(pc, 0xEEFD, 0x0BC2); cpu_step(); /* vcvt.s32.f64 s1,d2 */
+    ASSERT_EQ(0xFFFFFFFDu, cpu.vfp_s[1], "vcvt.s32.f64 -3");
+    cpu.vfp_s[2] = 0xEE6B2800u; /* 4000000000u */
+    vfp_t_put(pc, 0xEEB8, 0x1B41); cpu_step(); /* vcvt.f64.u32 d1,s2 */
+    VFP_T_ASSERT_D(1, 0x41EDCD6500000000ULL, "vcvt.f64.u32 4e9");
+    vfp_t_set_d(2, 0x41EDCD6500000000ULL);
+    vfp_t_put(pc, 0xEEFC, 0x0BC2); cpu_step(); /* vcvt.u32.f64 s1,d2 */
+    ASSERT_EQ(0xEE6B2800u, cpu.vfp_s[1], "vcvt.u32.f64 4e9");
+    /* VMOV.F64 immediate (imm8[7:0] = hw1[3:0]:hw2[3:0]) */
+    vfp_t_put(pc, 0xEEB7, 0x1B08); cpu_step(); /* vmov.f64 d1,#1.5 */
+    VFP_T_ASSERT_D(1, 0x3FF8000000000000ULL, "vmov.f64 #1.5");
+    vfp_t_put(pc, 0xEEB0, 0x1B00); cpu_step(); /* vmov.f64 d1,#2.0 */
+    VFP_T_ASSERT_D(1, 0x4000000000000000ULL, "vmov.f64 #2.0");
+    vfp_t_put(pc, 0xEEBE, 0x1B00); cpu_step(); /* vmov.f64 d1,#-0.5 */
+    VFP_T_ASSERT_D(1, 0xBFE0000000000000ULL, "vmov.f64 #-0.5");
+    PASS();
+}
+
+TEST(test_vfp_vrint_vmaxnm) {
+    /* VRINTN/P/M (FE space), VRINTZ/R/X (EE F6/F7), VMAXNM/VMINNM.
+     * Pre-fix VRINTN/P/M and MAXNM were misdecoded as VSEL, VRINTZ as
+     * VCMP, VRINTX as VCVT. */
+    reset_cpu();
+    uint32_t pc = RAM_BASE + 0x1000;
+    cpu.vfp_s[2] = 0x40200000u; /* 2.5 */
+    vfp_t_put(pc, 0xFEF9, 0x0A41); cpu_step(); /* vrintn.f32 s1,s2 */
+    ASSERT_EQ(0x40000000u, cpu.vfp_s[1], "vrintn 2.5 ties-even -> 2.0");
+    cpu.vfp_s[2] = 0x40600000u; /* 3.5 */
+    vfp_t_put(pc, 0xFEF9, 0x0A41); cpu_step();
+    ASSERT_EQ(0x40800000u, cpu.vfp_s[1], "vrintn 3.5 ties-even -> 4.0");
+    cpu.vfp_s[2] = 0x40066666u; /* 2.1 */
+    vfp_t_put(pc, 0xFEFA, 0x0A41); cpu_step(); /* vrintp.f32 */
+    ASSERT_EQ(0x40400000u, cpu.vfp_s[1], "vrintp 2.1 -> 3.0");
+    cpu.vfp_s[2] = 0x40200000u; /* 2.5 */
+    vfp_t_put(pc, 0xFEFB, 0x0A41); cpu_step(); /* vrintm.f32 */
+    ASSERT_EQ(0x40000000u, cpu.vfp_s[1], "vrintm 2.5 -> 2.0");
+    cpu.vfp_s[2] = 0xC039999Au; /* -2.9 */
+    vfp_t_put(pc, 0xEEF6, 0x0AC1); cpu_step(); /* vrintz.f32 */
+    ASSERT_EQ(0xC0000000u, cpu.vfp_s[1], "vrintz -2.9 -> -2.0");
+    cpu.vfp_s[2] = 0x40200000u; /* 2.5 */
+    cpu.vfp_fpscr = 0; /* RMode=RN */
+    vfp_t_put(pc, 0xEEF6, 0x0A41); cpu_step(); /* vrintr.f32 */
+    ASSERT_EQ(0x40000000u, cpu.vfp_s[1], "vrintr RN 2.5 -> 2.0");
+    cpu.vfp_fpscr = (1u << 22); /* RMode=RP */
+    cpu.vfp_s[2] = 0x40066666u; /* 2.1 */
+    vfp_t_put(pc, 0xEEF6, 0x0A41); cpu_step();
+    ASSERT_EQ(0x40400000u, cpu.vfp_s[1], "vrintr RP 2.1 -> 3.0");
+    cpu.vfp_fpscr = 0;
+    cpu.vfp_s[2] = 0x40200000u;
+    vfp_t_put(pc, 0xEEF7, 0x0A41); cpu_step(); /* vrintx.f32 */
+    ASSERT_EQ(0x40000000u, cpu.vfp_s[1], "vrintx 2.5 -> 2.0");
+    ASSERT_TRUE((cpu.vfp_fpscr & (1u << 4)) != 0, "vrintx sets IXC on inexact");
+    vfp_t_set_d(2, 0x4004000000000000ULL); /* d2 = 2.5 */
+    vfp_t_put(pc, 0xFEB9, 0x1B42); cpu_step(); /* vrintn.f64 d1,d2 */
+    VFP_T_ASSERT_D(1, 0x4000000000000000ULL, "vrintn.f64 2.5 -> 2.0");
+    /* VMAXNM/VMINNM: NaN operand suppressed, both-NaN -> default NaN */
+    cpu.vfp_s[2] = 0x7FC00000u; cpu.vfp_s[3] = 0x3FC00000u; /* NaN, 1.5 */
+    vfp_t_put(pc, 0xFEC1, 0x0A21); cpu_step(); /* vmaxnm.f32 s1,s2,s3 */
+    ASSERT_EQ(0x3FC00000u, cpu.vfp_s[1], "vmaxnm(NaN,1.5) = 1.5");
+    vfp_t_put(pc, 0xFEC1, 0x0A61); cpu_step(); /* vminnm.f32 s1,s2,s3 */
+    ASSERT_EQ(0x3FC00000u, cpu.vfp_s[1], "vminnm(NaN,1.5) = 1.5");
+    cpu.vfp_s[3] = 0x40200000u; /* 2.5 */
+    vfp_t_put(pc, 0xFEC1, 0x0A21); cpu_step();
+    ASSERT_EQ(0x40200000u, cpu.vfp_s[1], "vmaxnm(1.5,2.5) = 2.5 (NaN in s2 only if s2 NaN)");
+    cpu.vfp_s[2] = 0xFFC00000u; /* -NaN */
+    cpu.vfp_s[3] = 0x7FC00000u;
+    vfp_t_put(pc, 0xFEC1, 0x0A21); cpu_step();
+    ASSERT_EQ(0x7FC00000u, cpu.vfp_s[1], "vmaxnm(NaN,NaN) = default NaN");
+    vfp_t_set_d(2, 0x4004000000000000ULL); /* 2.5 */
+    vfp_t_set_d(3, 0x7FF8000000000000ULL); /* NaN */
+    vfp_t_put(pc, 0xFE82, 0x1B43); cpu_step(); /* vminnm.f64 d1,d2,d3 */
+    VFP_T_ASSERT_D(1, 0x4004000000000000ULL, "vminnm.f64(2.5,NaN) = 2.5");
+    PASS();
+}
+
+TEST(test_vfp_cvt_fixed_and_rounding) {
+    /* VCVT fixed-point (imm5 shared with Vm fields, Sd==Sm) and
+     * rounding-mode-aware VCVT/VRINTA/N float->int. */
+    reset_cpu();
+    uint32_t pc = RAM_BASE + 0x1000;
+    cpu.vfp_s[1] = 16;
+    vfp_t_put(pc, 0xEEFA, 0x0ACE); cpu_step(); /* vcvt.f32.s32 s1,s1,#4 */
+    ASSERT_EQ(0x3F800000u, cpu.vfp_s[1], "vcvt fixed s32 #4: 16/16=1.0");
+    cpu.vfp_s[1] = 32;
+    vfp_t_put(pc, 0xEEFB, 0x0ACE); cpu_step(); /* vcvt.f32.u32 s1,s1,#4 */
+    ASSERT_EQ(0x40000000u, cpu.vfp_s[1], "vcvt fixed u32 #4: 32/16=2.0");
+    cpu.vfp_s[1] = 0x3FC00000u; /* 1.5 */
+    vfp_t_put(pc, 0xEEFE, 0x0ACF); cpu_step(); /* vcvt.s32.f32 s1,s1,#2 */
+    ASSERT_EQ(6u, cpu.vfp_s[1], "vcvt fixed to s32 #2: 1.5*4=6");
+    cpu.vfp_s[1] = 0x3F000000u; /* 0.5 */
+    vfp_t_put(pc, 0xEEFF, 0x0AEF); cpu_step(); /* vcvt.u32.f32 s1,s1,#1 */
+    ASSERT_EQ(1u, cpu.vfp_s[1], "vcvt fixed to u32 #1: 0.5*2=1");
+    /* vcvta = ties away, vcvtn = ties even (FE space) */
+    cpu.vfp_s[2] = 0x40200000u; /* 2.5 */
+    vfp_t_put(pc, 0xFEFC, 0x0AC1); cpu_step(); /* vcvta.s32.f32 s1,s2 */
+    ASSERT_EQ(3u, cpu.vfp_s[1], "vcvta 2.5 -> 3");
+    vfp_t_put(pc, 0xFEFD, 0x0AC1); cpu_step(); /* vcvtn.s32.f32 s1,s2 */
+    ASSERT_EQ(2u, cpu.vfp_s[1], "vcvtn 2.5 -> 2");
+    /* plain vcvt.s32.f32 honors FPSCR RMode (default RN, not trunc) */
+    cpu.vfp_fpscr = 0;
+    cpu.vfp_s[2] = 0x40200000u;
+    vfp_t_put(pc, 0xEEFD, 0x0AC1); cpu_step();
+    ASSERT_EQ(2u, cpu.vfp_s[1], "vcvt RN 2.5 -> 2 (ties even)");
+    cpu.vfp_s[2] = 0xC0200000u; /* -2.5 */
+    vfp_t_put(pc, 0xEEFD, 0x0AC1); cpu_step();
+    ASSERT_EQ(0xFFFFFFFEu, cpu.vfp_s[1], "vcvt RN -2.5 -> -2");
+    cpu.vfp_fpscr = (3u << 22); /* RZ */
+    cpu.vfp_s[2] = 0x4039999Au; /* 2.9 */
+    vfp_t_put(pc, 0xEEFD, 0x0AC1); cpu_step();
+    ASSERT_EQ(2u, cpu.vfp_s[1], "vcvt RZ 2.9 -> 2");
+    cpu.vfp_fpscr = (1u << 22); /* RP */
+    cpu.vfp_s[2] = 0x40066666u; /* 2.1 */
+    vfp_t_put(pc, 0xEEFD, 0x0AC1); cpu_step();
+    ASSERT_EQ(3u, cpu.vfp_s[1], "vcvt RP 2.1 -> 3");
+    PASS();
+}
+
+TEST(test_vfp_fpscr_flags) {
+    /* Cumulative FPSCR exception flags + FZ/DN + VMSR/VMRS + MVFR. */
+    reset_cpu();
+    uint32_t pc = RAM_BASE + 0x1000;
+    cpu.vfp_fpscr = 0;
+    cpu.vfp_s[2] = 0x3F800000u; cpu.vfp_s[3] = 0x00000000u; /* 1.0 / 0.0 */
+    vfp_t_put(pc, 0xEEC1, 0x0A21); cpu_step(); /* vdiv.f32 s1,s2,s3 */
+    ASSERT_EQ(0x7F800000u, cpu.vfp_s[1], "1/0 = +Inf");
+    ASSERT_TRUE((cpu.vfp_fpscr & 0x12u) == 0x12u, "div0 sets DZC|IXC");
+    cpu.vfp_fpscr = 0;
+    cpu.vfp_s[2] = 0x7F800000u; cpu.vfp_s[3] = 0xFF800000u; /* +Inf / -Inf */
+    vfp_t_put(pc, 0xEE71, 0x0A21); cpu_step(); /* vadd.f32 */
+    ASSERT_EQ(0x7FC00000u, cpu.vfp_s[1], "Inf + -Inf = default NaN");
+    ASSERT_TRUE((cpu.vfp_fpscr & 0x11u) == 0x11u, "invalid sets IOC|IXC");
+    cpu.vfp_fpscr = 0;
+    cpu.vfp_s[2] = 0xC0800000u; /* -4.0 */
+    vfp_t_put(pc, 0xEEF1, 0x0AC1); cpu_step(); /* vsqrt.f32 s1,s2 */
+    ASSERT_EQ(0x7FC00000u, cpu.vfp_s[1], "sqrt(-4) = default NaN");
+    ASSERT_TRUE((cpu.vfp_fpscr & 0x11u) == 0x11u, "sqrt neg sets IOC|IXC");
+    cpu.vfp_fpscr = 0;
+    cpu.vfp_s[2] = 0x7149F2CAu; cpu.vfp_s[3] = 0x7149F2CAu; /* 1e30f */
+    vfp_t_put(pc, 0xEE61, 0x0A21); cpu_step(); /* vmul.f32 */
+    ASSERT_EQ(0x7F800000u, cpu.vfp_s[1], "1e30*1e30 overflows to +Inf");
+    ASSERT_TRUE((cpu.vfp_fpscr & 0x14u) == 0x14u, "overflow sets OFC|IXC");
+    cpu.vfp_fpscr = 0;
+    cpu.vfp_s[2] = 0x3F800000u; cpu.vfp_s[3] = 0x33800000u; /* 1 + 2^-24 */
+    vfp_t_put(pc, 0xEE71, 0x0A21); cpu_step();
+    ASSERT_EQ(0x3F800000u, cpu.vfp_s[1], "1+2^-24 rounds to 1.0 (tie-even)");
+    ASSERT_TRUE((cpu.vfp_fpscr & (1u << 4)) != 0, "inexact sets IXC");
+    cpu.vfp_fpscr = 0;
+    cpu.vfp_s[2] = 0x00000001u; cpu.vfp_s[3] = 0x00000000u; /* denorm min + 0 */
+    vfp_t_put(pc, 0xEE71, 0x0A21); cpu_step();
+    ASSERT_EQ(1u, cpu.vfp_s[1], "denormal preserved without FZ");
+    ASSERT_TRUE((cpu.vfp_fpscr & (1u << 9)) != 0, "denormal input sets IDC");
+    cpu.vfp_fpscr = (1u << 24); /* FZ */
+    vfp_t_put(pc, 0xEE71, 0x0A21); cpu_step();
+    ASSERT_EQ(0u, cpu.vfp_s[1], "FZ flushes denormal result to +0");
+    cpu.vfp_fpscr = (1u << 25); /* DN */
+    cpu.vfp_s[2] = 0x7FC00001u; cpu.vfp_s[3] = 0x3F800000u;
+    vfp_t_put(pc, 0xEE71, 0x0A21); cpu_step();
+    ASSERT_EQ(0x7FC00000u, cpu.vfp_s[1], "DN flushes NaN to default NaN");
+    /* VMSR FPSCR writes RMode/FZ/NZCV; VMRS reads them back */
+    cpu.r[0] = 0x60000000u | (3u << 22) | (1u << 24);
+    cpu.vfp_fpscr = 0;
+    vfp_t_put(pc, 0xEEE1, 0x0A10); cpu_step(); /* vmsr fpscr, r0 */
+    vfp_t_put(pc, 0xEEF1, 0x1A10); cpu_step(); /* vmrs r1, fpscr */
+    ASSERT_EQ(0x60000000u | (3u << 22) | (1u << 24), cpu.r[1] & 0xF1C00000u,
+              "vmsr/vmrs roundtrip NZCV|RMode|FZ");
+    /* MVFR0: SP=1 (low nibble); MVFR2 = 0 */
+    vfp_t_put(pc, 0xEEF7, 0x0A10); cpu_step(); /* vmrs r0, mvfr0 */
+    ASSERT_EQ(1u, cpu.r[0] & 0xFu, "MVFR0 SP field = 1 (SP-D16)");
+    vfp_t_put(pc, 0xEEF5, 0x0A10); cpu_step(); /* vmrs r0, mvfr2 */
+    ASSERT_EQ(0u, cpu.r[0], "MVFR2 reads 0");
+    PASS();
+}
+
+TEST(test_vfp_it_predication) {
+    /* 32-bit VFP insns inside IT blocks execute/skip per condition. */
+    reset_cpu();
+    uint32_t pc = RAM_BASE + 0x1000;
+    mem_write16(pc + 0, 0xBF0C); /* ite eq */
+    mem_write16(pc + 2, 0xEE71); /* vadd.f32 s1,s2,s3 (eq slot) */
+    mem_write16(pc + 4, 0x0A21);
+    mem_write16(pc + 6, 0xEE71); /* vsub.f32 s1,s2,s3 (ne slot) */
+    mem_write16(pc + 8, 0x0A61);
+    mem_write16(pc + 10, 0xBF00); /* nop */
+    cpu.vfp_s[2] = 0x3F000000u; cpu.vfp_s[3] = 0x3E800000u;
+    cpu.vfp_s[1] = 0x41100000u; /* sentinel 9.0 */
+    cpu.xpsr |= 0x40000000u; /* Z=1 -> EQ */
+    cpu.r[15] = pc;
+    cpu_step(); cpu_step(); cpu_step();
+    ASSERT_EQ(0x3F400000u, cpu.vfp_s[1], "vadd in IT eq slot runs when EQ");
+    cpu.vfp_s[1] = 0x41100000u;
+    cpu.xpsr &= ~0x40000000u; /* Z=0 */
+    cpu.r[15] = pc;
+    cpu_step(); cpu_step(); cpu_step();
+    ASSERT_EQ(0x3E800000u, cpu.vfp_s[1], "vsub in IT else slot runs when NE");
+    PASS();
+}
+
 /* ========================================================================
  * DCP double-coprocessor Tests (RP2350)
  * Encodings verified against arm-none-eabi-as via SDK dcp_instr.inc.S.
@@ -12468,6 +12804,14 @@ int main(void) {
     RUN_TEST(test_vfp_vsel);
     RUN_TEST(test_vfp_firmware_percent);
     RUN_TEST(test_vfp_push_pop);
+    RUN_TEST(test_vfp_negated_fma_family);
+    RUN_TEST(test_vfp_cmp_zero);
+    RUN_TEST(test_vfp_f64_arith);
+    RUN_TEST(test_vfp_cvt_s_d_int);
+    RUN_TEST(test_vfp_vrint_vmaxnm);
+    RUN_TEST(test_vfp_cvt_fixed_and_rounding);
+    RUN_TEST(test_vfp_fpscr_flags);
+    RUN_TEST(test_vfp_it_predication);
     RUN_TEST(test_dcp_add_sub);
     RUN_TEST(test_dcp_mul_div_sqrt);
     RUN_TEST(test_dcp_cmp);

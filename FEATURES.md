@@ -48,7 +48,7 @@ keeps byte-identical mirrors in `src/engines/pico-emu/` and
 | Chip | CPU | Notes |
 |------|-----|-------|
 | RP2040 | Cortex-M0+ ×2 @ up to 200 MHz (sim) | Pico, Pico W, Pico-Eth boards. Dual-core PIO, 8×PWM, 4×ADC (GP26–29). |
-| RP2350 (ARM) | Cortex-M33 ×2 @ up to 150 MHz (sim) | Pico 2, Pico 2 W, Pico 2-Eth. FPU present in silicon; the M33 core here has no FPU (firmware using FPUs at runtime will misbehave — known limitation, float math in guest code must be avoided or emulated). |
+| RP2350 (ARM) | Cortex-M33 ×2 @ up to 150 MHz (sim) | Pico 2, Pico 2 W, Pico 2-Eth. M33 VFP FPU emulated (single-precision DP, loads/stores, VCVT incl. fixed-point, VRINT, VMAXNM/VMINNM, VSEL; F64 DP also executed). SDK softfp doubles run via the RP2350 DCP coprocessor model. |
 | RP2350 (RISC-V) | Hazard3 RV32IMA(Zicsr) ×2 | Alternate personality of the same silicon; `arch=rv32` board attr. |
 
 Every chip starts the way real silicon does: the bootrom image loads from
@@ -62,8 +62,14 @@ RP2350 “pad” blocks is handled by the UF2 loader (skipped, bounds-checked).
   thumb-2, SIO atomic bit-band aliases, WFI fast-forward (counted in cycle
   units). Integrated cache + optional JIT (`-jit` native; browser build
   uses the fused-loop JIT paths in `picoemu_wasm.c`).
-- **M33** (`rp2350_arm/m33_cpu.c`): Thumb-2, NVIC, MPU; **no FPU** — see
-  known limitations.
+- **M33** (`rp2350_arm/m33_cpu.c`): Thumb-2, NVIC, MPU, VFP FPU
+  (`thumb32.c`): F32 data processing (incl. fused/negated FMA),
+  VLDM/VSTM/VPUSH/VPOP, VLDR/VSTR, VMOV (imm/reg/GP-pair), VCMP(E)
+  (incl. `#0.0`), VCVT int↔fp / F32↔F64 / fixed-point / VCVTA,N,
+  VRINTN/P/M/Z/R/X, VMAXNM/VMINNM, VSEL, VMRS/VMSR (FPSCR with
+  DN/FZ/RMode + cumulative exception flags, MVFR0/1/2), plus F64
+  data processing executed over the D registers and the MVE-Helium
+  integer subset. See known limitations for rounding approximations.
 - **RV32** (`rp2350_rv/`): Hazard3 RV32IMAC(Zicsr) + Zba/Zbb/Zbs/Zcb
   subsets, CLINT, picobin LOAD_MAP segment-load emulation in the reset
   path (SDK images boot to crt0/app entry; arch detected from picobin
@@ -164,8 +170,14 @@ RP2350 “pad” blocks is handled by the UF2 loader (skipped, bounds-checked).
 
 ## Known limitations
 
-- **M33 FPU not emulated**: runtime floating-point on RP2350-ARM returns
-  wrong results (integer-only firmware unaffected).
+- **M33 FPU rounding approximations**: F32 results are computed in host
+  double and rounded per FPSCR RMode (a rare double-rounding edge is
+  possible for div/sqrt/FMA sums); F64 arithmetic uses host
+  round-to-nearest (FPSCR RMode not applied) and its IXC flag covers
+  overflow/flush/div0/invalid cases only. Not implemented: FP16
+  conversions/DP (absent on FPv5-SP-D16 silicon), banked-register
+  transfers, and non-MVE NEON shapes (NOP). Proven by the VFP unit
+  tests in `tests/test_suite.c` (`test_vfp_*`).
 - **SD over SPI works end-to-end with the SdFat library**: CS is
   driven from the guest's GPIO (pin-scoped watch), R1 responses carry
   the spec fill byte, CMD12 stops multi-block streams mid-flight,
