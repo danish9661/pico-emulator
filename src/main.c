@@ -1498,6 +1498,10 @@ skip_fuse:
             }
             rv_cores[0].x[11] = dtb_addr; /* a1 */
             fprintf(stderr, "[RV] Raw boot: PC=0x%08X a0=0 a1=0x%08X\n", raw_addr, dtb_addr);
+        } else if (elf_entry_point_get()) {
+            /* ELF-loaded RISC-V image (no picobin): boot at ELF entry. */
+            rv_cpu_reset(&rv_cores[0], elf_entry_point_get());
+            fprintf(stderr, "[RV] ELF boot: PC=0x%08X\n", elf_entry_point_get());
         } else {
             /* Fallback: boot from ROM (bootrom sets SP and jumps to flash) */
             rv_cpu_reset(&rv_cores[0], 0x00000000);

@@ -465,5 +465,7 @@ int load_elf(const char *filename);
 
 /* Returns the architecture detected by the last load_uf2/load_elf call */
 int loader_detected_arch(void);
+uint32_t elf_entry_point_get(void);
+void elf_entry_point_set(uint32_t v);
 
 #endif /* EMULATOR_H */

@@ -121,6 +121,12 @@ static int elf_arm_is_m33(FILE *f, const elf32_ehdr_t *ehdr) {
     return found;
 }
 
+/* ELF entry recorded at load; RV32 reset falls back to it when the
+ * image carries no picobin block (browser-pack RISC-V ELF builds). */
+uint32_t elf_entry_point = 0;
+uint32_t elf_entry_point_get(void) { return elf_entry_point; }
+void elf_entry_point_set(uint32_t v) { elf_entry_point = v; }
+
 /* Detected architecture (shared with uf2.c via loader_detected_arch()) */
 extern int loader_detected_arch(void);
 
@@ -217,6 +223,7 @@ int load_elf(const char *filename) {
             fprintf(stderr, "[ELF] Valid ELF32 ARM binary\n");
         }
     }
+    elf_entry_point = ehdr.e_entry;
     fprintf(stderr, "[ELF] Entry point: 0x%08X\n", ehdr.e_entry);
     fprintf(stderr, "[ELF] Program headers: %d (offset 0x%X)\n", ehdr.e_phnum, ehdr.e_phoff);
 

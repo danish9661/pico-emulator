@@ -188,6 +188,7 @@ int picoemu_load_uf2(const uint8_t *data, int len) {
     if (!f) return 0;
     fwrite(data, 1, len, f);
     fclose(f);
+    elf_entry_point_set(0); /* UF2 boots via picobin, not the ELF entry */
     int ret = load_uf2("/tmp/fw.uf2");
     // load_uf2 sets detected_arch and flash; sync membus mode if RP2350
     if (loader_detected_arch() == FW_ARCH_RV32) membus_rp2350_mode = 1;
@@ -223,9 +224,19 @@ void picoemu_reset(void) {
     spimirror_reset();
     if (current_arch == ARCH_RV32) {
         picobin_info_t pbi = picobin_scan(cpu.flash, 4096);
-        if (pbi.found && pbi.entry_pc != 0) {
+        if (elf_entry_point_get()) {
+            /* ELF-loaded RISC-V image: boot crt0 at ELF entry directly
+             * (the picobin second stage in flash crashes without full
+             * bootrom handoff/QSPI emulation; crt0 self-initializes). */
+            rv_cpu_reset(&rv_cores[0], elf_entry_point_get());
+            if (pbi.found && pbi.entry_sp != 0) rv_cores[0].x[2] = pbi.entry_sp;
+        } else if (pbi.found && pbi.entry_pc != 0) {
             rv_cpu_reset(&rv_cores[0], pbi.entry_pc);
             if (pbi.entry_sp != 0) rv_cores[0].x[2] = pbi.entry_sp;
+            /* RP2350 bootrom handoff: a0 = boot flags (0), a1 = picobin
+             * block address in flash (second stage may consult it). */
+            rv_cores[0].x[10] = 0;
+            rv_cores[0].x[11] = RP2350_FLASH_BASE;
         } else {
             rv_cpu_reset(&rv_cores[0], 0x00000000);
         }
