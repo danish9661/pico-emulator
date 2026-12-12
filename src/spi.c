@@ -10,6 +10,7 @@
  */
 
 #include <string.h>
+#include <stdlib.h>
 #include "spi.h"
 #include "nvic.h"
 #include "emulator.h"
@@ -73,6 +74,14 @@ static void rx_push(spi_state_t *s, uint16_t val) {
 }
 
 static uint16_t rx_pop(spi_state_t *s) {
+    if (getenv("PICOEMU_SD_TRACE")) {
+        static int budget = 400;
+        if (budget > 0) {
+            budget--;
+            fprintf(stderr, "[SPI] rx_pop spi=%d count=%d val=%02x\n", (int)(s - spi_state), s->rx_count,
+                    s->rx_count ? s->rx_fifo[s->rx_tail] : 0);
+        }
+    }
     if (s->rx_count == 0) return 0;
     uint16_t val = s->rx_fifo[s->rx_tail];
     s->rx_tail = (s->rx_tail + 1) % SPI_FIFO_SIZE;
@@ -91,18 +100,28 @@ static uint16_t rx_pop(spi_state_t *s) {
  * every VERSIONR/SR read and eth.begin fails). The W5500 xfer callback
  * is byte-oriented, so 16-bit frames execute as two byte transfers
  * (MSB first, matching MSBFIRST wire order). */
+extern int dma_spi_rx_feed(int spi_num, uint8_t byte);
 static void spi_execute_transfers(spi_state_t *s) {
     int wide = ((s->cr0 & 0xF) >= 8);  /* DSS>8: 9-16 bit frames */
+    int spi_num = (int)(s - spi_state);
     while (s->tx_count > 0) {
         uint16_t mosi = tx_pop(s);
         if (s->device.xfer) {
             if (wide) {
                 uint16_t m1 = s->device.xfer(s->device.ctx, (uint8_t)(mosi >> 8));
                 uint16_t m0 = s->device.xfer(s->device.ctx, (uint8_t)(mosi & 0xFF));
-                rx_push(s, (uint16_t)((m1 << 8) | (m0 & 0xFF)));
+                int fed_hi = dma_spi_rx_feed(spi_num, (uint8_t)(m1 & 0xFF));
+                int fed_lo = dma_spi_rx_feed(spi_num, (uint8_t)m0);
+                if (!fed_hi && !fed_lo)
+                    rx_push(s, (uint16_t)((m1 << 8) | (m0 & 0xFF)));
+                else if (!fed_hi)
+                    rx_push(s, (uint16_t)(m1 & 0xFF));
+                else if (!fed_lo)
+                    rx_push(s, (uint16_t)m0);
             } else {
                 uint16_t miso = s->device.xfer(s->device.ctx, (uint8_t)mosi);
-                rx_push(s, miso);
+                if (!dma_spi_rx_feed(spi_num, (uint8_t)miso))
+                    rx_push(s, miso);
             }
         } else {
             rx_push(s, 0);

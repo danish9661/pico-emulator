@@ -4627,21 +4627,23 @@ TEST(test_sdcard_init_creates_state) {
     PASS();
 }
 
+/* SD test helper: send command frame, then read R1 skipping 0xFF fill */
+static uint8_t sd_send_cmd(sdcard_t *sd, const uint8_t frame[6]) {
+    for (int i = 0; i < 6; i++) sdcard_spi_xfer(sd, frame[i]);
+    uint8_t r1;
+    for (int i = 0; i < 16; i++) {
+        r1 = sdcard_spi_xfer(sd, 0xFF);
+        if (r1 != 0xFF) return r1;
+    }
+    return 0xFF;
+}
 TEST(test_sdcard_cmd0_goes_idle) {
     sdcard_t sd;
     sdcard_init(&sd, "/tmp/picoemu_test_sd.img", 1024 * 1024);
     sd.cs_active = 1;
 
-    /* Send CMD0 (GO_IDLE_STATE): 0x40, 0x00, 0x00, 0x00, 0x00, 0x95 */
-    sdcard_spi_xfer(&sd, 0x40);
-    sdcard_spi_xfer(&sd, 0x00);
-    sdcard_spi_xfer(&sd, 0x00);
-    sdcard_spi_xfer(&sd, 0x00);
-    sdcard_spi_xfer(&sd, 0x00);
-    sdcard_spi_xfer(&sd, 0x95);
-
-    /* Read response — should be R1 with idle bit set (0x01) */
-    uint8_t r1 = sdcard_spi_xfer(&sd, 0xFF);
+    static const uint8_t f0[6] = {0x40, 0x00, 0x00, 0x00, 0x00, 0x95};
+    uint8_t r1 = sd_send_cmd(&sd, f0);
     ASSERT_EQ(0x01, r1, "CMD0 response should be 0x01 (idle)");
     ASSERT_EQ(SD_STATE_IDLE, sd.state, "State should be IDLE after CMD0");
     sdcard_cleanup(&sd);
@@ -4653,16 +4655,8 @@ TEST(test_sdcard_cmd8_returns_check_pattern) {
     sdcard_init(&sd, "/tmp/picoemu_test_sd.img", 1024 * 1024);
     sd.cs_active = 1;
 
-    /* CMD8 (SEND_IF_COND): 0x48, 0x00, 0x00, 0x01, 0xAA, 0x87 */
-    sdcard_spi_xfer(&sd, 0x48);
-    sdcard_spi_xfer(&sd, 0x00);
-    sdcard_spi_xfer(&sd, 0x00);
-    sdcard_spi_xfer(&sd, 0x01);
-    sdcard_spi_xfer(&sd, 0xAA);
-    sdcard_spi_xfer(&sd, 0x87);
-
-    /* R7 response: R1 + 4 bytes */
-    uint8_t r1 = sdcard_spi_xfer(&sd, 0xFF);
+    static const uint8_t f8[6] = {0x48, 0x00, 0x00, 0x01, 0xAA, 0x87};
+    uint8_t r1 = sd_send_cmd(&sd, f8);
     ASSERT_EQ(0x01, r1, "CMD8 R1 should be 0x01 (idle)");
     uint8_t b1 = sdcard_spi_xfer(&sd, 0xFF);
     uint8_t b2 = sdcard_spi_xfer(&sd, 0xFF);
@@ -4682,17 +4676,10 @@ TEST(test_sdcard_acmd41_initializes) {
     sdcard_init(&sd, "/tmp/picoemu_test_sd.img", 1024 * 1024);
     sd.cs_active = 1;
 
-    /* CMD55 (APP_CMD) */
-    sdcard_spi_xfer(&sd, 0x77); sdcard_spi_xfer(&sd, 0x00);
-    sdcard_spi_xfer(&sd, 0x00); sdcard_spi_xfer(&sd, 0x00);
-    sdcard_spi_xfer(&sd, 0x00); sdcard_spi_xfer(&sd, 0x01);
-    sdcard_spi_xfer(&sd, 0xFF); /* read R1 */
-
-    /* ACMD41 (SD_SEND_OP_COND) */
-    sdcard_spi_xfer(&sd, 0x69); sdcard_spi_xfer(&sd, 0x40);
-    sdcard_spi_xfer(&sd, 0x00); sdcard_spi_xfer(&sd, 0x00);
-    sdcard_spi_xfer(&sd, 0x00); sdcard_spi_xfer(&sd, 0x01);
-    uint8_t r1 = sdcard_spi_xfer(&sd, 0xFF);
+    static const uint8_t f55[6] = {0x77, 0x00, 0x00, 0x00, 0x00, 0x01};
+    (void)sd_send_cmd(&sd, f55);
+    static const uint8_t f41[6] = {0x69, 0x40, 0x00, 0x00, 0x00, 0x01};
+    uint8_t r1 = sd_send_cmd(&sd, f41);
 
     ASSERT_EQ(0x00, r1, "ACMD41 should return 0x00 (ready)");
     ASSERT_EQ(1, sd.initialized, "Card should be initialized");
@@ -4711,13 +4698,8 @@ TEST(test_sdcard_cmd17_read_block) {
     /* Write known data at block 0 */
     memset(sd.data, 0xAB, 512);
 
-    /* CMD17 (READ_SINGLE_BLOCK) block 0 */
-    sdcard_spi_xfer(&sd, 0x51); sdcard_spi_xfer(&sd, 0x00);
-    sdcard_spi_xfer(&sd, 0x00); sdcard_spi_xfer(&sd, 0x00);
-    sdcard_spi_xfer(&sd, 0x00); sdcard_spi_xfer(&sd, 0x01);
-
-    /* Read R1 */
-    uint8_t r1 = sdcard_spi_xfer(&sd, 0xFF);
+    static const uint8_t f17[6] = {0x51, 0x00, 0x00, 0x00, 0x00, 0x01};
+    uint8_t r1 = sd_send_cmd(&sd, f17);
     ASSERT_EQ(0x00, r1, "CMD17 R1 should be 0x00");
 
     /* Read data token */
@@ -4739,13 +4721,9 @@ TEST(test_sdcard_cmd24_write_block) {
     sd.initialized = 1;
     sd.state = SD_STATE_READY;
 
-    /* CMD24 (WRITE_BLOCK) block 1 */
-    sdcard_spi_xfer(&sd, 0x58); sdcard_spi_xfer(&sd, 0x00);
-    sdcard_spi_xfer(&sd, 0x00); sdcard_spi_xfer(&sd, 0x00);
-    sdcard_spi_xfer(&sd, 0x01); sdcard_spi_xfer(&sd, 0x01);
-
-    /* Read R1 */
-    uint8_t r1 = sdcard_spi_xfer(&sd, 0xFF);
+    static const uint8_t f24[6] = {0x58, 0x00, 0x00, 0x00, 0x01, 0x01};
+    /* NOTE: block addr encoding kept from original test (byte addressing) */
+    uint8_t r1 = sd_send_cmd(&sd, f24);
     ASSERT_EQ(0x00, r1, "CMD24 R1 should be 0x00");
 
     /* Send data token */

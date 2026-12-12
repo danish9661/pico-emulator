@@ -50,6 +50,7 @@ typedef struct {
     sdcard_state_t state;
     int initialized;        /* Card has completed initialization */
     int app_cmd;            /* Next command is ACMD (CMD55 prefix) */
+    int crc_on;             /* CMD59: data CRC16 enabled (real CRCs queued) */
     int sdhc;               /* SDHC mode (block addressing) */
     int cs_active;          /* Chip select asserted */
 
@@ -80,6 +81,10 @@ typedef struct {
 
 /* Initialize SD card with backing file (creates if needed) */
 int sdcard_init(sdcard_t *sd, const char *path, size_t size);
+/* CS GPIO watch (call at attach; hook from gpio effective-pin changes) */
+void sdcard_watch_attach(sdcard_t *sd);
+void sdcard_gpio_hook(uint32_t eff_pins);
+int  sdcard_watch_pin(void);
 
 /* Cleanup and flush to file */
 void sdcard_cleanup(sdcard_t *sd);

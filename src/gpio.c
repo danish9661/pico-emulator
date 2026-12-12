@@ -2,6 +2,7 @@
 #include <string.h>
 #include <stdint.h>
 #include "gpio.h"
+#include "sdcard.h"
 #include "emulator.h"
 #include "nvic.h"
 #include "devtools.h"
@@ -688,6 +689,9 @@ void gpio_write32(uint32_t addr, uint32_t val) {
             uint32_t eff = gpio_effective_pins();
             enc28j60_board_gpio_write(17, (eff >> 17) & 1u);
         }
+        /* SD card CS (pin-scoped watch inside sdcard.c; no-op when
+         * no card attached). SdFat/Arduino drives CS as a GPIO. */
+        sdcard_gpio_hook(gpio_effective_pins());
         return;
     }
 

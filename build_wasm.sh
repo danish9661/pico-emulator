@@ -55,7 +55,7 @@ EXPORTS='[
   "_picoemu_write_uart_port","_picoemu_write_usb",
   "_picoemu_uart_active","_picoemu_usb_active",
   "_picoemu_get_gpio","_picoemu_get_gpio_raw","_picoemu_get_gpio_out","_picoemu_get_gpio_oe","_picoemu_set_gpio","_picoemu_set_gpio_input",
-  "_picoemu_gpio_edge_pending","_picoemu_gpio_edge_pop","_picoemu_gpio_edge_mask","_picoemu_gpio_edge_high","_picoemu_gpio_edge_cycle","_picoemu_gpio_edge_drops","_picoemu_gpio_edge_kind","_picoemu_rv_reg","_gpio_edges_reset",
+  "_picoemu_gpio_edge_pending","_picoemu_gpio_edge_pop","_picoemu_gpio_edge_mask","_picoemu_gpio_edge_high","_picoemu_gpio_edge_cycle","_picoemu_gpio_edge_drops","_picoemu_gpio_edge_kind","_gpio_edges_reset",
   "_picoemu_mem_read32","_picoemu_mem_write32",
   "_picoemu_is_halted","_picoemu_get_core_state","_picoemu_jit_stats","_picoemu_jit_fused_execs",
   "_picoemu_usb_state32",

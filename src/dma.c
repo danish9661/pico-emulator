@@ -81,11 +81,88 @@ static uint32_t dma_sniff_feed(uint32_t crc, uint32_t val, int bytes, int calc) 
     return crc;
 }
 
+/* Streaming SPI-RX DMA: channels whose read address is an SPI DR
+ * register must not snapshot the RX FIFO at trigger time (the guest
+ * clocks response bytes *after* arming RX DMA — synchronous model
+ * drained only 0xFF echoes and SdFat never saw R1). Such channels
+ * register here and are fed byte-by-byte from spi.c as transfers
+ * complete, modelling hardware pacing. TX-to-DR stays synchronous. */
+static void dma_do_transfer(int ch_idx);
+static int dma_spi_rx_pending[2] = {-1, -1}; /* per SPI bus: channel or -1 */
+static uint8_t dma_spi_rx_acc[4];
+static int dma_spi_rx_acc_len;
+static int dma_spi_rx_bus = -1;
+
+static int dma_spi_dr_bus(uint32_t addr) {
+    /* PL022 DR is at +0x08 within each SPI block; match on the block
+     * window (RP2040 0x4003C000/0x40040000, RP2350 0x40080000/0x40084000
+     * via the same matched bases spi_match uses). */
+    extern int spi_match(uint32_t addr);
+    int n = spi_match(addr);
+    if (n < 0) return -1;
+    uint32_t off = addr & 0xFFFu;
+    if (off < 8 || off > 0xC) return -1; /* DR at +8 (+aliases */
+    return n;
+}
+
+int dma_spi_rx_feed(int spi_num, uint8_t byte) {
+    int ch = (spi_num >= 0 && spi_num < 2) ? dma_spi_rx_pending[spi_num] : -1;
+    if (ch < 0) return 0;
+    dma_channel_t *c = &dma_state.ch[ch];
+    int rp2350 = membus_rp2350_mode;
+    int data_size = (c->ctrl & DMA_CTRL_DATA_SIZE_MASK) >> DMA_CTRL_DATA_SIZE_SHIFT;
+    int step = (data_size == DMA_SIZE_BYTE) ? 1 : (data_size == DMA_SIZE_HALFWORD) ? 2 : 4;
+    dma_spi_rx_acc[dma_spi_rx_acc_len++] = byte;
+    if ((uint32_t)dma_spi_rx_acc_len < (uint32_t)step) return 1;
+    /* one beat complete */
+    uint32_t v = 0;
+    for (int i = 0; i < step && i < dma_spi_rx_acc_len; i++)
+        v |= (uint32_t)dma_spi_rx_acc[i] << (8 * i);
+    dma_spi_rx_acc_len = 0;
+    uint32_t dst = c->write_addr;
+    if (step == 1) mem_write8(dst, (uint8_t)v);
+    else if (step == 2) mem_write16(dst, (uint16_t)v);
+    else mem_write32(dst, v);
+    int incr_write = (c->ctrl & (rp2350 ? DMA_CTRL_RP2350_INCR_WRITE
+                                        : DMA_CTRL_INCR_WRITE)) != 0;
+    if (incr_write) c->write_addr = dst + step;
+    if (c->trans_count > 0) c->trans_count--;
+    if (c->trans_count == 0) {
+        dma_spi_rx_pending[spi_num] = -1;
+        if (!(c->ctrl & (rp2350 ? DMA_CTRL_RP2350_IRQ_QUIET : DMA_CTRL_IRQ_QUIET))) {
+            dma_state.intr |= (1u << ch);
+            if (dma_state.inte0 & (1u << ch))
+                nvic_signal_rp2350_irq(IRQ_DMA_IRQ_0);
+            if (dma_state.inte1 & (1u << ch))
+                nvic_signal_rp2350_irq(IRQ_DMA_IRQ_1);
+        }
+        int chain_to = (c->ctrl & (rp2350 ? DMA_CTRL_RP2350_CHAIN_TO_MASK
+                                          : DMA_CTRL_CHAIN_TO_MASK)) >>
+                       (rp2350 ? DMA_CTRL_RP2350_CHAIN_TO_SHIFT
+                               : DMA_CTRL_CHAIN_TO_SHIFT);
+        timing_advance_cycles(4);
+        if (chain_to != ch && chain_to < DMA_NUM_CHANNELS)
+            dma_do_transfer(chain_to);
+    }
+    return 1;
+}
+
 static void dma_do_transfer(int ch_idx) {
     dma_channel_t *c = &dma_state.ch[ch_idx];
 
     if (!(c->ctrl & DMA_CTRL_EN))
         return;
+
+    /* Streaming RX: source is an SPI DR register → defer to feed. */
+    {
+        int bus = dma_spi_dr_bus(c->read_addr);
+        if (bus >= 0) {
+            dma_spi_rx_pending[bus] = ch_idx;
+            dma_spi_rx_bus = bus;
+            dma_spi_rx_acc_len = 0;
+            return;
+        }
+    }
 
     /* RP2350 moved several CTRL fields (BSWAP 22->24, IRQ_QUIET 21->23,
      * INCR_WRITE 5->6, CHAIN_TO 14:11->16:13, ...). Decode by arch. */

@@ -164,30 +164,50 @@ void sdcard_flush(sdcard_t *sd) {
  * ======================================================================== */
 
 static void queue_r1(sdcard_t *sd, uint8_t status) {
-    sd->resp[0] = status;
-    sd->resp_len = 1;
+    /* One 0xFF fill byte before R1: real cards delay the response by
+     * 1-8 bytes; hosts (SdFat cardCommand) discard exactly one fill
+     * byte after the CRC, so queueing R1 immediately makes the host
+     * discard the R1 itself and retry forever (raw-protocol readers
+     * that read-until-non-FF were unaffected, masking this). */
+    sd->resp[0] = 0xFF;
+    sd->resp[1] = status;
+    sd->resp_len = 2;
     sd->resp_pos = 0;
 }
 
 static void queue_r3_r7(sdcard_t *sd, uint8_t r1, uint32_t data) {
-    sd->resp[0] = r1;
-    sd->resp[1] = (uint8_t)(data >> 24);
-    sd->resp[2] = (uint8_t)(data >> 16);
-    sd->resp[3] = (uint8_t)(data >> 8);
-    sd->resp[4] = (uint8_t)(data);
-    sd->resp_len = 5;
+    /* Leading 0xFF fill byte (see queue_r1). */
+    sd->resp[0] = 0xFF;
+    sd->resp[1] = r1;
+    sd->resp[2] = (uint8_t)(data >> 24);
+    sd->resp[3] = (uint8_t)(data >> 16);
+    sd->resp[4] = (uint8_t)(data >> 8);
+    sd->resp[5] = (uint8_t)(data);
+    sd->resp_len = 6;
     sd->resp_pos = 0;
+}
+
+static uint16_t sd_crc16(const uint8_t *data, int len) {
+    uint16_t crc = 0;
+    for (int i = 0; i < len; i++) {
+        crc ^= (uint16_t)data[i] << 8;
+        for (int b = 0; b < 8; b++)
+            crc = (crc & 0x8000) ? (uint16_t)((crc << 1) ^ 0x1021) : (uint16_t)(crc << 1);
+    }
+    return crc;
 }
 
 static void queue_data_block(sdcard_t *sd, const uint8_t *data, int len) {
     int pos = sd->resp_len;
-    /* Wait byte */
-    sd->resp[pos++] = 0xFE;  /* Data token */
+    /* Data token */
+    sd->resp[pos++] = 0xFE;
     memcpy(&sd->resp[pos], data, len);
     pos += len;
-    /* CRC16 (dummy) */
-    sd->resp[pos++] = 0x00;
-    sd->resp[pos++] = 0x00;
+    /* CRC16: real CCITT when CMD59 enabled CRC (SdFat verifies);
+     * dummy 0x0000 otherwise (hosts in no-CRC mode don't read it). */
+    uint16_t crc = sd->crc_on ? sd_crc16(data, len) : 0;
+    sd->resp[pos++] = (uint8_t)(crc >> 8);
+    sd->resp[pos++] = (uint8_t)(crc & 0xFF);
     sd->resp_len = pos;
 }
 
@@ -237,6 +257,7 @@ static void process_command(sdcard_t *sd) {
     switch (cmd) {
     case CMD0:
         /* GO_IDLE_STATE: reset card */
+        sd->crc_on = 0;
         sd->initialized = 0;
         sd->state = SD_STATE_IDLE;
         sd->app_cmd = 0;
@@ -354,6 +375,10 @@ static void process_command(sdcard_t *sd) {
         queue_r1(sd, r1);
         break;
 
+    case 59: /* CMD59 CRC_ON_OFF (arg&1): data CRC mode for following transfers */
+        sd->crc_on = (arg & 1) != 0;
+        queue_r1(sd, r1);
+        break;
     case CMD58:
         /* READ_OCR */
         {
@@ -378,9 +403,29 @@ uint8_t sdcard_spi_xfer(void *ctx, uint8_t mosi) {
 
     if (!sd->cs_active) return 0xFF;
 
+    /* CMD12 during multi-block streaming: the host stops dummy clocks
+     * and sends the stop command while data is still queued. Real
+     * cards watch MOSI during the stream and abort on the command
+     * start byte (0x4C). Without this, the queued block bytes eat the
+     * CMD12 frame and SdFat's readStop times out (error CMD12). */
+    if ((sd->state == SD_STATE_SEND_MULTI || sd->state == SD_STATE_SENDING) &&
+        (mosi & 0xC0) == 0x40 && sd->cmd_pos == 0) {
+        sd->resp_len = 0;
+        sd->resp_pos = 0;
+        sd->state = SD_STATE_READY;
+        /* fall through to command assembly below */
+    }
+
     /* If we have a queued response, send it */
     if (sd->resp_pos < sd->resp_len) {
         uint8_t out = sd->resp[sd->resp_pos++];
+        if (getenv("PICOFLU_SD_TRACE") || getenv("PICOEMU_SD_TRACE")) {
+            static int budget18;
+            if (sd->resp_pos <= 20 && budget18 < 60) {
+                budget18++;
+                fprintf(stderr, "[SD] tx resp byte %02x (mosi=%02x pos=%d len=%d state=%d)\n", out, mosi, sd->resp_pos, sd->resp_len, sd->state);
+            }
+        }
 
         /* Check if we finished sending the response */
         if (sd->resp_pos >= sd->resp_len) {
@@ -467,11 +512,43 @@ uint8_t sdcard_spi_xfer(void *ctx, uint8_t mosi) {
     if (sd->cmd_pos >= 6) {
         /* Complete command received */
         sd->cmd_pos = 0;
+        if (getenv("PICOEMU_SD_TRACE"))
+            fprintf(stderr, "[SD] CMD%u arg=%08x crc=%02x\n",
+                    sd->cmd_buf[0] & 0x3F,
+                    (uint32_t)sd->cmd_buf[1] << 24 | sd->cmd_buf[2] << 16 |
+                    sd->cmd_buf[3] << 8 | sd->cmd_buf[4], sd->cmd_buf[5]);
         process_command(sd);
     }
 
     return 0xFF;
 }
+
+/* SD chip-select GPIO watch: Arduino SdFat toggles the CS GPIO pin
+ * directly (no PL022 SS involvement), so the card model gets CS from
+ * the effective GPIO level on its configured pin. Default GP10
+ * (Pico SPI0 CS0 / common SdFat wiring); override PICOEMU_SD_CS.
+ * Only the single configured pin is watched (no eth-board-style
+ * blanket watch that double-fires other devices). */
+static int sd_cs_pin = -1;
+static int sd_cs_level = 1;
+static sdcard_t *sd_watch_card;
+void sdcard_watch_attach(sdcard_t *sd) {
+    const char *e = getenv("PICOEMU_SD_CS");
+    sd_cs_pin = e ? atoi(e) : 10;
+    sd_cs_level = 1;
+    sd_watch_card = sd;
+}
+void sdcard_gpio_hook(uint32_t eff_pins) {
+    if (!sd_watch_card || sd_cs_pin < 0 || sd_cs_pin > 47) return;
+    int lvl = (eff_pins >> sd_cs_pin) & 1u;
+    if (lvl != sd_cs_level) {
+        sd_cs_level = lvl;
+        if (getenv("PICOEMU_SD_TRACE"))
+            fprintf(stderr, "[SD] CS pin%d -> %d\n", sd_cs_pin, lvl);
+        sdcard_spi_cs(sd_watch_card, lvl == 0);
+    }
+}
+int sdcard_watch_pin(void) { return sd_cs_pin; }
 
 void sdcard_spi_cs(void *ctx, int cs_active) {
     sdcard_t *sd = (sdcard_t *)ctx;
