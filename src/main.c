@@ -277,6 +277,7 @@ static void attach_spi_devices(sdcard_t *sdcard, const char *sdcard_path, int sd
                                emmc_t *emmc_dev, const char *emmc_path, int emmc_spi) {
     if (sdcard_path) {
         spi_attach_device(sdcard_spi, sdcard_spi_xfer, sdcard_spi_cs, sdcard);
+        sdcard_watch_attach(sdcard);
     }
     if (emmc_path) {
         spi_attach_device(emmc_spi, emmc_spi_xfer, emmc_spi_cs, emmc_dev);

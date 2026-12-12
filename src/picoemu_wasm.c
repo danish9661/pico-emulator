@@ -934,10 +934,6 @@ void picoemu_set_debug(int on, int core) {
 }
 void picoemu_set_semihosting(int on) { semihosting_enabled = on ? 1 : 0; }
 /* RVDIAG-TEMP: hart0 register peek for boot tracing (remove after). */
-uint32_t picoemu_rv_reg(int n) {
-    if (current_arch != ARCH_RV32 || n < 0 || n > 31) return 0;
-    return rv_cores[0].x[n];
-}
 
 /* Flash persistence via MEMFS (/flash.bin + /persist for IDBFS) */
 int picoemu_flash_save(void) {
@@ -977,6 +973,7 @@ int picoemu_sdcard_load(const uint8_t *data, int len, int spi_num) {
     if (mb < 1) mb = 1;
     if (sdcard_init(&wasm_sdcard, "/sdcard.img", mb * 1024 * 1024) < 0) return -1;
     spi_attach_device(spi_num, sdcard_spi_xfer, sdcard_spi_cs, &wasm_sdcard);
+    sdcard_watch_attach(&wasm_sdcard);
     wasm_sdcard_on = 1;
     return 0;
 }
