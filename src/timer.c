@@ -2,6 +2,7 @@
 #include <string.h>
 
 #include "timer.h"
+#include "clocks.h"
 #include "emulator.h"
 #include "nvic.h"
 
@@ -68,6 +69,11 @@ uint32_t timer_next_wakeup_us(void) {
 }
 
 void timer_tick(uint32_t cycles) {
+    /* Watchdog countdown taps the same emulated-microsecond stream (its
+     * 1MHz tick domain is independent of TIMER.PAUSE, so it ticks even
+     * when this timer block is paused). Arg is microseconds at every
+     * call site (timing_tick converts cycles first). */
+    watchdog_tick(cycles);
     if (timer_state.paused) {
         return;
     }

@@ -442,9 +442,16 @@ void picoemu_mem_write32(uint32_t addr, uint32_t val) {
 
 /* WASM watchdog reboot (mirrors main.c reboot_from_watchdog, minus CLI paths) */
 static void picoemu_watchdog_reboot(void) {
+    /* Scratch+REASON survive a silicon watchdog reset (clocks_init in the
+     * reset below would clear them); snapshot/restore around it. The
+     * legacy runner poll stays harmless here: its TRIGGER writes are
+     * idempotent (watchdog_fire) and it backs off once TRIGGER reads set. */
+    watchdog_snapshot_t wdog_snap;
+    watchdog_snapshot(&wdog_snap);
     watchdog_reboot_pending = 0;
     clocks_state.wdog_ctrl &= ~(1u << 31);
     reset_runtime_peripherals();
+    watchdog_restore(&wdog_snap);
     w5500_board_reattach();  /* spi_init cleared slots; board keeps state */
     enc28j60_board_reattach();
     w6300_board_reattach();
@@ -508,6 +515,11 @@ int picoemu_step(int n_instructions) {
     int ncores = wasm_corepool_num_cores();
     if (ncores < 1) ncores = 1;
     if (ncores > 2) ncores = 2;
+    /* PAUSE_ON_DEBUG source: while the debugger holds a core stopped, the
+     * engine watchdog countdown for that core's PAUSE_DBG bit is held
+     * (re-synced at the watchdog polls below as hits come and go). */
+    watchdog_set_debug_paused(0, wasm_gdb_hit && wasm_gdb_hit_core == 0);
+    watchdog_set_debug_paused(1, wasm_gdb_hit && wasm_gdb_hit_core == 1);
 
     if (current_arch == ARCH_RV32) {
         int total = 0;
@@ -678,6 +690,8 @@ int picoemu_step(int n_instructions) {
                 if (wasm_sdcard_on) sdcard_flush(&wasm_sdcard);
                 if (wasm_emmc_on) emmc_flush(&wasm_emmc);
             }
+            watchdog_set_debug_paused(0, wasm_gdb_hit && wasm_gdb_hit_core == 0);
+            watchdog_set_debug_paused(1, wasm_gdb_hit && wasm_gdb_hit_core == 1);
             if (watchdog_reboot_pending) picoemu_watchdog_reboot();
             if (rv_cores[0].csr[CSR_MCAUSE] == MCAUSE_BREAKPOINT && rv_cores[0].x[10] == 0x20026)
                 break;
@@ -839,6 +853,8 @@ int picoemu_step(int n_instructions) {
                 if (wasm_sdcard_on) sdcard_flush(&wasm_sdcard);
                 if (wasm_emmc_on) emmc_flush(&wasm_emmc);
             }
+            watchdog_set_debug_paused(0, wasm_gdb_hit && wasm_gdb_hit_core == 0);
+            watchdog_set_debug_paused(1, wasm_gdb_hit && wasm_gdb_hit_core == 1);
             if (watchdog_reboot_pending) picoemu_watchdog_reboot();
             if (total >= n_instructions)
                 break;

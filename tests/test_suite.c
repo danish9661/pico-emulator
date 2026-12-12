@@ -1196,6 +1196,170 @@ TEST(test_watchdog_tick_enable) {
     PASS();
 }
 
+/* Engine-side countdown: 1MHz WDT domain fed by timer_tick (us).
+ * RP2350 mode decrements 1/us at base 0x400D8000. */
+TEST(test_watchdog_countdown_expiry_rp2350) {
+    int saved_mode = membus_rp2350_mode;
+    membus_rp2350_mode = 1;
+    const uint32_t base = RP2350_WATCHDOG_BASE;
+    clocks_init();
+    timer_reset();
+    watchdog_reboot_pending = 0;
+    clocks_write32(base + 0x0C, 0xCAFEBABEu); /* SCRATCH0 sentinel */
+    clocks_write32(base + 0x04, 100);         /* TIMELOAD */
+    clocks_write32(base + 0x00, WATCHDOG_CTRL_ENABLE | WATCHDOG_CTRL_PAUSE_DBG0);
+    ASSERT_EQ(100, clocks_read32(base) & WATCHDOG_CTRL_TIME_MASK, "WDOG TIME=LOAD");
+    timer_tick(40);
+    ASSERT_EQ(60, clocks_read32(base) & WATCHDOG_CTRL_TIME_MASK, "WDOG TIME decrements");
+    ASSERT_TRUE(!(clocks_read32(base) & WATCHDOG_CTRL_TRIGGER), "WDOG not fired yet");
+    ASSERT_EQ(0, watchdog_reboot_pending, "WDOG no reboot pending yet");
+    timer_tick(59);
+    ASSERT_EQ(1, clocks_read32(base) & WATCHDOG_CTRL_TIME_MASK, "WDOG TIME=1");
+    timer_tick(1); /* reaches zero -> expiry */
+    ASSERT_EQ(0, clocks_read32(base) & WATCHDOG_CTRL_TIME_MASK, "WDOG TIME=0 at expiry");
+    ASSERT_TRUE(clocks_read32(base) & WATCHDOG_CTRL_TRIGGER, "WDOG TRIGGER set at expiry");
+    ASSERT_EQ(1, watchdog_reboot_pending, "WDOG reboot pending at expiry");
+    ASSERT_EQ(WATCHDOG_REASON_TIMER, clocks_read32(base + 0x08), "WDOG REASON=TIMER");
+    timer_tick(1000); /* idempotent once fired */
+    ASSERT_EQ(0, clocks_read32(base) & WATCHDOG_CTRL_TIME_MASK, "WDOG TIME frozen after fire");
+    ASSERT_EQ(1, watchdog_reboot_pending, "WDOG still pending after fire");
+    /* Scratch+REASON survive the reboot-path reset via snapshot/restore */
+    watchdog_snapshot_t snap;
+    watchdog_snapshot(&snap);
+    clocks_init();
+    ASSERT_EQ(0, clocks_read32(base + 0x08), "WDOG REASON clean after POR clocks_init");
+    watchdog_restore(&snap);
+    ASSERT_EQ(WATCHDOG_REASON_TIMER, clocks_read32(base + 0x08), "WDOG REASON restored");
+    ASSERT_EQ(0xCAFEBABE, clocks_read32(base + 0x0C), "WDOG SCRATCH0 restored");
+    membus_rp2350_mode = saved_mode;
+    clocks_init();
+    watchdog_reboot_pending = 0;
+    PASS();
+}
+
+TEST(test_watchdog_disable_pauses_countdown) {
+    int saved_mode = membus_rp2350_mode;
+    membus_rp2350_mode = 1;
+    const uint32_t base = RP2350_WATCHDOG_BASE;
+    clocks_init();
+    timer_reset();
+    watchdog_reboot_pending = 0;
+    clocks_write32(base + 0x04, 50);
+    clocks_write32(base + 0x00, WATCHDOG_CTRL_ENABLE);
+    timer_tick(20);
+    ASSERT_EQ(30, clocks_read32(base) & WATCHDOG_CTRL_TIME_MASK, "WDOG TIME=30");
+    clocks_write32(base + 0x3000, WATCHDOG_CTRL_ENABLE); /* CLR alias: disable */
+    ASSERT_TRUE(!(clocks_read32(base) & WATCHDOG_CTRL_ENABLE), "WDOG disabled");
+    timer_tick(100);
+    ASSERT_EQ(30, clocks_read32(base) & WATCHDOG_CTRL_TIME_MASK, "WDOG TIME retained while disabled");
+    ASSERT_EQ(0, watchdog_reboot_pending, "WDOG disabled must not fire");
+    clocks_write32(base + 0x2000, WATCHDOG_CTRL_ENABLE); /* SET alias: re-enable */
+    timer_tick(29);
+    ASSERT_EQ(1, clocks_read32(base) & WATCHDOG_CTRL_TIME_MASK, "WDOG resumes from retained TIME");
+    timer_tick(1);
+    ASSERT_EQ(1, watchdog_reboot_pending, "WDOG fires after resume completes");
+    membus_rp2350_mode = saved_mode;
+    clocks_init();
+    watchdog_reboot_pending = 0;
+    PASS();
+}
+
+TEST(test_watchdog_reload_restarts_countdown) {
+    int saved_mode = membus_rp2350_mode;
+    membus_rp2350_mode = 1;
+    const uint32_t base = RP2350_WATCHDOG_BASE;
+    clocks_init();
+    timer_reset();
+    watchdog_reboot_pending = 0;
+    clocks_write32(base + 0x04, 30);
+    clocks_write32(base + 0x00, WATCHDOG_CTRL_ENABLE);
+    timer_tick(25);
+    ASSERT_EQ(5, clocks_read32(base) & WATCHDOG_CTRL_TIME_MASK, "WDOG TIME=5 before feed");
+    clocks_write32(base + 0x04, 30); /* watchdog_update()-style feed */
+    ASSERT_EQ(30, clocks_read32(base) & WATCHDOG_CTRL_TIME_MASK, "WDOG TIME reloaded by LOAD write");
+    timer_tick(29);
+    ASSERT_EQ(0, watchdog_reboot_pending, "WDOG fed countdown must not fire early");
+    timer_tick(1);
+    ASSERT_EQ(1, watchdog_reboot_pending, "WDOG fires one full period after feed");
+    ASSERT_TRUE(clocks_read32(base) & WATCHDOG_CTRL_TRIGGER, "WDOG TRIGGER after fed expiry");
+    membus_rp2350_mode = saved_mode;
+    clocks_init();
+    watchdog_reboot_pending = 0;
+    PASS();
+}
+
+TEST(test_watchdog_rp2040_errata_double_decrement) {
+    int saved_mode = membus_rp2350_mode;
+    membus_rp2350_mode = 0; /* RP2040: base 0x40058000, errata RP2040-E1 x2 */
+    clocks_init();
+    timer_reset();
+    watchdog_reboot_pending = 0;
+    clocks_write32(WATCHDOG_BASE + 0x04, 100);
+    clocks_write32(WATCHDOG_BASE + 0x00, WATCHDOG_CTRL_ENABLE);
+    timer_tick(10);
+    ASSERT_EQ(80, clocks_read32(WATCHDOG_BASE) & WATCHDOG_CTRL_TIME_MASK,
+              "WDOG RP2040 decrements 2/us (E1)");
+    timer_tick(40); /* 80 more counts reaches zero */
+    ASSERT_TRUE(clocks_read32(WATCHDOG_BASE) & WATCHDOG_CTRL_TRIGGER, "WDOG RP2040 TRIGGER at expiry");
+    ASSERT_EQ(1, watchdog_reboot_pending, "WDOG RP2040 reboot pending");
+    ASSERT_EQ(WATCHDOG_REASON_TIMER, clocks_read32(WATCHDOG_BASE + 0x08), "WDOG RP2040 REASON=TIMER");
+    membus_rp2350_mode = saved_mode;
+    clocks_init();
+    watchdog_reboot_pending = 0;
+    PASS();
+}
+
+TEST(test_watchdog_force_trigger_idempotent) {
+    int saved_mode = membus_rp2350_mode;
+    membus_rp2350_mode = 1;
+    const uint32_t base = RP2350_WATCHDOG_BASE;
+    clocks_init();
+    timer_reset();
+    watchdog_reboot_pending = 0;
+    clocks_write32(base + 0x04, 10000);
+    clocks_write32(base + 0x00, WATCHDOG_CTRL_ENABLE);
+    timer_tick(10);
+    clocks_write32(base + 0x00, WATCHDOG_CTRL_ENABLE | WATCHDOG_CTRL_TRIGGER);
+    ASSERT_EQ(1, watchdog_reboot_pending, "WDOG forced reboot pending");
+    ASSERT_EQ(WATCHDOG_REASON_FORCE, clocks_read32(base + 0x08), "WDOG REASON=FORCE");
+    ASSERT_EQ(9990, clocks_read32(base) & WATCHDOG_CTRL_TIME_MASK, "WDOG TIME retained on force");
+    clocks_write32(base + 0x00, WATCHDOG_CTRL_ENABLE | WATCHDOG_CTRL_TRIGGER); /* again */
+    ASSERT_EQ(1, watchdog_reboot_pending, "WDOG repeated force still pending (idempotent)");
+    ASSERT_EQ(WATCHDOG_REASON_FORCE, clocks_read32(base + 0x08), "WDOG REASON unchanged on repeat force");
+    timer_tick(100);
+    ASSERT_EQ(9990, clocks_read32(base) & WATCHDOG_CTRL_TIME_MASK, "WDOG countdown frozen once fired");
+    membus_rp2350_mode = saved_mode;
+    clocks_init();
+    watchdog_reboot_pending = 0;
+    PASS();
+}
+
+TEST(test_watchdog_pause_on_debug) {
+    int saved_mode = membus_rp2350_mode;
+    membus_rp2350_mode = 1;
+    const uint32_t base = RP2350_WATCHDOG_BASE;
+    clocks_init();
+    timer_reset();
+    watchdog_reboot_pending = 0;
+    clocks_write32(base + 0x04, 20);
+    clocks_write32(base + 0x00, WATCHDOG_CTRL_ENABLE | WATCHDOG_CTRL_PAUSE_DBG0);
+    watchdog_set_debug_paused(0, 1);
+    timer_tick(50);
+    ASSERT_EQ(20, clocks_read32(base) & WATCHDOG_CTRL_TIME_MASK, "WDOG paused in debug hold");
+    ASSERT_EQ(0, watchdog_reboot_pending, "WDOG must not fire while debug-paused");
+    clocks_write32(base + 0x10, 0x1234); /* SCRATCH1 unaffected by debug pause */
+    ASSERT_EQ(0x1234, clocks_read32(base + 0x10), "WDOG scratch writable while paused");
+    watchdog_set_debug_paused(0, 0);
+    timer_tick(19);
+    ASSERT_EQ(1, clocks_read32(base) & WATCHDOG_CTRL_TIME_MASK, "WDOG resumes after debug hold");
+    timer_tick(1);
+    ASSERT_EQ(1, watchdog_reboot_pending, "WDOG fires after debug hold released");
+    membus_rp2350_mode = saved_mode;
+    clocks_init();
+    watchdog_reboot_pending = 0;
+    PASS();
+}
+
 TEST(test_adc_cs_ready) {
     adc_init();
     ASSERT_TRUE(adc_read32(ADC_BASE + 0x00) & (1u << 8), "ADC CS.READY");
@@ -11905,6 +12069,12 @@ int main(void) {
     RUN_TEST(test_watchdog_reason_clean_boot);
     RUN_TEST(test_watchdog_scratch_registers);
     RUN_TEST(test_watchdog_tick_enable);
+    RUN_TEST(test_watchdog_countdown_expiry_rp2350);
+    RUN_TEST(test_watchdog_disable_pauses_countdown);
+    RUN_TEST(test_watchdog_reload_restarts_countdown);
+    RUN_TEST(test_watchdog_rp2040_errata_double_decrement);
+    RUN_TEST(test_watchdog_force_trigger_idempotent);
+    RUN_TEST(test_watchdog_pause_on_debug);
     END_CATEGORY("Watchdog");
 
     BEGIN_CATEGORY("ADC");

@@ -86,9 +86,18 @@ RP2350 “pad” blocks is handled by the UF2 loader (skipped, bounds-checked).
   fast-forward default otherwise).
 - 8 PWM slices (fractional divider, phase-correct) — servo/buzzer cells
   pass via hardware-PWM register programming.
-- Watchdog: registers modelled; the *countdown* is driven by the runner
-  poll (the core has no decrement path) — expiry sets WDT TRIGGER for a
-  true reboot (`pico-runner.ts` WDT poll).
+- Watchdog: engine-side countdown in `clocks.c`, ticked by emulated time
+  (`timer_tick`, 1 MHz WDT domain; the RP2040 errata RP2040-E1 double
+  rate is modelled). `LOAD` writes reload `CTRL.TIME` (the SDK feed
+  path); clearing `CTRL.ENABLE` pauses with the remainder retained, and
+  `PAUSE_ON_DEBUG` holds the countdown while a core is stopped in the
+  debugger. Expiry — or a forced `TRIGGER` write — sets `CTRL.TRIGGER`,
+  latches `REASON`, and raises the reboot request the native/wasm
+  runners consume for a true reboot; scratch registers and `REASON`
+  survive that reboot. The browser runner's legacy WDT poll is now a
+  harmless backstop: reads return live `CTRL.TIME`/last `LOAD`,
+  repeated `TRIGGER` writes are idempotent, and it stands down while
+  `TRIGGER` is set.
 
 ## ADC
 

@@ -130,6 +130,25 @@
 #define WATCHDOG_TICK_RUNNING   (1u << 10)
 #define WATCHDOG_TICK_ENABLE    (1u << 9)
 
+/* Watchdog CTRL bits (identical offsets on RP2040 and RP2350; only the
+ * base address differs). TIME[23:0] is the read-only countdown remainder
+ * (the "TIMER" readback); LOAD/TIMELOAD[23:0] is the reload value. */
+#define WATCHDOG_CTRL_TRIGGER       (1u << 31)  /* SC: force a watchdog reset */
+#define WATCHDOG_CTRL_ENABLE        (1u << 30)  /* RW: 0 = countdown paused */
+#define WATCHDOG_CTRL_PAUSE_DBG1    (1u << 26)  /* RW: pause when core1 in debug */
+#define WATCHDOG_CTRL_PAUSE_DBG0    (1u << 25)  /* RW: pause when core0 in debug */
+#define WATCHDOG_CTRL_PAUSE_JTAG    (1u << 24)  /* RW: pause on JTAG fabric access */
+#define WATCHDOG_CTRL_PAUSE_MASK    0x07000000u /* PAUSE_JTAG|DBG0|DBG1 (reset value) */
+#define WATCHDOG_CTRL_TIME_MASK     0x00FFFFFFu /* TIME readback field */
+#define WATCHDOG_CTRL_RW_MASK       0xC7000000u /* writable/sticky CTRL bits */
+#define WATCHDOG_LOAD_MASK          0x00FFFFFFu /* LOAD/TIMELOAD field */
+/* RP2350 names for the same registers (TIMELOAD is the LOAD offset). */
+#define WATCHDOG_TIMELOAD           (WATCHDOG_BASE + 0x04)
+
+/* Watchdog REASON bits */
+#define WATCHDOG_REASON_TIMER       (1u << 0)   /* countdown reached zero */
+#define WATCHDOG_REASON_FORCE       (1u << 1)   /* TRIGGER written by software */
+
 /* Number of watchdog scratch registers */
 #define WATCHDOG_NUM_SCRATCH    8
 
@@ -172,10 +191,13 @@ typedef struct {
     pll_state_t pll_usb;
 
     /* Watchdog */
-    uint32_t wdog_ctrl;
-    uint32_t wdog_load;
+    uint32_t wdog_ctrl;         /* ENABLE/PAUSE/TRIGGER bits (TIME composed on read) */
+    uint32_t wdog_load;         /* Last TIMELOAD value (also reloaded into wdog_time) */
+    uint32_t wdog_time;         /* CTRL.TIME countdown remainder, 1MHz ticks */
+    uint32_t wdog_reason;       /* REASON latch (TIMER/FORCE) */
     uint32_t wdog_scratch[WATCHDOG_NUM_SCRATCH];
     uint32_t wdog_tick;
+    uint8_t wdog_dbg_paused[2]; /* Debug-hold sources for PAUSE_DBG0/1 */
 
     /* PSM */
     uint32_t psm_frce_on;
@@ -208,6 +230,26 @@ void psm_write(uint32_t addr, uint32_t val, uint32_t alias);
  * PLL_USB). addr is canonical (offset = addr & 0xFFF). */
 uint32_t watchdog_read(uint32_t addr);
 void watchdog_write(uint32_t addr, uint32_t val, uint32_t alias);
+
+/* Engine-side watchdog countdown, driven from timer_tick() with emulated
+ * microseconds (the WDT tick domain is 1MHz, so 1us == 1 tick; RP2040
+ * errata RP2040-E1 decrements twice per tick, RP2350 once). No-ops while
+ * CTRL.ENABLE is clear, while a PAUSE_DBG hold is active, or once fired. */
+void watchdog_tick(uint32_t us);
+/* Debug-hold source for PAUSE_DBG0/1: runners set this while a core is
+ * stopped in the debugger (native GDB stops advance no time at all, so
+ * they are paused implicitly). Scratch registers stay writable regardless. */
+void watchdog_set_debug_paused(int core, int paused);
+
+/* Scratch + REASON survive a watchdog reset on silicon but are cleared by
+ * clocks_reset(); reboot paths snapshot before reset_runtime_peripherals()
+ * and restore afterwards (fresh firmware loads stay power-on clean). */
+typedef struct {
+    uint32_t scratch[WATCHDOG_NUM_SCRATCH];
+    uint32_t reason;
+} watchdog_snapshot_t;
+void watchdog_snapshot(watchdog_snapshot_t *snap);
+void watchdog_restore(const watchdog_snapshot_t *snap);
 
 extern clocks_state_t clocks_state;
 

@@ -47,7 +47,9 @@ void clocks_reset(void) {
     clocks_state.pll_sys.fbdiv = 0;
     clocks_state.pll_usb.fbdiv = 0;
 
-    /* Watchdog tick disabled at reset */
+    /* Watchdog: CTRL resets to PAUSE bits only (ENABLE=0, TIME=0), as on
+     * silicon. TICK generator modelled as disabled (existing behaviour). */
+    clocks_state.wdog_ctrl = WATCHDOG_CTRL_PAUSE_MASK;
     clocks_state.wdog_tick = 0;
 
     /* PSM defaults: everything powered on, nothing watchdog-selected */
@@ -300,12 +302,16 @@ static void pll_write(pll_state_t *pll, uint32_t offset, uint32_t val,
 uint32_t watchdog_read(uint32_t addr) {
     uint32_t offset = addr & 0xFFF;
     switch (offset) {
-        case 0x00: /* CTRL */
-            return clocks_state.wdog_ctrl;
-        case 0x04: /* LOAD - write-only */
-            return 0;
+        case 0x00: /* CTRL: sticky ENABLE/PAUSE/TRIGGER + live TIME countdown */
+            return (clocks_state.wdog_ctrl & WATCHDOG_CTRL_RW_MASK) |
+                   (clocks_state.wdog_time & WATCHDOG_CTRL_TIME_MASK);
+        case 0x04: /* LOAD/TIMELOAD: write-only on silicon; last load is
+                    * readable here so host-side polls (the browser runner's
+                    * legacy WDT poll) can compute the period. Guests never
+                    * rely on a LOAD readback (undefined on hardware). */
+            return clocks_state.wdog_load & WATCHDOG_LOAD_MASK;
         case 0x08: /* REASON */
-            return 0; /* Clean boot - no watchdog reset */
+            return clocks_state.wdog_reason & 0x3u;
         case 0x2C: /* TICK */
             /* Return stored value with RUNNING bit set if ENABLE is set */
             if (clocks_state.wdog_tick & WATCHDOG_TICK_ENABLE) {
@@ -323,21 +329,38 @@ uint32_t watchdog_read(uint32_t addr) {
     }
 }
 
+/* Fire the watchdog reset: sticky TRIGGER + REASON latch + reboot request
+ * for the existing main/wasm reboot polls. Idempotent — repeated fires
+ * while a reboot is already pending change nothing observable. */
+static void watchdog_fire(uint32_t reason_bit) {
+    clocks_state.wdog_ctrl |= WATCHDOG_CTRL_TRIGGER;
+    clocks_state.wdog_reason |= reason_bit;
+    watchdog_reboot_pending = 1;
+}
+
 void watchdog_write(uint32_t addr, uint32_t val, uint32_t alias) {
     uint32_t offset = addr & 0xFFF;
     switch (offset) {
         case 0x00: /* CTRL */ {
+            /* TIME[23:0] is read-only: mask writes to the writable bits so
+             * a read-modify-write poller (browser runner) that writes the
+             * live countdown back cannot disturb it. */
             uint32_t new_ctrl = apply_alias_write(
-                clocks_state.wdog_ctrl, val, alias);
-            clocks_state.wdog_ctrl = new_ctrl;
-            /* Bit 31 = TRIGGER: request system reboot */
-            if (new_ctrl & (1u << 31)) {
-                watchdog_reboot_pending = 1;
+                clocks_state.wdog_ctrl, val, alias) & WATCHDOG_CTRL_RW_MASK;
+            /* Bit 31 = TRIGGER (self-clearing on silicon; kept sticky here
+             * until the reboot poll consumes it, as before). */
+            if (new_ctrl & WATCHDOG_CTRL_TRIGGER) {
+                clocks_state.wdog_ctrl = new_ctrl;
+                watchdog_fire(WATCHDOG_REASON_FORCE);
+            } else {
+                clocks_state.wdog_ctrl = new_ctrl;
             }
             break;
         }
-        case 0x04: /* LOAD */
-            clocks_state.wdog_load = val; /* Reload value, always direct write */
+        case 0x04: /* LOAD/TIMELOAD: writing loads the countdown timer
+                    * immediately (SDK watchdog_update() feed path), any alias */
+            clocks_state.wdog_load = val & WATCHDOG_LOAD_MASK;
+            clocks_state.wdog_time = clocks_state.wdog_load;
             break;
         case 0x2C: /* TICK */
             clocks_state.wdog_tick = apply_alias_write(
@@ -354,6 +377,57 @@ void watchdog_write(uint32_t addr, uint32_t val, uint32_t alias) {
             }
             break;
     }
+}
+
+/* Engine-side countdown (see watchdog_tick declaration). Driven from
+ * timer_tick(), i.e. emulated microseconds: M0+ timing_tick, WFI/WFE
+ * fast-forward chunks, RV32 CLINT-derived us, and the wasm step loops all
+ * funnel through there, so every path that advances guest time advances
+ * the watchdog exactly once per us. */
+void watchdog_tick(uint32_t us) {
+    if (us == 0)
+        return;
+    uint32_t ctrl = clocks_state.wdog_ctrl;
+    if (!(ctrl & WATCHDOG_CTRL_ENABLE))
+        return; /* disabled: countdown paused, TIME retained */
+    if (ctrl & WATCHDOG_CTRL_TRIGGER)
+        return; /* already fired: frozen at zero until the reboot poll runs */
+    if ((ctrl & WATCHDOG_CTRL_PAUSE_DBG0) && clocks_state.wdog_dbg_paused[0])
+        return;
+    if ((ctrl & WATCHDOG_CTRL_PAUSE_DBG1) && clocks_state.wdog_dbg_paused[1])
+        return;
+    /* 1MHz WDT tick domain: 1us == 1 tick. RP2040 errata RP2040-E1 makes
+     * silicon decrement twice per tick (the SDK doubles LOAD to
+     * compensate); RP2350 decrements once. */
+    uint64_t dec = (uint64_t)us * (membus_rp2350_mode ? 1u : 2u);
+    if (dec >= clocks_state.wdog_time) {
+        clocks_state.wdog_time = 0;
+        watchdog_fire(WATCHDOG_REASON_TIMER);
+    } else {
+        clocks_state.wdog_time -= (uint32_t)dec;
+    }
+}
+
+void watchdog_set_debug_paused(int core, int paused) {
+    if (core < 0 || core > 1)
+        return;
+    clocks_state.wdog_dbg_paused[core] = paused ? 1 : 0;
+}
+
+void watchdog_snapshot(watchdog_snapshot_t *snap) {
+    if (!snap)
+        return;
+    memcpy(snap->scratch, clocks_state.wdog_scratch,
+           sizeof(clocks_state.wdog_scratch));
+    snap->reason = clocks_state.wdog_reason;
+}
+
+void watchdog_restore(const watchdog_snapshot_t *snap) {
+    if (!snap)
+        return;
+    memcpy(clocks_state.wdog_scratch, snap->scratch,
+           sizeof(clocks_state.wdog_scratch));
+    clocks_state.wdog_reason = snap->reason & 0x3u;
 }
 
 /* ========================================================================
