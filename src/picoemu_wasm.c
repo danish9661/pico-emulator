@@ -490,6 +490,13 @@ int picoemu_step(int n_instructions) {
     if (current_arch == ARCH_RV32) {
         int total = 0;
         uint32_t poll_ctr = 0;
+        /* Guest-time ticking is driven by executed hart0 cycles
+         * (delta below), matching native main.c's per-instruction
+         * rv_clint_tick(1)+µs timers. The old (total&0xF) gating
+         * starved CLINT/TIMER1 whenever block advances were
+         * 16-aligned, hanging SDK timer-deadline waits (hart1
+         * launch handshake) for ~10^4x too many instructions. */
+        uint64_t last_rv_cycles = rv_cores[0].cycle_count;
         while (total < n_instructions) {
             /* If stopped on breakpoint, service RSP without advancing */
             if (wasm_gdb_hit) {
@@ -540,9 +547,8 @@ int picoemu_step(int n_instructions) {
                 int c1gone = (ncores <= 1 || rv_cores[1].is_halted || rv_cores[1].is_wfi);
                 if (c1gone) {
                     uint32_t chunk_us = timer_next_wakeup_us();
-                    if (membus_rp2350_mode && membus_rp2350_periph) {
-                        uint32_t t1 = rp2350_timer1_next_wakeup_us(
-                            (rp2350_periph_state_t *)membus_rp2350_periph);
+                    {
+                        uint32_t t1 = rp2350_timer1_next_wakeup_us(&rv_bus.periph);
                         if (t1 < chunk_us) chunk_us = t1;
                     }
                     if (chunk_us > 10000) chunk_us = 10000;
@@ -552,8 +558,7 @@ int picoemu_step(int n_instructions) {
                     rv_clint_tick(&rv_bus.clint, chunk_us * cpus);
                     timer_tick(chunk_us);
                     rtc_tick(chunk_us);
-                    if (membus_rp2350_mode && membus_rp2350_periph)
-                        rp2350_timer1_tick((rp2350_periph_state_t *)membus_rp2350_periph, chunk_us);
+                    rp2350_timer1_tick(&rv_bus.periph, chunk_us);
                     rv_clint_check_interrupts(&rv_bus.clint, &rv_cores[0]);
                     /* Bounded spurious wakeup (~5ms): SDK WFI loops
                      * always re-check their condition. */
@@ -589,26 +594,35 @@ int picoemu_step(int n_instructions) {
                 usb_step();
                 uart_tick();
             }
-            /* CLINT/timer tick batched x16 (same every-16th cadence as
-             * the interrupt check): microsecond edges via accum. */
-            if ((total & 0xF) == 0xF) rv_clint_tick(&rv_bus.clint, 16);
-            if (rv_bus.clint.cycle_accum == 0) {
-                uint32_t t0 = timer_state.intr;
-                uint32_t t1 = rv_bus.periph.timer1.intr;
-                timer_tick(1);
-                rp2350_timer1_tick(&rv_bus.periph, 1);
-                /* TIMER alarms have no CLINT line: bridge fresh edges so
-                 * SDK alarm-pool sleep (TIMER + WFI) can wake the hart. */
-                if ((timer_state.intr & ~t0) != 0)
-                    rv_clint_timer_fired(&rv_bus.clint, 0);
-                if ((rv_bus.periph.timer1.intr & ~t1) != 0)
-                    rv_clint_timer_fired(&rv_bus.clint, 1);
+            /* Tick CLINT + TIMER0/TIMER1 by the cycles hart0 actually
+             * executed this block (native parity: 1µs per
+             * cycles_per_us executed cycles). */
+            {
+                uint64_t now_cycles = rv_cores[0].cycle_count;
+                uint32_t delta = (uint32_t)(now_cycles - last_rv_cycles);
+                last_rv_cycles = now_cycles;
+                if (delta) {
+                    uint64_t mt_before = rv_bus.clint.mtime;
+                    rv_clint_tick(&rv_bus.clint, delta);
+                    uint32_t us = (uint32_t)(rv_bus.clint.mtime - mt_before);
+                    if (us) {
+                        uint32_t t0 = timer_state.intr;
+                        uint32_t t1 = rv_bus.periph.timer1.intr;
+                        timer_tick(us);
+                        rp2350_timer1_tick(&rv_bus.periph, us);
+                        /* TIMER alarms have no CLINT line: bridge fresh
+                         * edges so SDK alarm-pool sleep (TIMER + WFI)
+                         * can wake the hart. */
+                        if ((timer_state.intr & ~t0) != 0)
+                            rv_clint_timer_fired(&rv_bus.clint, 0);
+                        if ((rv_bus.periph.timer1.intr & ~t1) != 0)
+                            rv_clint_timer_fired(&rv_bus.clint, 1);
+                    }
+                }
             }
-            if ((total & 0xF) == 0) {
-                rv_clint_check_interrupts(&rv_bus.clint, &rv_cores[0]);
-                if (ncores > 1 && !rv_cores[1].is_halted)
-                    rv_clint_check_interrupts(&rv_bus.clint, &rv_cores[1]);
-            }
+            rv_clint_check_interrupts(&rv_bus.clint, &rv_cores[0]);
+            if (ncores > 1 && !rv_cores[1].is_halted)
+                rv_clint_check_interrupts(&rv_bus.clint, &rv_cores[1]);
             if (ncores > 1 && rv_cores[1].is_halted) {
                 uint32_t h1_entry, h1_sp, h1_arg;
                 if (rv_membus_check_hart1_launch(&rv_bus, &h1_entry, &h1_sp, &h1_arg)) {
