@@ -11,12 +11,23 @@ this peer, and replies take the reverse path. Every frame is logged
 RX not delivered?
 
 Usage:
-  GATEWAY_PORT=5099 openhw-gw &
-  node web/cli.js web/eth_http_pico2.uf2 --board pico-eth2 \
-      --gateway ws://127.0.0.1:5099/api/network-gateway --room ethws1 \
+  GATEWAY_PORT=5030 openhw-gw &   (vendored gateway; any free port works
+                                  via GATEWAY_PORT + GATEWAY_URL below)
+  node web/cli.js web/eth_http_pico2.uf2 --board pico-eth2 --arch m33 \
+      --gateway ws://127.0.0.1:5030/api/network-gateway --room ethws1 \
       --timeout 100 --steps 2000000000 &
   python3 test-firmware/ws_http_peer_test.py [room]
-Exit 0 + ALL HTTP CHECKS PASSED on success.
+Exit 0 + ALL HTTP CHECKS PASSED on success. GATEWAY_URL env overrides
+the default ws://127.0.0.1:5030/api/network-gateway endpoint.
+
+NOTE: --arch m33 is REQUIRED for RP2350 Arduino UF2s under cli.js: its
+auto-detect reads only UF2 block 0 (the RP2350_ABS pad, family
+0xE48BFF57, unmapped) and falls back to M0+, where the guest hangs
+before its first frame — a harness artifact, not an engine stall.
+
+NOTE: the gateway intercepts DHCP (never broadcast) and answers ARP
+for .1 itself, so identity keys off the guest's ARP request instead
+of DHCP chaddr (see guest_arp in main).
 """
 import os
 import socket
@@ -26,13 +37,14 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import websocket  # websocket-client (sync)
-from dhcp_peer_test import dhcp_reply, parse_dhcp, SRV_MAC, SRV_IP, LEASE_IP
+from dhcp_peer_test import SRV_MAC, SRV_IP
 from eth_http_common import (HTTP_ARCHES, SSEQ, HTTP_PAYLOAD,
-                             parse_tcp_from_guest, is_arp_who_has,
+                             parse_tcp_from_guest,
                              arp_reply, tcp_seg_from_srv, ip_pkt_from_srv)
 
 ROOM = sys.argv[1] if len(sys.argv) > 1 else "ethws1"
-URL = f"ws://127.0.0.1:5099/api/network-gateway?sessionId={ROOM}"
+GW = os.environ.get("GATEWAY_URL", "ws://127.0.0.1:5030/api/network-gateway")
+URL = GW + ("&" if "?" in GW else "?") + f"sessionId={ROOM}"
 
 ARCH_BY_MAC = {bytes(v["mac"]): (tag, v["sport"]) for tag, v in HTTP_ARCHES.items()}
 

@@ -11,6 +11,7 @@
  */
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <fcntl.h>
@@ -53,6 +54,49 @@ static int is_broadcast(const uint8_t *mac) {
 
 static int mac_match(const uint8_t *a, const uint8_t *b) {
     return memcmp(a, b, VNET_MAC_LEN) == 0;
+}
+
+/* Frame tap (env-gated diagnostics, PICOEMU_VNET_TAP=1): one line per
+ * frame crossing the bus, naming direction, ethertype, endpoints and
+ * L3/L4 summary so a LAN stall names its packet (SYN TX? RX delivery?
+ * gateway relay?) without a packet dissector. Off by default. */
+static int vnet_tap_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) cached = getenv("PICOEMU_VNET_TAP") ? 1 : 0;
+    return cached;
+}
+
+static void vnet_tap_log(const char *dir, const uint8_t *frame, int len) {
+    if (!vnet_tap_enabled() || len < 14) return;
+    unsigned eth = ((unsigned)frame[12] << 8) | frame[13];
+    fprintf(stderr, "[VNetTap] %s len=%d %02X:%02X:%02X:%02X:%02X:%02X>%02X:%02X:%02X:%02X:%02X:%02X eth=0x%04X",
+            dir, len,
+            frame[6], frame[7], frame[8], frame[9], frame[10], frame[11],
+            frame[0], frame[1], frame[2], frame[3], frame[4], frame[5], eth);
+    if (eth == 0x0800 && len >= 34) {
+        const uint8_t *ip = frame + 14;
+        unsigned ihl = (ip[0] & 0x0F) * 4;
+        fprintf(stderr, " IP %u.%u.%u.%u>%u.%u.%u.%u p=%u",
+                ip[12], ip[13], ip[14], ip[15], ip[16], ip[17], ip[18], ip[19],
+                ip[9]);
+        if (ip[9] == 6 && ihl >= 20 && len >= 14 + (int)ihl + 20) {
+            const uint8_t *t = ip + ihl;
+            unsigned doff = (t[12] >> 4) * 4;
+            fprintf(stderr, " TCP %u>%u fl=0x%02X plen=%d",
+                    ((unsigned)t[0] << 8) | t[1], ((unsigned)t[2] << 8) | t[3],
+                    t[13], len - 14 - (int)ihl - (int)doff);
+        } else if (ip[9] == 17 && len >= 42) {
+            const uint8_t *u = ip + ihl;
+            fprintf(stderr, " UDP %u>%u", ((unsigned)u[0] << 8) | u[1],
+                    ((unsigned)u[2] << 8) | u[3]);
+        }
+    } else if (eth == 0x0806 && len >= 42) {
+        fprintf(stderr, " ARP op=%u %u.%u.%u.%u>%u.%u.%u.%u",
+                ((unsigned)frame[20] << 8) | frame[21],
+                frame[28], frame[29], frame[30], frame[31],
+                frame[38], frame[39], frame[40], frame[41]);
+    }
+    fputc('\n', stderr);
 }
 
 /* ========================================================================
@@ -292,6 +336,7 @@ void vnet_tx_frame(int src_port, const uint8_t *frame, int len) {
     if (len > VNET_MAX_FRAME) return;
 
     vnet.frames_tx++;
+    vnet_tap_log("TX>", frame, len);
 
     const uint8_t *dst_mac = frame;
 
@@ -449,6 +494,7 @@ static void peer_process_rx(vnet_peer_t *p) {
         /* Deliver frame to all ports (src_port = -1 means "from peer") */
         vnet.frames_peer_rx++;
         vnet.frames_rx++;
+        vnet_tap_log("RXpeer<", p->rx_buf + 4, (int)frame_len);
 
         /* Deliver to registered ports */
         const uint8_t *frame = p->rx_buf + 4;
@@ -548,6 +594,7 @@ static void vnet_poll_tap(void) {
         if (n < 14) continue;  /* Too small for Ethernet header */
 
         vnet.frames_rx++;
+        vnet_tap_log("RXtap<", frame, n);
 
         const uint8_t *dst_mac = frame;
 
