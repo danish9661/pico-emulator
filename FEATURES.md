@@ -17,6 +17,7 @@ keeps byte-identical mirrors in `src/engines/pico-emu/` and
 | **Buses and storage** | | | |
 | GPIO (SIO) · UART · I2C · SPI | ✅ | ✅ | ✅ |
 | PIO (SM0–3 ×2 blocks) | ✅ | ✅ | ✅ |
+| HSTX (RP2350 TMDS/FIFO) | — | ✅ | — |
 | PWM (8 slices) | ✅ | ✅ | ✅ |
 | ADC (4 ch + temp) | ✅ | ✅ | ✅ |
 | DMA (12 ch) | ✅ | ✅ | ✅ |
@@ -165,6 +166,17 @@ RP2350 “pad” blocks is handled by the UF2 loader (skipped, bounds-checked).
   a global reversal.
 - **LTDC display is N/A-BY-SILICON** on RP2040/RP2350 (no such peripheral;
   the model is an STM32F4-runner framebuffer sink with only VCC/GND pins).
+
+## Performance baselines (measured 2026-12-12, host node, engine wasm only)
+
+- RP2350-RV tick image: ~160 MIPS step throughput; RP2350-M33 busy
+  guest (gpio test): ~35 MIPS step-returned (WFI-adjacent sleeps
+  included — indicative only).
+- Engine process RSS (node, wasm module + one boot): ~90–160 MB.
+  Full simulator page + Pico run in Chromium: ~0.8 GB renderer
+  (watchdog-observed) — within the ≤512 MB engine / ≤2 GB page
+  budgets. Fine-slice edge replay caps per-slice work at 512
+  instructions; edge ring is fixed 8192 entries with drop-oldest.
 
 ## Build and test pointers
 
