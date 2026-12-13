@@ -231,9 +231,11 @@ static uint32_t sd_block_addr(sdcard_t *sd, uint32_t arg) {
     return arg;
 }
 
+static int sd_trace_on(void) { static int v=-1; if(v<0) v=getenv("PICOEMU_SD_TRACE")?1:0; return v; }
 static void process_command(sdcard_t *sd) {
     uint8_t cmd = sd->cmd_buf[0] & 0x3F;
     uint32_t arg = cmd_arg(sd);
+    if (sd_trace_on()) fprintf(stderr, "[SD-CMD] cmd=%u arg=0x%08x state=%d pre_wpos=%d\n", cmd, arg, sd->state, sd->wr_pos);
     uint8_t r1 = sd->initialized ? 0x00 : R1_IDLE;
 
     /* Handle ACMD (application-specific commands) */
@@ -418,6 +420,23 @@ uint8_t sdcard_spi_xfer(void *ctx, uint8_t mosi) {
 
     /* If we have a queued response, send it */
     if (sd->resp_pos < sd->resp_len) {
+        /* CMD25 inter-block window: the queued write response is
+         * [0x05 accepted, 0x00 busy]. A host that reads the accepted
+         * byte and immediately clocks the next block token (0xFC) or
+         * stop token (0xFD) — without first polling busy-to-ready
+         * with 0xFF dummies — would have that token byte discarded
+         * while we clock out the busy 0x00, shifting the whole block
+         * and failing the write. Stash the token as wr_buf[0] (the
+         * caller ignores MISO while sending it). Polling hosts
+         * (Murmulator wait_ready, SdFat) send 0xFF in this window and
+         * are unaffected. */
+        if (sd->state == SD_STATE_RECV_MULTI && sd->wr_pos == 0 &&
+            sd->resp_pos == 1 && sd->resp_len == 2 &&
+            sd->resp[0] == DATA_RESP_ACCEPTED &&
+            (mosi == DATA_TOKEN_MULTI || mosi == DATA_TOKEN_STOP)) {
+            sd->wr_buf[0] = mosi;
+            sd->wr_pos = 1;
+        }
         uint8_t out = sd->resp[sd->resp_pos++];
 
         /* Check if we finished sending the response */
@@ -448,6 +467,7 @@ uint8_t sdcard_spi_xfer(void *ctx, uint8_t mosi) {
          * before 0xFE — requiring the token at wr_buf[0] rejected
          * every write (mkdir /SAVES failed, image unchanged). */
         if (sd->wr_pos == 0 && mosi == 0xFF) return 0xFF;
+        if (sd_trace_on() && sd->wr_pos==0) fprintf(stderr, "[SD-WRSTART] state=%d byte=0x%02x addr=%u\n", sd->state, mosi, sd->wr_addr);
         sd->wr_buf[sd->wr_pos++] = mosi;
 
         if (sd->wr_pos >= sd->wr_expected) {
@@ -546,15 +566,23 @@ int sdcard_watch_pin(void) { return sd_cs_pin; }
 
 void sdcard_spi_cs(void *ctx, int cs_active) {
     sdcard_t *sd = (sdcard_t *)ctx;
+    if (sd_trace_on()) fprintf(stderr, "[SD-CS] %s state=%d wpos=%d resp=%d/%d cmdpos=%d wr_addr=%u\n", cs_active?"assert":"deassert", sd->state, sd->wr_pos, sd->resp_pos, sd->resp_len, sd->cmd_pos, sd->wr_addr);
     sd->cs_active = cs_active;
 
     if (!cs_active) {
         /* CS deasserted: reset command state (L24: also drop out of any
-         * multi-block transfer so the next CS cycle starts clean) */
+         * multi-block transfer so the next CS cycle starts clean).
+         * RECEIVING (CMD24 data phase) must abort too: a partial
+         * block followed by a CS toggle otherwise stays armed and
+         * eats the next transaction's command bytes as write data.
+         * Real cards abandon the incomplete write on deselect. */
         sd->cmd_pos = 0;
         sd->resp_len = 0;
         sd->resp_pos = 0;
-        if (sd->state == SD_STATE_SEND_MULTI || sd->state == SD_STATE_RECV_MULTI)
+        if (sd->state == SD_STATE_SEND_MULTI || sd->state == SD_STATE_RECV_MULTI ||
+            sd->state == SD_STATE_RECEIVING) {
             sd->state = SD_STATE_READY;
+            sd->wr_pos = 0;
+        }
     }
 }
