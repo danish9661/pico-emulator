@@ -172,10 +172,12 @@ void rv_cpu_init(rv_cpu_state_t *cpu, int hart_id) {
 
     /* mstatus: machine mode, interrupts disabled */
     cpu->csr[CSR_MSTATUS] = MSTATUS_MPP;  /* MPP = M-mode */
+    cpu->privilege = 3;                   /* reset privilege is M */
 }
 
 void rv_cpu_reset(rv_cpu_state_t *cpu, uint32_t entry_pc) {
     cpu->pc = entry_pc;
+    cpu->privilege = 3;   /* reset enters in M-mode */
     cpu->is_halted = 0;
     cpu->is_wfi = 0;
     cpu->step_count = 0;
@@ -454,7 +456,15 @@ void rv_trap_enter(rv_cpu_state_t *cpu, uint32_t cause, uint32_t tval) {
     else
         mstatus &= ~MSTATUS_MPIE;
     mstatus &= ~MSTATUS_MIE;        /* Disable interrupts */
-    mstatus = (mstatus & ~MSTATUS_MPP) | MSTATUS_MPP;  /* MPP = M-mode */
+    /* MPP := previous privilege (privileged spec). This was
+     * previously forced to M-mode, so a trap taken from U-mode
+     * (TinyOS user ELF threads, timer tick) looked to the guest
+     * handler like an M-mode trap: its stack-switch test
+     * (mstatus.MPP==0 -> switch to the kernel stack) never fired,
+     * the trap frame was built on the user stack, and the guest's
+     * kernel-stack bounds check panicked. */
+    mstatus = (mstatus & ~MSTATUS_MPP) | ((cpu->privilege & 3u) << 11);
+    cpu->privilege = 3;             /* trap entry enters M-mode */
     cpu->csr[CSR_MSTATUS] = mstatus;
 
     /* Jump to trap handler */
@@ -509,13 +519,22 @@ void rv_trap_return(rv_cpu_state_t *cpu) {
     /* Restore state from mepc */
     cpu->pc = cpu->csr[CSR_MEPC];
 
-    /* Restore MIE from MPIE */
+    /* Privileged-spec mret: privilege := MPP; MIE := MPIE;
+     * MPIE := 1; MPP := least-privileged supported mode (U here,
+     * Hazard3 has no S). The guest handler may have csrw'd the
+     * saved mstatus (e.g. a user frame with MPP=U) just before the
+     * mret -- that value is what determines the return privilege,
+     * so a following trap sees the correct previous privilege in
+     * MPP and ECALL reports ECALL_U vs ECALL_M correctly. */
     uint32_t mstatus = cpu->csr[CSR_MSTATUS];
+    uint32_t prev_priv = (mstatus & MSTATUS_MPP) >> 11;
+    cpu->privilege = (prev_priv == 3u) ? 3u : 0u;
     if (mstatus & MSTATUS_MPIE)
         mstatus |= MSTATUS_MIE;
     else
         mstatus &= ~MSTATUS_MIE;
     mstatus |= MSTATUS_MPIE;   /* Set MPIE */
+    mstatus &= ~MSTATUS_MPP;   /* MPP := U (least privileged) */
     cpu->csr[CSR_MSTATUS] = mstatus;
 
     cpu->in_trap = 0;
@@ -1885,8 +1904,9 @@ decode:
             /* PRIV instructions encoded in imm_i */
             uint32_t funct12 = (instr >> 20) & 0xFFF;
             switch (funct12) {
-            case 0x000: /* ECALL */
-                rv_trap_enter(cpu, MCAUSE_ECALL_M, 0);
+            case 0x000: /* ECALL: cause differs by privilege (U=8, M=11) */
+                rv_trap_enter(cpu, cpu->privilege == 0 ? MCAUSE_ECALL_U
+                                                       : MCAUSE_ECALL_M, 0);
                 return 0;
             case 0x001: /* EBREAK */
                 if (semihosting_enabled && rv_semihosting_handle(cpu)) {

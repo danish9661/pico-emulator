@@ -76,6 +76,7 @@
 #define MCAUSE_LOAD_ACCESS_FAULT    5
 #define MCAUSE_STORE_MISALIGNED     6
 #define MCAUSE_STORE_ACCESS_FAULT   7
+#define MCAUSE_ECALL_U              8
 #define MCAUSE_ECALL_M              11
 #define MCAUSE_INTERRUPT_BIT        (1u << 31)
 
@@ -144,6 +145,11 @@ typedef struct {
 
     /* Trap state */
     int in_trap;            /* Currently handling a trap */
+    uint32_t privilege;     /* Current privilege mode: 0=U, 3=M
+                             * (Hazard3 has no S mode). Saved into
+                             * mstatus.MPP on trap entry and restored
+                             * from MPP by mret, per the privileged
+                             * spec. Reset/init value is M (3). */
 
     /* Core identity */
     int hart_id;            /* 0 or 1 */
