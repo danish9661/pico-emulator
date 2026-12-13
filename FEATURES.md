@@ -701,11 +701,13 @@ modes: `-net-live` (W5500), `-net-live6300` (W6300).
   SETUP and wipe their control state); TinyOS then panics
   (`kernel stack out of bounds`) and reboot-loops on ARM and RV32 —
   a separate kernel issue, not USB.
-- **Zephyr (CircuitPython-on-Zephyr Pico 2)**: boots crt0 and kernel
-  init into the scheduler (FPU/CPACR, VTOR, SysTick init all run), then
-  spins in the SysTick announce/cycle-counter path after the tickless
-  driver reprograms SysTick to its maximum reload — no banner/REPL yet.
-  The earlier pre-banner halt is fixed (ARMv8-M CPACR `01` = enabled).
+- **Zephyr (CircuitPython-on-Zephyr Pico 2)**: boots through kernel
+  and flash init (FAT format at flash 0x100000) and idles in its stdio
+  poll loop — the SysTick announce stall is fixed (CVR-write reloads
+  silently per ARM spec; RP2350 ROM `FD` devinfo entry added). Banner/
+  REPL still outstanding: the Zephyr CP console is RP2350 DWC2 USB,
+  and no DWC2 device model exists yet (the modeled USB controller is
+  the RP2040-style USBCTRL).
 - **SliderMC (FreeRTOS dual-core)**: banked MSP/PSP exception handling
   is modeled (the original callee-clobber crash is fixed); remaining
   gaps are a guest abort lockup in the SysTick/scheduler-start path on
