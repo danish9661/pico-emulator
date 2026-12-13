@@ -695,12 +695,12 @@ modes: `-net-live` (W5500), `-net-live6300` (W6300).
   after reset in `loadImage`).
 - **LTDC display is N/A-BY-SILICON** on RP2040/RP2350 (no such peripheral;
   the model is an STM32F4-runner framebuffer sink with only VCC/GND pins).
-- **TinyOS (both archs)**: boots and banners (USB enumeration fixed by
-  gating the first SETUP on the guest's BUS_RESET acknowledgement —
-  PicoGhostHID-class TinyUSB builds otherwise queue BUS_RESET after
-  SETUP and wipe their control state); TinyOS then panics
-  (`kernel stack out of bounds`) and reboot-loops on ARM and RV32 —
-  a separate kernel issue, not USB.
+- **TinyOS (both archs)**: boots to its shell prompt and stays up
+  (USB enumeration fixed by gating the first SETUP on the guest's
+  BUS_RESET acknowledgement; RV32 privilege/MPP tracking and the
+  Thumb ADD-high PC-operand (+4) semantics fixed). Minor: one guest
+  soft-reboot after the first prompt on console EOF, and interactive
+  shell input is unverified.
 - **Zephyr (CircuitPython-on-Zephyr Pico 2)**: boots through kernel
   and flash init (FAT format at flash 0x100000) and idles in its stdio
   poll loop — the SysTick announce stall is fixed (CVR-write reloads
