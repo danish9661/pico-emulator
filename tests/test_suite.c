@@ -3833,6 +3833,90 @@ TEST(test_exception_tailchain_psp_lr) {
     PASS();
 }
 
+/* Scheduler-start tail-chain with a *changed* EXC_RETURN (SliderMC
+ * RP2350 regression): the SVC that starts the scheduler is entered
+ * from the MSP thread (entry LR=F9, frame PC = the instruction after
+ * svc in xPortStartScheduler). vPortStartFirstTask does not return
+ * through that frame: it MSR PSPs to the first task's fabricated
+ * frame, sets CONTROL.SPSEL, and BXs the task's saved LR=FD. If an
+ * IRQ is pending at that BX, hardware tail-chains to it with LR=FD;
+ * the handler's return must unstack the task frame on PSP, discarding
+ * the abandoned SVC/MSP frame. The old code gave the tail-chained
+ * handler the SVC entry LR (F9), so its return popped the MSP frame
+ * and resumed the scheduler-start thread as a task (PC after svc),
+ * which later returned into prvTaskExitError and BKPT-panicked. */
+TEST(test_exception_tailchain_changed_lr_start_first_task) {
+    reset_cpu();
+    const uint32_t MSP_ADDR = 0x20020000;
+    const uint32_t TASK_STACK = 0x20010000;
+    const uint32_t FRAME_ADDR = TASK_STACK + 32; /* hw frame in task stack */
+    const uint32_t SCHED_PC = FLASH_BASE + 0x500; /* after svc in start-scheduler */
+    const uint32_t TASK_PC = FLASH_BASE + 0x540;
+    const uint32_t TASK_EXIT = FLASH_BASE + 0x580;
+    const uint32_t IRQ_HANDLER = FLASH_BASE + 0x3C0;
+
+    cpu.r[0] = MSP_ADDR; instr_msr_32(0, 0x08); /* MSR MSP */
+    cpu.r[0] = 0x5CED0000u;                     /* scheduler-thread r0 marker */
+    cpu.r[15] = SCHED_PC;
+    for (int i = 0; i < 8; i++) cpu.r[4 + i] = 0x50000000u + (uint32_t)i;
+
+    /* Fabricated first-task frame (pxPortInitialiseStack shape):
+     * [r0,r1,r2,r3,r12,lr,pc,xpsr] at FRAME_ADDR. */
+    mem_write32(FRAME_ADDR + 0, 0x7A5C0000u);
+    mem_write32(FRAME_ADDR + 4, 0x7A5C0001u);
+    mem_write32(FRAME_ADDR + 8, 0x7A5C0002u);
+    mem_write32(FRAME_ADDR + 12, 0x7A5C0003u);
+    mem_write32(FRAME_ADDR + 16, 0x7A5C000C);
+    mem_write32(FRAME_ADDR + 20, TASK_EXIT);
+    mem_write32(FRAME_ADDR + 24, TASK_PC);
+    mem_write32(FRAME_ADDR + 28, 0x01000000);
+
+    install_vector_handler(EXC_SVCALL, FLASH_BASE + 0x3A0);
+    install_vector_handler(21, IRQ_HANDLER);
+    nvic_enable_irq(5);
+
+    cpu_exception_entry(EXC_SVCALL);
+    ASSERT_EQ(0xFFFFFFF9u, cpu.r[14], "SVC from MSP scheduler thread gets F9");
+    ASSERT_EQ(MSP_ADDR - 32, cpu.r[13], "SVC frame stacked on MSP");
+    ASSERT_EQ(SCHED_PC, mem_read32(MSP_ADDR - 32 + 24), "SVC frame PC is post-svc");
+    ASSERT_EQ(1, cores[0].exception_depth, "Depth 1 in SVC handler");
+
+    /* vPortStartFirstTask shape: MSR PSP to the task frame and
+     * CONTROL.SPSEL=1 (in handler mode: stored, MSP stays active),
+     * then pend IRQ5 and BX the task's FD. */
+    cpu.r[0] = FRAME_ADDR; instr_msr_32(0, 0x09); /* MSR PSP */
+    ASSERT_EQ(MSP_ADDR - 32, cpu.r[13], "MSR PSP in handler leaves MSP active");
+    instr_mrs_32(1, 0x09);
+    ASSERT_EQ(FRAME_ADDR, cpu.r[1], "MRS PSP reads first-task frame");
+    cpu.r[0] = 2; instr_msr_32(0, 0x14); /* MSR CONTROL: SPSEL=1 */
+
+    nvic_set_pending(5);
+    cpu_exception_return(0xFFFFFFFDu);
+
+    ASSERT_EQ(21, cpu.current_irq, "Pending IRQ5 tail-chained from SVC return");
+    ASSERT_EQ(IRQ_HANDLER, cpu.r[15], "Tail-chained IRQ handler PC");
+    ASSERT_EQ(0xFFFFFFFDu, cpu.r[14],
+              "Tail-chain LR is the FD return value, not the SVC entry F9");
+    ASSERT_EQ(MSP_ADDR - 32, cpu.r[13], "Tail-chained handler runs on MSP");
+    ASSERT_EQ(1, cores[0].exception_depth, "Tail-chain keeps depth");
+    ASSERT_EQ(SCHED_PC, mem_read32(MSP_ADDR - 32 + 24),
+              "Abandoned SVC frame on MSP untouched by tail-chain");
+    ASSERT_EQ(TASK_PC, mem_read32(FRAME_ADDR + 24), "Task frame on PSP untouched");
+
+    /* IRQ handler returns to the first task (not the scheduler thread). */
+    cpu_exception_return(0xFFFFFFFDu);
+    ASSERT_EQ(TASK_PC, cpu.r[15], "Return unstacks first-task frame on PSP");
+    ASSERT_EQ(TASK_EXIT, cpu.r[14], "Task LR slot from its frame");
+    ASSERT_EQ(0x7A5C0000u, cpu.r[0], "R0 restored from task frame");
+    ASSERT_EQ(FRAME_ADDR + 32, cpu.r[13], "Thread SP above task frame on PSP");
+    ASSERT_TRUE(cpu.control & 2u, "SPSEL=1 in first task");
+    ASSERT_EQ(0xFFFFFFFF, cpu.current_irq, "Back in thread mode");
+    ASSERT_EQ(0, cores[0].exception_depth, "Depth 0 after return");
+    instr_mrs_32(1, 0x08);
+    ASSERT_EQ(MSP_ADDR - 32, cpu.r[1], "MSP bank still points at abandoned SVC frame");
+    PASS();
+}
+
 TEST(test_psp_in_handler_and_nested_return) {
     reset_cpu();
     const uint32_t MSP_ADDR = 0x20020000;
@@ -27668,6 +27752,7 @@ int main(void) {
     RUN_TEST(test_exception_psp_entry_return);
     RUN_TEST(test_pendsv_context_switch_psp);
     RUN_TEST(test_exception_tailchain_psp_lr);
+    RUN_TEST(test_exception_tailchain_changed_lr_start_first_task);
     RUN_TEST(test_psp_in_handler_and_nested_return);
     RUN_TEST(test_cpu_step_invalid_pc_enters_hardfault);
     RUN_TEST(test_double_hardfault_locks_up);

@@ -713,11 +713,18 @@ modes: `-net-live` (W5500), `-net-live6300` (W6300).
   priorities now use the correct 4-bit mask (0xF0; RP2040 keeps 0xC0),
   BASEPRI is per-core and enforced in dispatch, and a winning STREX
   invalidates the other core's reservation. The guest's SHPR2
-  priority-bits probe at 0x100182A4 now passes and the SVC
-  scheduler-start path executes with real task switches on both
-  cores; it still ends in the port's `prvTaskExitError` assert
-  (a PendSV later restores the scheduler-start thread's saved frame
-  as if it were a task) — no banner yet on RP2350. On RP2040 USB
+  priority-bits probe at 0x100182A4 passes and the SVC
+  scheduler-start path now completes: at the SVC->first-task
+  exception return (LR=0xFFFFFFFD, PSP set to the task frame by
+  vPortStartFirstTask at 0x100185D0) a pending TIMER IRQ tail-chained,
+  and the emulator gave the tail-chained handler the SVC *entry* LR
+  (F9/MSP) instead of the FD return value, so the handler return
+  popped the abandoned scheduler-start SVC frame (PC=0x10018616 on
+  MSP) as a task and later hit `prvTaskExitError` at 0x1001824C.
+  Tail-chaining now preserves the triggering return LR; RP2350
+  SliderMC runs real PendSV/SysTick task switches on both cores past
+  5M steps with no BKPT panic (no banner yet — that is gated on the
+  USB CDC path, unchanged). On RP2040 USB
   enumeration completes every transfer (enum=17, ctrl DONE incl.
   SET_CONFIGURATION and CDC line coding in 19/19 traced runs; the
   earlier ctrl=3 stall does not reproduce on current main), but the
