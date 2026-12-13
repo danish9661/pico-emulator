@@ -60,8 +60,13 @@
 /* INTR bits */
 #define USB_INTR_TRANS_COMPLETE (1u << 3)
 #define USB_INTR_BUFF_STATUS    (1u << 4)
+#define USB_INTR_VBUS_DETECT    (1u << 11)
 #define USB_INTR_BUS_RESET      (1u << 12)
 #define USB_INTR_SETUP_REQ      (1u << 16)
+
+/* USB_PWR bits (RP2350 datasheet USB_PWR; same layout on RP2040) */
+#define USB_PWR_VBUS_DETECT            (1u << 2)
+#define USB_PWR_VBUS_DETECT_OVERRIDE_EN (1u << 3)
 
 /* Buffer control bits (BUFFER0, single-buffered mode)
  * RP2040 DPRAM EP buffer control register layout:

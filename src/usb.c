@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "usb.h"
+#include "emulator.h"
 #include "nvic.h"
 #include "devtools.h"
 #include "usbdev.h"
@@ -52,6 +53,12 @@ static uint32_t usb_compute_intr(void) {
         intr |= USB_INTR_SETUP_REQ;
     if (usb_state.sie_status & USB_SIE_TRANS_COMPLETE)
         intr |= USB_INTR_TRANS_COMPLETE;
+    /* RP2350/Zephyr udc_rpi_pico: VBUS_DETECT in INTR mirrors
+     * SIE_STATUS.VBUS_DETECTED; the guest handler pullups DP on it
+     * (and W1C-clears SIE_STATUS to drop the level). Gated to RP2350
+     * mode so the RP2040 TinyUSB path is untouched. */
+    if (membus_rp2350_mode && (usb_state.sie_status & USB_SIE_VBUS_DETECTED))
+        intr |= USB_INTR_VBUS_DETECT;
     return intr;
 }
 
@@ -1127,6 +1134,14 @@ void usb_write32(uint32_t addr, uint32_t val) {
         break;
     case USB_USB_PWR:
         ALIAS_APPLY(usb_state.usb_pwr);
+        /* RP2350/Zephyr (pcfg==NULL boards): forcing VBUS via the
+         * override presents VBUS_DETECTED in SIE_STATUS immediately,
+         * before MAIN_CTRL enable — the guest samples it during init
+         * to decide the DP pullup. RP2350 mode only. */
+        if (membus_rp2350_mode &&
+            (usb_state.usb_pwr & USB_PWR_VBUS_DETECT_OVERRIDE_EN) &&
+            (usb_state.usb_pwr & USB_PWR_VBUS_DETECT))
+            usb_state.sie_status |= USB_SIE_VBUS_DETECTED;
         break;
     case USB_INTE:
         ALIAS_APPLY(usb_state.inte);
