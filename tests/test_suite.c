@@ -13426,6 +13426,85 @@ TEST(test_savestate_psram) {
     PASS();
 }
 
+TEST(test_qdev_detect_rp2350_floor_jedec) {
+    /* PicoMite RP2350 regression: native main.c sized the flash right
+     * after firmware load, before membus_rp2350_mode was set, so the
+     * JEDEC floor was the RP2040 2 MiB and PicoMite persisted
+     * FlashSize = 1<<21 = 0x200000 < TOP_OF_SYSTEM_FLASH (0x241000).
+     * Its littlefs block_count wrapped and format died NOSPC. The
+     * explicit-flag detect must floor an RP2350 image (extent ~1.1 MiB,
+     * like the PicoMite UF2) at 4 MiB, and the QMI direct-mode JEDEC /
+     * SFDP streams must report that size at the SDK's byte positions. */
+    extern int membus_rp2350_mode;
+    int orig_mode = membus_rp2350_mode;
+    uint32_t orig_size = qdev_flash_size();
+    const uint32_t BUFSZ = 4u * 1024 * 1024;
+    uint8_t *img = malloc(BUFSZ);
+    ASSERT_TRUE(img != NULL, "alloc fake flash image");
+    memset(img, 0xFF, BUFSZ);
+    img[0x10DF00 - 1] = 0x42; /* last firmware byte, ~1.1 MiB extent */
+    membus_rp2350_mode = 0;   /* load-time state in native main.c */
+
+    qdev_detect_flash_size_ex(img, BUFSZ, 1);
+    ASSERT_EQ(4u * 1024 * 1024, qdev_flash_size(), "RP2350 floor is 4 MiB");
+    qdev_detect_flash_size(img, BUFSZ);
+    ASSERT_EQ(2u * 1024 * 1024, qdev_flash_size(),
+              "mode-global wrapper keeps RP2040 floor when mode=0");
+    qdev_detect_flash_size_ex(img, BUFSZ, 1);
+    ASSERT_EQ(4u * 1024 * 1024, qdev_flash_size(), "RP2350 floor for JEDEC");
+    free(img);
+
+    /* JEDEC via QMI direct mode, SDK flash_do_cmd pairing (write byte,
+     * read byte): rx = [0x00 dummy, mfr 0xEF, type 0x40, capacity]. */
+    qdev_reset();
+    qdev_direct_write(0, 0x9F);
+    ASSERT_EQ(0x00, qdev_direct_read(0), "JEDEC byte0 dummy");
+    qdev_direct_write(0, 0x00);
+    ASSERT_EQ(0xEF, qdev_direct_read(0), "JEDEC manufacturer");
+    qdev_direct_write(0, 0x00);
+    ASSERT_EQ(0x40, qdev_direct_read(0), "JEDEC memory type");
+    qdev_direct_write(0, 0x00);
+    uint8_t cap = qdev_direct_read(0);
+    ASSERT_EQ(22, cap, "JEDEC capacity 22 for 4 MiB");
+    ASSERT_TRUE(((uint32_t)1 << cap) > 0x241000u,
+                "guest FlashSize clears PicoMite TOP_OF_SYSTEM_FLASH");
+    qdev_direct_reset(0);
+
+    /* SFDP: header at pos1..8, basic-table density (bits) LE at 9..12. */
+    qdev_direct_write(0, 0x5A);
+    ASSERT_EQ(0x00, qdev_direct_read(0), "SFDP cmd byte");
+    const char *hdr = "SFDP";
+    for (int i = 0; i < 4; i++) {
+        qdev_direct_write(0, 0x00);
+        ASSERT_EQ((uint8_t)hdr[i], qdev_direct_read(0), "SFDP header");
+    }
+    for (int i = 0; i < 4; i++) {
+        qdev_direct_write(0, 0x00);
+        (void)qdev_direct_read(0);
+    }
+    uint32_t density = 0;
+    for (int i = 0; i < 4; i++) {
+        qdev_direct_write(0, 0x00);
+        density |= (uint32_t)qdev_direct_read(0) << (i * 8);
+    }
+    ASSERT_EQ(4u * 1024 * 1024 * 8u, density, "SFDP density is 4 MiB in bits");
+    qdev_direct_reset(0);
+
+    /* XIP wrap at the detected 4 MiB window (RP2350 alias 0x14000000). */
+    reset_cpu();
+    membus_rp2350_mode = 1;
+    qdev_set_flash_size(4u * 1024 * 1024);
+    cpu.flash[0] = 0xA5;
+    ASSERT_EQ(0xA5, mem_read8(FLASH_BASE + 4u * 1024 * 1024),
+              "XIP read wraps at 4 MiB");
+    ASSERT_EQ(0xA5, mem_read8(0x14000000u + 4u * 1024 * 1024),
+              "RP2350 alias wraps at 4 MiB");
+
+    qdev_set_flash_size(orig_size);
+    membus_rp2350_mode = orig_mode;
+    PASS();
+}
+
 TEST(test_smp_legacy_pairing) {
     /* Legacy passkey pairing as responder: peer Pairing Request ->
      * our Pairing Response -> peer Confirm -> our Confirm+Random ->
@@ -27339,6 +27418,7 @@ int main(void) {
     RUN_TEST(test_busfault_optin);
     RUN_TEST(test_savestate_roundtrip);
     RUN_TEST(test_savestate_psram);
+    RUN_TEST(test_qdev_detect_rp2350_floor_jedec);
     RUN_TEST(test_jit_fused_countdown);
     RUN_TEST(test_jit_fused_mem_os_shape);
     RUN_TEST(test_jit_fused_mem_os_zero_iter);

@@ -1199,6 +1199,28 @@ int main(int argc, char **argv) {
         return EXIT_FAILURE;
     }
 
+    /* Auto-detect architecture from firmware if user didn't specify -arch.
+     * Runs before the QSPI flash sizing below: the JEDEC-capacity floor
+     * (2 MiB RP2040 / 4 MiB RP2350) must follow the firmware's chip, and
+     * membus_rp2350_mode is not set until the M33 overlay init much
+     * later. Sizing an RP2350 image as 2 MiB made PicoMite RP2350
+     * persist FlashSize=2 MiB < TOP_OF_SYSTEM_FLASH (0x241000), so its
+     * littlefs block_count wrapped and format died NOSPC. */
+    if (!arch_explicit) {
+        int fw_arch = loader_detected_arch();
+        if (fw_arch == FW_ARCH_RV32) {
+            arch = ARCH_RV32;
+            fprintf(stderr, "[Init] Auto-detected RISC-V firmware — switching to -arch rv32\n");
+        } else if (fw_arch == FW_ARCH_ARM_M33) {
+            arch = ARCH_M33;
+            fprintf(stderr, "[Init] Auto-detected Cortex-M33 firmware — switching to -arch m33\n");
+        }
+    }
+    const int flash_is_rp2350 =
+        (arch == ARCH_M33 || arch == ARCH_RV32 ||
+         loader_detected_arch() == FW_ARCH_ARM_M33 ||
+         loader_detected_arch() == FW_ARCH_RV32);
+
     /* Secure boot gate (opt-in): verify picobin HASH_DEF/SIGNATURE
      * metadata over the loaded flash image, like the RP2350 bootrom. */
     if (secureboot_enabled()) {
@@ -1214,26 +1236,16 @@ int main(int argc, char **argv) {
     }
 
     /* QSPI flash sizing for JEDEC-ID responses (direct-mode). */
-    qdev_detect_flash_size(cpu.flash, FLASH_SIZE_MAX);
+    qdev_detect_flash_size_ex(cpu.flash, FLASH_SIZE_MAX, flash_is_rp2350);
 
     fprintf(stderr,"[Init] Firmware loaded successfully\n");
 
     /* QSPI flash sizing for JEDEC-ID responses (direct-mode). Runs
      * before the -load-state restore below, so a PSRM chunk's saved
-     * flash size (if any) wins over the firmware-derived one. */
-    qdev_detect_flash_size(cpu.flash, FLASH_SIZE_MAX);
-
-    /* Auto-detect architecture from firmware if user didn't specify -arch */
-    if (!arch_explicit) {
-        int fw_arch = loader_detected_arch();
-        if (fw_arch == FW_ARCH_RV32) {
-            arch = ARCH_RV32;
-            fprintf(stderr, "[Init] Auto-detected RISC-V firmware — switching to -arch rv32\n");
-        } else if (fw_arch == FW_ARCH_ARM_M33) {
-            arch = ARCH_M33;
-            fprintf(stderr, "[Init] Auto-detected Cortex-M33 firmware — switching to -arch m33\n");
-        }
-    }
+     * flash size (if any) wins over the firmware-derived one. The
+     * rp2350 floor flag is explicit (see flash_is_rp2350 above):
+     * membus_rp2350_mode is still 0 here. */
+    qdev_detect_flash_size_ex(cpu.flash, FLASH_SIZE_MAX, flash_is_rp2350);
 
     /* Display banner (after arch auto-detection) */
     fprintf(stderr,"\n╔════════════════════════════════════════════════════════════╗\n");
@@ -1282,7 +1294,7 @@ int main(int argc, char **argv) {
          * beyond the UF2 image extent (e.g. CircuitPython pico2 FS
          * at 0x100000) must count toward the JEDEC capacity or the
          * guest rejects the FS as outside the flash. */
-        qdev_detect_flash_size(cpu.flash, FLASH_SIZE_MAX);
+        qdev_detect_flash_size_ex(cpu.flash, FLASH_SIZE_MAX, flash_is_rp2350);
     }
 
     /* FUSE mount: expose flash filesystem as host directory.

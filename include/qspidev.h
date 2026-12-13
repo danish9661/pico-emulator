@@ -32,6 +32,15 @@ uint32_t qdev_flash_size(void);
  * from the full window, not a fixed 2 MiB aperture. */
 uint32_t qdev_flash_window_size(void);
 void qdev_detect_flash_size(const uint8_t *flash, uint32_t bufsize);
+/* As qdev_detect_flash_size, with the RP2350 floor selected by the
+ * caller instead of membus_rp2350_mode. Native main.c sizes the flash
+ * right after loading the firmware, before the M33 overlay sets
+ * membus_rp2350_mode (and before auto-detect in the old order), so the
+ * mode-global floor picked the RP2040 2 MiB floor for RP2350 firmware:
+ * JEDEC capacity 21 made PicoMite persist FlashSize=2 MiB, below its
+ * TOP_OF_SYSTEM_FLASH (0x241000), and its littlefs block_count wrapped
+ * (format NOSPC). Callers that know the arch must pass it explicitly. */
+void qdev_detect_flash_size_ex(const uint8_t *flash, uint32_t bufsize, int rp2350);
 
 /* PSRAM backing store (0 = disabled). */
 int qdev_psram_configure(uint32_t size_bytes);

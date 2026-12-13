@@ -154,6 +154,10 @@ uint32_t qdev_flash_window_size(void) {
 }
 
 void qdev_detect_flash_size(const uint8_t *flash, uint32_t bufsize) {
+    qdev_detect_flash_size_ex(flash, bufsize, membus_rp2350_mode);
+}
+
+void qdev_detect_flash_size_ex(const uint8_t *flash, uint32_t bufsize, int rp2350) {
     if (!flash || bufsize == 0) return;
     uint32_t end = bufsize;
     while (end > 0) {
@@ -174,7 +178,7 @@ void qdev_detect_flash_size(const uint8_t *flash, uint32_t bufsize) {
      * RP2350: formats FS against the first-seen size, then refuses
      * to mount it on the next boot under a different capacity). */
     {
-        uint32_t floor_sz = membus_rp2350_mode ? (4u * 1024 * 1024)
+        uint32_t floor_sz = rp2350 ? (4u * 1024 * 1024)
                                                : (2u * 1024 * 1024);
         if (end < floor_sz) end = floor_sz;
     }
