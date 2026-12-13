@@ -6881,6 +6881,145 @@ TEST(test_sdcard_cmd24_write_block) {
     PASS();
 }
 
+/* Murmulator FatFs diskio pattern (drivers/sdcard/sdcard.c xmit_datablock):
+ * wait_ready polls 0xFF dummies until MISO==0xFF, then token, 512 data,
+ * 2 CRC dummies, one 0xFF clock reads the data response. CMD25 stop is
+ * a single 0xFD token byte followed by CS deselect. */
+static int sd_murm_wait_ready(sdcard_t *sd) {
+    for (int i = 0; i < 16; i++) {
+        if (sdcard_spi_xfer(sd, 0xFF) == 0xFF) return 1;
+    }
+    return 0;
+}
+
+TEST(test_sdcard_cmd25_murmulator_pattern) {
+    sdcard_t sd;
+    sdcard_init(&sd, "/tmp/picoemu_test_sd.img", 1024 * 1024);
+    sd.cs_active = 1;
+    sd.initialized = 1;
+    sd.state = SD_STATE_READY;
+    memset(sd.data, 0, 1024 * 1024);
+
+    static const uint8_t f25[6] = {0x59, 0x00, 0x00, 0x00, 0x02, 0x01};
+    uint8_t r1 = sd_send_cmd(&sd, f25);
+    ASSERT_EQ(0x00, r1, "CMD25 R1 should be 0x00");
+
+    for (int blk = 0; blk < 2; blk++) {
+        ASSERT_EQ(1, sd_murm_wait_ready(&sd), "wait_ready before block token");
+        sdcard_spi_xfer(&sd, 0xFC); /* WRITE_MULTIPLE token */
+        for (int i = 0; i < 512; i++)
+            sdcard_spi_xfer(&sd, (uint8_t)((blk == 0) ? (i * 3 + 1) : (i * 5 + 2)));
+        sdcard_spi_xfer(&sd, 0xFF); /* CRC dummy 1 */
+        sdcard_spi_xfer(&sd, 0xFF); /* CRC dummy 2: block completes here */
+        uint8_t resp = sdcard_spi_xfer(&sd, 0xFF);
+        ASSERT_EQ(0x05, resp & 0x1F, "CMD25 data response ACCEPTED");
+    }
+    ASSERT_EQ(1, sd_murm_wait_ready(&sd), "wait_ready before stop token");
+    sdcard_spi_xfer(&sd, 0xFD); /* STOP_TRAN token (single byte) */
+    sdcard_spi_cs(&sd, 0);
+    sdcard_spi_cs(&sd, 1);
+    ASSERT_EQ(SD_STATE_READY, sd.state, "READY after stop token + CS toggle");
+
+    for (int i = 0; i < 512; i++) {
+        ASSERT_EQ((i * 3 + 1) & 0xFF, sd.data[1024 + i], "CMD25 block2 data");
+        ASSERT_EQ((i * 5 + 2) & 0xFF, sd.data[1536 + i], "CMD25 block3 data");
+    }
+    ASSERT_EQ(1, sd.dirty, "Dirty flag set by CMD25 writes");
+    sdcard_cleanup(&sd);
+    PASS();
+}
+
+/* CMD25 variant: host reads the 0x05 data response then immediately sends
+ * the next 0xFC token without polling busy (0x00) to ready first. The
+ * token byte clocks out the queued busy byte and must not be discarded,
+ * or the block shifts by one and the write is rejected. */
+TEST(test_sdcard_cmd25_token_without_busy_poll) {
+    sdcard_t sd;
+    sdcard_init(&sd, "/tmp/picoemu_test_sd.img", 1024 * 1024);
+    sd.cs_active = 1;
+    sd.initialized = 1;
+    sd.state = SD_STATE_READY;
+    memset(sd.data, 0, 1024 * 1024);
+
+    static const uint8_t f25[6] = {0x59, 0x00, 0x00, 0x00, 0x02, 0x01};
+    uint8_t r1 = sd_send_cmd(&sd, f25);
+    ASSERT_EQ(0x00, r1, "CMD25 R1 should be 0x00");
+
+    /* Block 2: Murmulator pattern */
+    ASSERT_EQ(1, sd_murm_wait_ready(&sd), "wait_ready before block token");
+    sdcard_spi_xfer(&sd, 0xFC);
+    for (int i = 0; i < 512; i++) sdcard_spi_xfer(&sd, 0x11);
+    sdcard_spi_xfer(&sd, 0xFF);
+    sdcard_spi_xfer(&sd, 0xFF);
+    uint8_t resp = sdcard_spi_xfer(&sd, 0xFF);
+    ASSERT_EQ(0x05, resp & 0x1F, "block2 data response ACCEPTED");
+
+    /* Block 3: token clocked immediately (busy 0x00 still queued) */
+    sdcard_spi_xfer(&sd, 0xFC);
+    for (int i = 0; i < 512; i++) sdcard_spi_xfer(&sd, 0x22);
+    sdcard_spi_xfer(&sd, 0xFF);
+    sdcard_spi_xfer(&sd, 0xFF);
+    resp = sdcard_spi_xfer(&sd, 0xFF);
+    ASSERT_EQ(0x05, resp & 0x1F, "block3 data response ACCEPTED");
+
+    /* Stop token likewise sent without a busy poll, then deselect */
+    sdcard_spi_xfer(&sd, 0xFD);
+    sdcard_spi_cs(&sd, 0);
+    sdcard_spi_cs(&sd, 1);
+    ASSERT_EQ(SD_STATE_READY, sd.state, "READY after stop + CS toggle");
+
+    for (int i = 0; i < 512; i++) {
+        ASSERT_EQ(0x11, sd.data[1024 + i], "CMD25 block2 byte");
+        ASSERT_EQ(0x22, sd.data[1536 + i], "CMD25 block3 byte (token not eaten)");
+    }
+    sdcard_cleanup(&sd);
+    PASS();
+}
+
+/* CS deassert mid-CMD24-data must abort the partial write (real cards
+ * abandon it on deselect): target block unchanged, card back to READY,
+ * and a fresh CMD24 afterwards writes cleanly instead of the stale
+ * RECEIVING state eating the new command frame as data. */
+TEST(test_sdcard_cs_abort_mid_cmd24) {
+    sdcard_t sd;
+    sdcard_init(&sd, "/tmp/picoemu_test_sd.img", 1024 * 1024);
+    sd.cs_active = 1;
+    sd.initialized = 1;
+    sd.state = SD_STATE_READY;
+    memset(&sd.data[512], 0xAB, 512);
+
+    static const uint8_t f24[6] = {0x58, 0x00, 0x00, 0x00, 0x01, 0x01};
+    uint8_t r1 = sd_send_cmd(&sd, f24);
+    ASSERT_EQ(0x00, r1, "CMD24 R1 should be 0x00");
+    ASSERT_EQ(1, sd_murm_wait_ready(&sd), "wait_ready before token");
+    sdcard_spi_xfer(&sd, 0xFE);
+    for (int i = 0; i < 100; i++) sdcard_spi_xfer(&sd, 0xCD);
+
+    /* Host abandons the write: CS toggle mid-block */
+    sdcard_spi_cs(&sd, 0);
+    sdcard_spi_cs(&sd, 1);
+    ASSERT_EQ(SD_STATE_READY, sd.state, "CS toggle aborts RECEIVING to READY");
+    ASSERT_EQ(0, sd.wr_pos, "CS toggle resets partial write position");
+    for (int i = 0; i < 512; i++)
+        ASSERT_EQ(0xAB, sd.data[512 + i], "aborted partial write left block unchanged");
+
+    /* Fresh CMD24 to the same block must work */
+    r1 = sd_send_cmd(&sd, f24);
+    ASSERT_EQ(0x00, r1, "second CMD24 R1 should be 0x00");
+    ASSERT_EQ(1, sd_murm_wait_ready(&sd), "wait_ready before token (2nd)");
+    sdcard_spi_xfer(&sd, 0xFE);
+    for (int i = 0; i < 512; i++) sdcard_spi_xfer(&sd, 0x77);
+    sdcard_spi_xfer(&sd, 0xFF);
+    sdcard_spi_xfer(&sd, 0xFF);
+    uint8_t resp = sdcard_spi_xfer(&sd, 0xFF);
+    ASSERT_EQ(0x05, resp & 0x1F, "second CMD24 ACCEPTED");
+    ASSERT_EQ(0x77, sd.data[512], "second CMD24 first byte");
+    ASSERT_EQ(0x77, sd.data[512 + 511], "second CMD24 last byte");
+
+    sdcard_cleanup(&sd);
+    PASS();
+}
+
 /* ========================================================================
  * eMMC Tests
  * ======================================================================== */
@@ -28664,6 +28803,9 @@ int main(void) {
     RUN_TEST(test_sdcard_acmd41_initializes);
     RUN_TEST(test_sdcard_cmd17_read_block);
     RUN_TEST(test_sdcard_cmd24_write_block);
+    RUN_TEST(test_sdcard_cmd25_murmulator_pattern);
+    RUN_TEST(test_sdcard_cmd25_token_without_busy_poll);
+    RUN_TEST(test_sdcard_cs_abort_mid_cmd24);
     END_CATEGORY("SD Card SPI");
 
     BEGIN_CATEGORY("eMMC SPI");
