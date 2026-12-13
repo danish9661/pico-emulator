@@ -704,10 +704,15 @@ modes: `-net-live` (W5500), `-net-live6300` (W6300).
 - **Zephyr (CircuitPython-on-Zephyr Pico 2)**: boots through kernel
   and flash init (FAT format at flash 0x100000) and idles in its stdio
   poll loop — the SysTick announce stall is fixed (CVR-write reloads
-  silently per ARM spec; RP2350 ROM `FD` devinfo entry added). Banner/
-  REPL still outstanding: the Zephyr CP console is RP2350 DWC2 USB,
-  and no DWC2 device model exists yet (the modeled USB controller is
-  the RP2040-style USBCTRL).
+  silently per ARM spec; RP2350 ROM `FD` devinfo entry added). Banner
+  and USB-CDC REPL now work (`circuitpy_repl_test.py` PASS: banner,
+  `1+1 -> 2`, marker over CDC). Correction to the earlier DWC2
+  hypothesis: traced firmware (Zephyr `udc_rpi_pico`) drives the
+  RP2040-style USBCTRL/DPRAM at 0x50110000, not a DWC2 core — the
+  missing piece was the VBUS path: `USB_PWR` VBUS override now
+  presents `SIE_STATUS.VBUS_DETECTED` and `INTR.VBUS_DETECT` mirrors
+  it (RP2350 mode only), letting Zephyr set the DP pullup and
+  enumerate. No DWC2 register model was needed.
 - **SliderMC (FreeRTOS dual-core)**: banked MSP/PSP exception handling
   is modeled (the original callee-clobber crash is fixed). RP2350 NVIC
   priorities now use the correct 4-bit mask (0xF0; RP2040 keeps 0xC0),

@@ -4348,6 +4348,69 @@ TEST(test_usb_ep0_status_stage_after_reset_ack) {
     PASS();
 }
 
+/* RP2350 (Zephyr udc_rpi_pico) VBUS path: the firmware does NOT set the
+ * DP pullup until it sees SIE_STATUS.VBUS_DETECTED, either sampled at
+ * init after forcing VBUS via USB_PWR override (pcfg==NULL boards) or
+ * via the VBUS_DETECT interrupt (pcfg boards). These behaviours are
+ * gated to RP2350 mode; RP2040/TinyUSB must be unaffected. */
+TEST(test_usb_rp2350_pwr_override_presents_vbus) {
+    int saved_mode = membus_rp2350_mode;
+    membus_rp2350_mode = 1;
+    usb_init();
+    usb_write32(USBCTRL_REGS_BASE + USB_USB_PWR,
+                USB_PWR_VBUS_DETECT | USB_PWR_VBUS_DETECT_OVERRIDE_EN);
+    ASSERT_TRUE(usb_state.sie_status & USB_SIE_VBUS_DETECTED,
+                "PWR override presents VBUS_DETECTED before MAIN_CTRL EN");
+    ASSERT_TRUE(usb_read32(USBCTRL_REGS_BASE + USB_SIE_STATUS) & USB_SIE_VBUS_DETECTED,
+                "SIE_STATUS read shows VBUS_DETECTED");
+    ASSERT_TRUE(usb_read32(USBCTRL_REGS_BASE + USB_INTR) & USB_INTR_VBUS_DETECT,
+                "INTR VBUS_DETECT mirrors SIE_STATUS.VBUS_DETECTED");
+    membus_rp2350_mode = saved_mode;
+    PASS();
+}
+
+TEST(test_usb_rp2350_vbus_irq_then_pullup_enumerates) {
+    int saved_mode = membus_rp2350_mode;
+    membus_rp2350_mode = 1;
+    usb_init();
+    usb_write32(USBCTRL_REGS_BASE + USB_INTE, USB_INTR_VBUS_DETECT);
+    usb_write32(USBCTRL_REGS_BASE + USB_MAIN_CTRL, USB_MAIN_CTRL_EN);
+    usb_step(); /* first enable: VBUS_DETECTED + WAIT_PULLUP */
+    ASSERT_EQ(USB_ENUM_WAIT_PULLUP, (int)usb_state.enum_state, "waiting for pullup");
+    ASSERT_TRUE(usb_read32(USBCTRL_REGS_BASE + USB_INTS) & USB_INTR_VBUS_DETECT,
+                "VBUS_DETECT pending in INTS while VBUS_DETECTED set");
+    /* Guest handler: W1C-clear SIE_STATUS.VBUS_DETECTED, drop the level. */
+    usb_write32(USBCTRL_REGS_BASE + USB_SIE_STATUS, USB_SIE_VBUS_DETECTED);
+    ASSERT_EQ(0, usb_read32(USBCTRL_REGS_BASE + USB_INTS) & USB_INTR_VBUS_DETECT,
+              "VBUS_DETECT drops after guest W1C");
+    /* Guest sets DP pullup via the SET alias, as Zephyr does. */
+    usb_write32(USBCTRL_REGS_BASE + 0x2000 + USB_SIE_CTRL, USB_SIE_CTRL_PULLUP_EN);
+    ASSERT_TRUE(usb_state.sie_ctrl & USB_SIE_CTRL_PULLUP_EN, "pullup latched via SET alias");
+    {
+        int guard = 0;
+        while (usb_state.enum_state == USB_ENUM_WAIT_PULLUP && guard++ < 10000)
+            usb_step();
+    }
+    ASSERT_TRUE(usb_state.enum_state != USB_ENUM_WAIT_PULLUP,
+                "enumeration leaves WAIT_PULLUP after pullup");
+    membus_rp2350_mode = saved_mode;
+    PASS();
+}
+
+TEST(test_usb_rp2040_pwr_override_no_vbus) {
+    int saved_mode = membus_rp2350_mode;
+    membus_rp2350_mode = 0;
+    usb_init();
+    usb_write32(USBCTRL_REGS_BASE + USB_USB_PWR,
+                USB_PWR_VBUS_DETECT | USB_PWR_VBUS_DETECT_OVERRIDE_EN);
+    ASSERT_EQ(0, usb_state.sie_status & USB_SIE_VBUS_DETECTED,
+              "RP2040 mode: PWR override does not present VBUS (gated)");
+    ASSERT_EQ(0, usb_read32(USBCTRL_REGS_BASE + USB_INTR) & USB_INTR_VBUS_DETECT,
+              "RP2040 mode: no VBUS_DETECT intr bit");
+    membus_rp2350_mode = saved_mode;
+    PASS();
+}
+
 /* ========================================================================
  * Flash ROM Function Tests
  * ======================================================================== */
@@ -27810,6 +27873,9 @@ int main(void) {
     RUN_TEST(test_usb_cdc_rx_push_requires_ready_console);
     RUN_TEST(test_usb_multipacket_in_keeps_per_packet_len);
     RUN_TEST(test_usb_ep0_status_stage_after_reset_ack);
+    RUN_TEST(test_usb_rp2350_pwr_override_presents_vbus);
+    RUN_TEST(test_usb_rp2350_vbus_irq_then_pullup_enumerates);
+    RUN_TEST(test_usb_rp2040_pwr_override_no_vbus);
     END_CATEGORY("USB Controller");
 
     BEGIN_CATEGORY("Flash ROM Functions");
