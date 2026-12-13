@@ -44,6 +44,9 @@
 /* ROM data table codes */
 #define ROM_DATA_SOFT_FLOAT  ROM_TABLE_CODE('S', 'F')
 #define ROM_DATA_SOFT_DOUBLE ROM_TABLE_CODE('S', 'D')
+/* 'FD': pointer to the FLASH_DEVINFO16 runtime word (CS0/CS1 sizes);
+ * rom_data_lookup returns a ROM address holding a pointer to it. */
+#define ROM_DATA_FLASH_DEVINFO16_PTR ROM_TABLE_CODE('F', 'D')
 
 /* ROM float/double function stub address ranges.
  * Silicon soft_float/soft_double tables hold 32-bit routine addresses

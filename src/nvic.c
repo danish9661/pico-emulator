@@ -115,12 +115,14 @@ void systick_reset(void) {
 /* Tick SysTick timer - called once per CPU step for active core.
  * O(1) arithmetic: handles multi-cycle steps without looping.
  *
- * The original per-cycle loop behavior:
- *   1. if cvr > 0: cvr--
- *   2. if cvr == 0: set COUNTFLAG, reload, pend interrupt
+ * Per-cycle behavior:
+ *   1. if cvr > 0: cvr--; a decrement 1->0 sets COUNTFLAG and pends
+ *   2. if cvr == 0 at tick entry (guest CVR write / just enabled):
+ *      reload from RVR on this cycle, silently (no COUNTFLAG/pending;
+ *      the LOAD==0 fire-once concession below is the only exception)
  *
- * This means a cycle that decrements cvr to 0 ALSO fires the event
- * in the same cycle, and the reload value is what the next cycle sees.
+ * A cycle that decrements cvr to 0 ALSO fires the event in the same
+ * cycle, and the reload value is what the next cycle sees.
  */
 void systick_tick(uint32_t cycles) {
     systick_state_t *st = systick_cur();
@@ -131,7 +133,7 @@ void systick_tick(uint32_t cycles) {
 
     while (remaining > 0) {
         if (st->cvr == 0) {
-            /* Counter already at zero from a previous tick — reload and fire.
+            /* Counter at zero from a guest CVR write / enable — reload.
              * This consumes one cycle (the cycle that "sees" zero and reloads).
              * With reload==0, real silicon does not re-fire every cycle
              * (Arduino enables CSR before programming RVR); fire once until
@@ -149,11 +151,16 @@ void systick_tick(uint32_t cycles) {
                 }
                 return;
             }
-            st->csr |= (1u << 16); /* COUNTFLAG */
-            if (st->csr & 2) {
-                st->pending = 1;
-                corepool_wake_cores();
-            }
+            /* Silent reload, no COUNTFLAG/pending: cvr==0 at tick entry
+             * means a guest CVR write (any write zeroes CVR and clears
+             * COUNTFLAG) or a just-enabled timer, not a 1->0 wrap (that
+             * path fires below). ARM: a CVR write "does not trigger the
+             * SysTick exception logic"; the counter reloads from RVR on
+             * the next clock with no COUNTFLAG transition. Firing here
+             * made Zephyr's tickless reprogram (LOAD=0xFFFFFE, VAL=0)
+             * look like a full-period wrap: its elapsed() added
+             * last_load (~16.7M cycles) on every set_timeout, announce
+             * advanced ~1118 ticks, and the loop never settled. */
             remaining--;
             continue;
         }

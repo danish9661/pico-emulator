@@ -567,8 +567,8 @@ int rom_intercept(uint32_t pc) {
         }
     }
 
-    /* RP2350 get_sys_info ('GS') stub at 0x07C8 (new) / 0x0750 (legacy) */
-    if (membus_rp2350_mode && (pc == 0x07C8 || pc == 0x0750)) {
+    /* RP2350 get_sys_info ('GS') stub at 0x07D8 (new) / 0x0750 (legacy) */
+    if (membus_rp2350_mode && (pc == 0x07D8 || pc == 0x07C8 || pc == 0x0750)) {
         /* r0 = out_addr, r1 = out_words, r2 = flags.
          * Honor the flag mask like silicon: only the requested groups
          * are written (word 0 echoes the request flags). The old stub
@@ -617,8 +617,8 @@ int rom_intercept(uint32_t pc) {
         return 1;
     }
 
-    /* RP2350 reboot ('RB') stub at 0x07CA (new) / 0x0752 (legacy) */
-    if (membus_rp2350_mode && (pc == 0x07CA || pc == 0x0752)) {
+    /* RP2350 reboot ('RB') stub at 0x07DA (new) / 0x0752 (legacy) */
+    if (membus_rp2350_mode && (pc == 0x07DA || pc == 0x07CA || pc == 0x0752)) {
         /* Reboot not implemented; trigger semihosting exit */
         semihost_exit_requested = 1;
         semihost_exit_code = 0;
@@ -711,18 +711,31 @@ void rom_patch_rp2350_arm(void) {
     RP2350_ADD_FUNC(t, ROM_FUNC_FLASH_RANGE_PROGRAM,    0x03BD); t += 8;
     RP2350_ADD_FUNC(t, ROM_FUNC_FLASH_FLUSH_CACHE,      0x03C1); t += 8;
     RP2350_ADD_FUNC(t, ROM_FUNC_FLASH_ENTER_CMD_XIP,    0x03C5); t += 8;
-    RP2350_ADD_FUNC(t, 0x5347 /* GS */, 0x07C9); t += 8;
-    RP2350_ADD_FUNC(t, 0x5242 /* RB */, 0x07CB); t += 8;
-    RP2350_ADD_FUNC(t, ROM_FUNC_BOOTROM_STATE_RESET /* SR */, 0x07CD); t += 8;
+    RP2350_ADD_FUNC(t, 0x5347 /* GS */, 0x07D9); t += 8;
+    RP2350_ADD_FUNC(t, 0x5242 /* RB */, 0x07DB); t += 8;
+    RP2350_ADD_FUNC(t, ROM_FUNC_BOOTROM_STATE_RESET /* SR */, 0x07DD); t += 8;
+    /* 'FD' FLASH_DEVINFO16 data (pico-sdk flash_devinfo_ptr()): lookup
+     * returns the address of a ROM pointer literal, which points at the
+     * devinfo16 word. Missing here made Zephyr's flash driver assert()
+     * (abort -> SVC #2 kernel oops -> CPU halt) on first flash access. */
+    RP2350_ADD_FUNC(t, ROM_DATA_FLASH_DEVINFO16_PTR, 0x0724); t += 8;
     /* End marker */
     rom_write16(t,     0x0000); rom_write16(t+2, 0x0000);
     rom_write16(t+4,   0x0000); rom_write16(t+6, 0x0000);
     #undef RP2350_ADD_FUNC
 
-    /* Place stub functions outside table range (C8: was 0x0750/0x0752 inside table) */
-    rom_write16(0x07C8, 0x4770);  /* bx lr - get_sys_info */
-    rom_write16(0x07CA, 0x4770);  /* bx lr - reboot */
-    rom_write16(0x07CC, 0x4770);  /* bx lr - bootrom_state_reset (no-op: no secure state) */
+    /* FLASH_DEVINFO16 pointer literal (0x0724) -> word (0x0728):
+     * CS0 size code 0xA (4MB, bits 11:8), CS1 NONE (bits 15:12),
+     * D8H erase supported (bit 7) — mirrors rv_rom_flash_devinfo_word()
+     * for RP2350_FLASH_DEFAULT (4MB) in the RISC-V bootrom. */
+    rom_write16(0x0724, 0x0728); rom_write16(0x0726, 0x0000);
+    rom_write16(0x0728, 0x0A80);
+
+    /* Place stub functions outside table range (D8: was 0x0750/0x0752
+     * inside table, then 0x07C8..7CC until the 'FD' entry needed its slot) */
+    rom_write16(0x07D8, 0x4770);  /* bx lr - get_sys_info */
+    rom_write16(0x07DA, 0x4770);  /* bx lr - reboot */
+    rom_write16(0x07DC, 0x4770);  /* bx lr - bootrom_state_reset (no-op: no secure state) */
 }
 
 /* Read from ROM */

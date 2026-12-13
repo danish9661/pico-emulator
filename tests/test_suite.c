@@ -911,6 +911,55 @@ TEST(test_systick_zero_reload_fires_once) {
     PASS();
 }
 
+TEST(test_systick_val_write_reload_no_fire) {
+    /* Zephyr tickless reprogram: LOAD=MAX, VAL=0 mid-count. The CVR write
+     * zeroes CVR + clears COUNTFLAG; the next clock reloads from LOAD
+     * silently (ARM: CVR write does not trigger exception logic). Firing
+     * here made Zephyr elapsed() add a full MAX period per set_timeout
+     * and loop announce forever (no banner/REPL). */
+    reset_cpu();
+    nvic_write_register(SYST_RVR, 14999);
+    nvic_write_register(SYST_CVR, 0);
+    nvic_write_register(SYST_CSR, 0x07);
+    systick_tick(600);
+    ASSERT_TRUE(nvic_read_register(SYST_CVR) > 0 && nvic_read_register(SYST_CVR) < 14999,
+                "mid-count before reprogram");
+    nvic_write_register(SYST_RVR, 0x00FFFFFE);
+    nvic_write_register(SYST_CVR, 0);
+    ASSERT_TRUE((nvic_read_register(SYST_CSR) & (1u << 16)) == 0,
+                "CVR write clears COUNTFLAG");
+    ASSERT_EQ(0, systick_states[0].pending, "no pending at reprogram");
+    systick_tick(1);  /* the silent reload cycle */
+    ASSERT_EQ(0x00FFFFFE, nvic_read_register(SYST_CVR), "reloaded from new LOAD");
+    ASSERT_TRUE((nvic_read_register(SYST_CSR) & (1u << 16)) == 0,
+                "silent reload sets no COUNTFLAG");
+    ASSERT_EQ(0, systick_states[0].pending, "silent reload does not pend");
+    systick_tick(721);
+    ASSERT_EQ(0x00FFFFFE - 721, nvic_read_register(SYST_CVR), "counts down from LOAD");
+    ASSERT_EQ(0, systick_states[0].pending, "still no spurious SysTick exception");
+    PASS();
+}
+
+TEST(test_systick_wrap_sets_countflag) {
+    /* A genuine 1->0 decrement still sets COUNTFLAG and pends. */
+    reset_cpu();
+    nvic_write_register(SYST_RVR, 100);
+    nvic_write_register(SYST_CVR, 0);
+    nvic_write_register(SYST_CSR, 0x07);
+    systick_tick(1);  /* silent reload to 100 */
+    ASSERT_EQ(100, nvic_read_register(SYST_CVR), "loaded 100");
+    ASSERT_EQ(0, systick_states[0].pending, "load does not pend");
+    systick_tick(99);
+    ASSERT_EQ(1, nvic_read_register(SYST_CVR), "at 1 before wrap");
+    ASSERT_TRUE((nvic_read_register(SYST_CSR) & (1u << 16)) == 0, "no COUNTFLAG before wrap");
+    systick_tick(1);  /* 1->0 wrap */
+    ASSERT_TRUE(systick_states[0].pending, "wrap pends SysTick");
+    ASSERT_TRUE((nvic_read_register(SYST_CSR) & (1u << 16)) != 0, "wrap sets COUNTFLAG");
+    /* CSR read above cleared COUNTFLAG */
+    ASSERT_TRUE((nvic_read_register(SYST_CSR) & (1u << 16)) == 0, "COUNTFLAG cleared on CSR read");
+    PASS();
+}
+
 TEST(test_systick_calib_tenms) {
     reset_cpu();
     uint32_t calib = nvic_read_register(SYST_CALIB);
@@ -3920,7 +3969,7 @@ TEST(test_rom_rp2350_sr_lookup) {
         cpu_step();
         if (cpu.r[15] >= FLASH_BASE) break;
     }
-    ASSERT_EQ(0x07CD, cpu.r[0], "SR lookup returns bootrom_state_reset stub");
+    ASSERT_EQ(0x07DD, cpu.r[0], "SR lookup returns bootrom_state_reset stub");
     ASSERT_EQ(FLASH_BASE + 0x100, cpu.r[15], "Lookup returns to caller");
     /* GS must still resolve (table walk did not regress) */
     reset_cpu();
@@ -3932,7 +3981,33 @@ TEST(test_rom_rp2350_sr_lookup) {
         cpu_step();
         if (cpu.r[15] >= FLASH_BASE) break;
     }
-    ASSERT_EQ(0x07C9, cpu.r[0], "GS lookup still returns get_sys_info stub");
+    ASSERT_EQ(0x07D9, cpu.r[0], "GS lookup still returns get_sys_info stub");
+    PASS();
+}
+
+TEST(test_rom_rp2350_fd_devinfo_lookup) {
+    /* pico-sdk flash_devinfo_ptr(): rom_data_lookup('FD', RT_FLAG_DATA)
+     * must return the ROM pointer literal for FLASH_DEVINFO16 (it
+     * assert()s on NULL — Zephyr aborted at first flash access when
+     * 'FD' was missing from the RP2350 table). Dereferencing the
+     * literal gives the devinfo word: CS0 size 4MB, CS1 none. */
+    reset_cpu();
+    rom_patch_rp2350_arm();
+    cpu.r[0] = ROM_DATA_FLASH_DEVINFO16_PTR;   /* 'FD' */
+    cpu.r[1] = 0x40;                           /* RT_FLAG_DATA */
+    cpu.r[14] = FLASH_BASE + 0x100;
+    cpu.r[15] = 0x0700;
+    for (int i = 0; i < 200 && !cpu_is_halted(); i++) {
+        cpu_step();
+        if (cpu.r[15] >= FLASH_BASE) break;
+    }
+    ASSERT_EQ(0x0724, cpu.r[0], "FD lookup returns devinfo pointer literal");
+    ASSERT_TRUE(cpu.r[0] != 0, "FD lookup does not return NULL (no assert/abort)");
+    uint32_t devinfo_addr = mem_read32(cpu.r[0]);
+    ASSERT_EQ(0x0728, devinfo_addr, "devinfo16 word address");
+    uint16_t devinfo = mem_read16(devinfo_addr);
+    ASSERT_EQ(0xA, (devinfo >> 8) & 0xF, "CS0 size code 4MB");
+    ASSERT_EQ(0x0, (devinfo >> 12) & 0xF, "CS1 size NONE");
     PASS();
 }
 
@@ -27365,6 +27440,8 @@ int main(void) {
     RUN_TEST(test_systick_countdown);
     RUN_TEST(test_systick_disabled_no_count);
     RUN_TEST(test_systick_zero_reload_fires_once);
+    RUN_TEST(test_systick_val_write_reload_no_fire);
+    RUN_TEST(test_systick_wrap_sets_countflag);
     RUN_TEST(test_systick_calib_tenms);
     END_CATEGORY("SysTick Timer");
 
@@ -27557,6 +27634,7 @@ int main(void) {
     RUN_TEST(test_rom_lookup_fn);
     RUN_TEST(test_rom_lookup_not_found);
     RUN_TEST(test_rom_rp2350_sr_lookup);
+    RUN_TEST(test_rom_rp2350_fd_devinfo_lookup);
     RUN_TEST(test_rom_popcount);
     RUN_TEST(test_rom_clz);
     RUN_TEST(test_rom_ctz);
