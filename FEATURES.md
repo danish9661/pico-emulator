@@ -735,9 +735,10 @@ modes: `-net-live` (W5500), `-net-live6300` (W6300).
   earlier ctrl=3 stall does not reproduce on current main), but the
   app then idles (both cores in FreeRTOS idle/WFE) with no CDC
   traffic, so the `# MC V1` banner is not yet reachable.
-- **RAM-only UF2 images are rejected**: the loader targets flash only
-  (SRAM-target UF2s such as pico2-debug fail the load bounds check);
-  the bootrom's SRAM-image path is not modeled.
+- **XIP-SRAM window UF2 blocks are rejected**: canonical SRAM-target
+  UF2s load and boot (pico2-debug included); blocks targeting the
+  XIP-SRAM windows (0x15000000 RP2040 / 0x13FFC000 RP2350, e.g.
+  pico-debug-maxram) are still rejected by the loader.
 
 ## Performance baselines (measured 2026-12-12/13, host node, engine wasm only)
 
