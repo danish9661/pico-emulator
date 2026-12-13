@@ -295,6 +295,12 @@ typedef struct {
     uint32_t sp_psp;
     uint32_t basepri;
 
+    /* WFE event register (ARMv6-M/7-M): set by SEV on every core;
+     * consumed by the next WFE on that core (WFE then returns without
+     * sleeping). Appended after basepri to preserve savestate offsets
+     * of the fields above. */
+    int wfe_event;
+
 } cpu_state_dual_t;
 
 extern cpu_state_dual_t cores[NUM_CORES];

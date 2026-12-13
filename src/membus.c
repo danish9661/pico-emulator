@@ -1457,6 +1457,9 @@ static void sio_write32(uint32_t offset, uint32_t val) {
         sio_fifo_sticky[core_id] &= ~(val & (SIO_FIFO_ST_ROE | SIO_FIFO_ST_WOF));
         break;
     case SIO_FIFO_WR_OFFSET:
+        { static int ftr = -1; static int fcnt = 0;
+          if (ftr < 0) ftr = getenv("PICOEMU_SIO_TRACE") ? 1 : 0;
+          if (ftr && fcnt < 300) { fcnt++; fprintf(stderr, "[SIO-FIFO] WR core%d val=%08x\n", core_id, val); } }
         if (other_core == CORE1 && sio_core1_bootrom_handle_fifo_write(val)) {
             break;
         }
@@ -1548,6 +1551,9 @@ static uint32_t sio_read32(uint32_t offset) {
         sio_bootrom_poll();
         return sio_fifo_status(core_id);
     case SIO_FIFO_RD_OFFSET:
+        { static int ftr2 = -1; static int fcnt2 = 0;
+          if (ftr2 < 0) ftr2 = getenv("PICOEMU_SIO_TRACE") ? 1 : 0;
+          if (ftr2 && fcnt2 < 300) { fcnt2++; fprintf(stderr, "[SIO-FIFO] RD core%d peek=%08x cnt=%u\n", core_id, fifo[core_id].count ? fifo[core_id].messages[fifo[core_id].read_ptr] : 0u, fifo[core_id].count); } }
         if (!fifo_try_pop(core_id, &val)) {
             /* RX empty: read ignored, sticky ROE + this core's FIFO IRQ */
             sio_fifo_sticky[core_id] |= SIO_FIFO_ST_ROE;

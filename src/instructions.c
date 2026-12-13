@@ -1056,18 +1056,37 @@ void instr_wfi(uint16_t instr) {
 
 void instr_wfe(uint16_t instr) {
     (void)instr;
-    /* WFE: sleep until event (treated same as WFI for now) */
+    /* WFE: sleep until event, unless this core's event register was
+     * already set by an earlier SEV — on real HW the register latches
+     * the event and the next WFE returns immediately (consuming it).
+     * Without the latch, a SEV issued in the window between the
+     * guest's condition check (e.g. SIO FIFO_ST) and its WFE is lost
+     * forever: the peer sleeps in WFE while the SEV sender blocks on
+     * the FIFO response — the exact shape of pico-sdk multicore
+     * launch/lockout FIFO handshakes (push + SEV, peer WFE-polls
+     * FIFO_ST). Architectural ARM semantics, modeled unconditionally. */
     int c = get_active_core();
     if (c < NUM_CORES) {
+        if (cores[c].wfe_event) {
+            cores[c].wfe_event = 0;
+            return;
+        }
         cores[c].is_wfi = 1;
     }
 }
 
 void instr_sev(uint16_t instr) {
     (void)instr;
-    /* SEV: wake all cores from WFE */
+    /* SEV: set every core's event register; cores currently asleep in
+     * WFE wake (the wake consumes their event), cores still running
+     * latch it for their next WFE. */
     for (int i = 0; i < NUM_CORES; i++) {
-        cores[i].is_wfi = 0;
+        if (cores[i].is_wfi) {
+            cores[i].is_wfi = 0;
+            cores[i].wfe_event = 0;
+        } else {
+            cores[i].wfe_event = 1;
+        }
     }
 }
 

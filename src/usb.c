@@ -486,9 +486,23 @@ static void usb_enum_step(void) {
     case USB_ENUM_SET_CONFIG:
         if (usb_state.ctrl_state == USB_CTRL_DONE) {
             usb_state.ctrl_state = USB_CTRL_IDLE;
-            /* SET_INTERFACE: select CDC data alt-setting (like real host after config) */
-            usb_send_setup(0x01, 0x0B, 0, usb_state.cdc_iface, 0);
-            usb_state.enum_state = USB_ENUM_SET_INTERFACE;
+            /* SET_INTERFACE alt 0 is only meaningful for the CDC data
+             * interface (the CDC-oriented template this host model was
+             * built around). A real host does not send it to
+             * single-alt-setting HID/vendor devices, and GP2040-CE's
+             * TinyUSB (vendor/XInput personality, one FF interface)
+             * stalls EP0 on it — the guest reads the SETUP, never arms
+             * the status-IN ZLP, and enumeration wedged at WAIT_STATUS_IN
+             * forever. Skip straight to the class tail when no CDC
+             * interface is present. */
+            if (usbhost_has_class(0x02) || usbhost_has_class(0x0A)) {
+                /* SET_INTERFACE: select CDC data alt-setting (like real host after config) */
+                usb_send_setup(0x01, 0x0B, 0, usb_state.cdc_iface, 0);
+                usb_state.enum_state = USB_ENUM_SET_INTERFACE;
+            } else {
+                (void)usbhost_post_config_setup();
+                usb_state.enum_state = USB_ENUM_ACTIVE;
+            }
         }
         break;
 
@@ -967,6 +981,9 @@ uint32_t usb_read32(uint32_t addr) {
         uint32_t off = base - USBCTRL_DPRAM_BASE;
         uint32_t val;
         memcpy(&val, &usb_state.dpram[off], 4);
+        if (off < 0x100) { static int dtr = -1; static int dcnt = 0;
+          if (dtr < 0) dtr = getenv("PICOEMU_USB_TRACE") ? 1 : 0;
+          if (dtr && dcnt < 800) { dcnt++; fprintf(stderr, "[USB-DPRAM-R] off=%03x val=%08x (enum=%d ctrl=%d)\n", off, val, (int)usb_state.enum_state, (int)usb_state.ctrl_state); } }
         return val;
     }
 
@@ -978,10 +995,16 @@ uint32_t usb_read32(uint32_t addr) {
     case USB_MAIN_CTRL:
         return usb_state.main_ctrl;
     case USB_SOF_RD:
+        { static int str_ = -1; static int scnt = 0;
+          if (str_ < 0) str_ = getenv("PICOEMU_USB_TRACE") ? 1 : 0;
+          if (str_ && scnt < 200) { scnt++; fprintf(stderr, "[USB-REGR] SOF_RD <= %08x (enum=%d ctrl=%d)\n", 0u, (int)usb_state.enum_state, (int)usb_state.ctrl_state); } }
         return 0;
     case USB_SIE_CTRL:
         return usb_state.sie_ctrl;
     case USB_SIE_STATUS:
+        { static int str2 = -1; static int scnt2 = 0;
+          if (str2 < 0) str2 = getenv("PICOEMU_USB_TRACE") ? 1 : 0;
+          if (str2 && scnt2 < 400) { scnt2++; fprintf(stderr, "[USB-REGR] SIE_STATUS <= %08x (enum=%d ctrl=%d)\n", usb_state.sie_status, (int)usb_state.enum_state, (int)usb_state.ctrl_state); } }
         return usb_state.sie_status;
     case USB_INT_EP_CTRL:
         return usb_state.int_ep_ctrl;
