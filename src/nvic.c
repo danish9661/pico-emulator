@@ -982,7 +982,7 @@ uint32_t tt_answer(uint32_t addr, int alt) {
         return (1u << 22); /* S */
     }
     int attr = sau_attr(addr);
-    int is_priv = alt ? 0 : ((cpu.control & 2) == 0);
+    int is_priv = alt ? 0 : ((cpu.control & 1) == 0); /* CONTROL bit0 = nPRIV (bit1 = SPSEL) */
     uint32_t ans = 0;
     if (attr == 0) ans |= (1u << 22);       /* S: Secure */
     else ans |= (1u << 21);                 /* M: Non-secure (or NSC) */

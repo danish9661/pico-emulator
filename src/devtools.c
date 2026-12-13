@@ -3318,11 +3318,11 @@ uint32_t accessctrl_read32(uint32_t offset) {
     return ac_regs[(offset >> 2) & 0x3F];
 }
 
-/* Privilege follows the emulator's CONTROL convention (bit 1 = nPRIV,
- * as in tt_answer); handler mode is always privileged. */
+/* Privilege: CONTROL bit0 = nPRIV (ARM spec; bit1 is SPSEL, as in
+ * tt_answer); handler mode is always privileged. */
 static int ac_privileged(void) {
     if (cpu.current_irq != 0xFFFFFFFF) return 1;
-    return !(cpu.control & 2);
+    return !(cpu.control & 1);
 }
 
 void accessctrl_write32(uint32_t offset, uint32_t val) {

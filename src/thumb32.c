@@ -200,7 +200,18 @@ static void t32_dp_exec(int op, int S, int Rn, int Rd, uint32_t imm32, int shift
         break;
     }
     if (wr && Rd < 16) {
-        if (Rd == 15) { cpu.r[15] = res & ~1u; pc_updated = 1; }
+        if (Rd == 15) {
+            /* MOV/MVN to PC with an EXC_RETURN value is an
+             * exception return (same check as BX/POP/16-bit MOV). */
+            if ((op == 0x2 || op == 0x3) &&
+                (res & 0xFFFFFFF0u) == 0xFFFFFFF0u) {
+                extern void cpu_exception_return(uint32_t lr_value);
+                cpu_exception_return(res);
+                pc_updated = 1;
+                return;
+            }
+            cpu.r[15] = res & ~1u; pc_updated = 1;
+        }
         else           { cpu.r[Rd] = res; }
     }
 }

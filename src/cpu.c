@@ -1703,6 +1703,8 @@ void cpu_init(void) {
     cpu.current_irq = 0xFFFFFFFF;
     cpu.primask = 0;
     cpu.control = 0;
+    cpu.sp_msp = 0;
+    cpu.sp_psp = 0;
     cpu.is_nonsecure = 0; /* TrustZone: reset enters Secure state */
     cpu.it_base = 0;
     cpu.it_mask = 0;
@@ -1775,6 +1777,8 @@ void cpu_reset_from_flash(void) {
     }
 
     cpu.r[13] = initial_sp;
+    cpu.sp_msp = initial_sp;
+    cpu.sp_psp = initial_sp; /* bootrom leaves PSP = initial SP */
     cpu.r[15] = reset_vector & ~1u;
     cpu.r[14] = 0xFFFFFFFF;
     cpu.xpsr = 0x01000000;
@@ -1897,6 +1901,44 @@ static inline int it_check_skip(uint32_t pc) {
  * return-to-thread. */
 static uint32_t exc_callee_saved[2][MAX_EXCEPTION_DEPTH][8];
 static uint32_t exc_callee_vec[2][MAX_EXCEPTION_DEPTH];
+/* EXC_RETURN value pushed on entry (per slot, survives tail-chaining:
+ * a tail-chained handler must receive the LR of the original entry,
+ * i.e. the stack/mode of the interrupted context, not 0xFFFFFFF9). */
+static uint32_t exc_return_lr[2][MAX_EXCEPTION_DEPTH];
+
+/* Banked MSP/PSP: r[13] is the active SP. Handler mode always uses
+ * MSP; Thread mode uses PSP iff CONTROL.SPSEL (bit1) is set. The
+ * inactive bank's value lives in cpu.sp_msp/cpu.sp_psp. CONTROL bit0
+ * is nPRIV (ARM spec; this emulator previously used bit1 for nPRIV,
+ * which is SPSEL — CONTROL=2 from a real RTOS means privileged+PSP). */
+int cpu_sp_active_is_psp(void) {
+    return cpu.current_irq == 0xFFFFFFFFu && (cpu.control & 2u) != 0;
+}
+uint32_t cpu_sp_msp_read(void) {
+    return cpu_sp_active_is_psp() ? cpu.sp_msp : cpu.r[13];
+}
+uint32_t cpu_sp_psp_read(void) {
+    return cpu_sp_active_is_psp() ? cpu.r[13] : cpu.sp_psp;
+}
+void cpu_sp_msp_write(uint32_t v) {
+    if (cpu_sp_active_is_psp()) cpu.sp_msp = v; else cpu.r[13] = v;
+}
+void cpu_sp_psp_write(uint32_t v) {
+    if (cpu_sp_active_is_psp()) cpu.r[13] = v; else cpu.sp_psp = v;
+}
+void cpu_sp_control_write(uint32_t v) {
+    uint32_t nv = v & 0x3u;
+    /* SPSEL switches the active stack in Thread mode only (in
+     * Handler mode the bit is stored but the MSP stays active; a
+     * later exception return to Thread overwrites SPSEL from
+     * EXC_RETURN[2] anyway). */
+    if (cpu.current_irq == 0xFFFFFFFFu &&
+        ((cpu.control & 2u) != 0) != ((nv & 2u) != 0)) {
+        if (nv & 2u) { cpu.sp_msp = cpu.r[13]; cpu.r[13] = cpu.sp_psp; }
+        else         { cpu.sp_psp = cpu.r[13]; cpu.r[13] = cpu.sp_msp; }
+    }
+    cpu.control = nv;
+}
 
 void cpu_exception_entry(uint32_t vector_num) {
     int ac = get_active_core();
@@ -1910,6 +1952,14 @@ void cpu_exception_entry(uint32_t vector_num) {
      * tz_raise_secure_fault); all other entries keep the interrupted
      * world. The vector fetch + stacking below run with the gates
      * bypassed in Secure state so they cannot themselves fault. */
+    /* Interrupted-context stack/mode, captured before current_irq
+     * is overwritten below: frame goes on PSP for Thread+SPSEL,
+     * MSP otherwise; EXC_RETURN encodes it (F1 handler/MSP,
+     * F9 thread/MSP, FD thread/PSP). */
+    int src_is_handler = (cpu.current_irq != 0xFFFFFFFFu);
+    int src_is_psp = (!src_is_handler && (cpu.control & 2u) != 0);
+    uint32_t exc_lr = src_is_handler ? 0xFFFFFFF1u
+                      : src_is_psp ? 0xFFFFFFFDu : 0xFFFFFFF9u;
     uint32_t tz_saved_ns = cpu.is_nonsecure;
     uint32_t tz_target_ns = tz_force_secure_entry ? 0 : tz_saved_ns;
     tz_force_secure_entry = 0;
@@ -1988,6 +2038,13 @@ void cpu_exception_entry(uint32_t vector_num) {
         nvic_bit_set(nvic_states[ac].iabr, vector_num - 16);
     }
 
+    /* src_is_psp/exc_lr were captured at function entry (before
+     * current_irq was overwritten). The frame lands on the stack
+     * active in the interrupted context, then the handler runs on
+     * MSP. Previously entry always pushed on the single SP and
+     * always returned F9, so an RTOS task on PSP got its frame on
+     * the wrong stack, MRS PSP read 0, and the PendSV context
+     * switch saved registers to 0xFFFFFFE0 (SliderMC crash). */
     uint32_t sp = cpu.r[13];
 
     /* Save old xPSR (with previous IPSR), then update IPSR for the new exception */
@@ -2001,10 +2058,18 @@ void cpu_exception_entry(uint32_t vector_num) {
     sp -= 4; mem_write32(sp, cpu.r[1]);
     sp -= 4; mem_write32(sp, cpu.r[0]);
 
-    cpu.r[13] = sp;
+    /* Switch to the handler stack (MSP): if the frame went onto
+     * PSP, PSP becomes inactive (banked) and r13 becomes MSP;
+     * otherwise MSP stays active at the frame. */
+    if (src_is_psp) {
+        cpu.sp_psp = sp;
+        cpu.r[13] = cpu.sp_msp;
+    } else {
+        cpu.r[13] = sp;
+    }
 
     if (cpu.debug_enabled) {
-        printf("[CPU] Context saved, SP now=0x%08X\n", sp);
+        printf("[CPU] Context saved, frame SP=0x%08X handler SP=0x%08X\n", sp, cpu.r[13]);
     }
 
     /* ================================================================
@@ -2066,7 +2131,7 @@ void cpu_exception_entry(uint32_t vector_num) {
     }
 
     cpu.r[15] = handler_addr & ~1u;
-    cpu.r[14] = 0xFFFFFFF9;
+    cpu.r[14] = exc_lr;
 
     /* Entry sequence done: apply the handler's world (see head note). */
     tz_bypass_depth--;
@@ -2090,6 +2155,7 @@ void cpu_exception_entry(uint32_t vector_num) {
             for (int i = 0; i < 8; i++)
                 exc_callee_saved[ac][slot][i] = cpu.r[4 + i];
             exc_callee_vec[ac][slot] = vector_num;
+            exc_return_lr[ac][slot] = exc_lr;
         }
     }
 
@@ -2173,36 +2239,65 @@ void cpu_exception_return(uint32_t lr_value) {
                 if (tail_vector >= 16 && (tail_vector - 16) < NUM_EXTERNAL_IRQS_M33)
                     nvic_bit_set(nvic_states[ac].iabr, tail_vector - 16);
 
-                /* Jump to the new handler */
+                /* Jump to the new handler. LR keeps the original
+                 * entry's EXC_RETURN (the stacked frame still belongs
+                 * to the interrupted context: FD if it was on PSP);
+                 * the callee snapshot stays the interrupted thread's,
+                 * only its vec label follows the active handler. */
+                {
+                    int tslot = *p_exception_depth - 1;
+                    uint32_t saved_lr = (tslot >= 0 && tslot < MAX_EXCEPTION_DEPTH)
+                        ? exc_return_lr[ac][tslot] : 0;
+                    if ((saved_lr & 0xFFFFFFF0u) != 0xFFFFFFF0u)
+                        saved_lr = 0xFFFFFFF9u;
+                    cpu.r[14] = saved_lr;
+                    if (tslot >= 0 && tslot < MAX_EXCEPTION_DEPTH)
+                        exc_callee_vec[ac][tslot] = tail_vector;
+                }
                 uint32_t handler = mem_read32(cpu.vtor + tail_vector * 4);
                 cpu.r[15] = handler & ~1u;
-                cpu.r[14] = 0xFFFFFFF9;
                 cpu.xpsr = (cpu.xpsr & ~0x1FFu) | (tail_vector & 0x1FFu);
 
                 if (cpu.debug_enabled)
                     printf("[CPU] TAIL-CHAIN: vec %u → vec %u (skip unstack/restack)\n",
                            cur_vec, tail_vector);
                 /* ETM: tail-chained entry (no exception-return element);
-                 * stacked PC at SP+24 is the preferred return address. */
-                if (__builtin_expect(etm_trace_active, 0))
+                 * stacked PC is the preferred return address (frame is
+                 * on MSP for F1/F9, on PSP for FD). */
+                if (__builtin_expect(etm_trace_active, 0)) {
+                    uint32_t frame_sp = (cpu.r[14] & 4u) ? cpu_sp_psp_read() : cpu.r[13];
                     etm_observe_exception_entry(ac, tail_vector,
-                                                mem_read32(cpu.r[13] + 24),
+                                                mem_read32(frame_sp + 24),
                                                 cpu.r[15]);
+                }
                 tz_bypass_depth--;
                 cpu.is_nonsecure = tz_handler_ns;
                 return;
             }
         }
 
-        /* Normal exception return: unstack the frame */
-        uint32_t sp = cpu.r[13];
+        /* Normal exception return: unstack the frame from the stack
+         * EXC_RETURN selects (bit2: 1=PSP, 0=MSP) — for a PendSV
+         * context switch that is the *new* task's PSP, which the
+         * handler set with MSR PSP, not the handler's own MSP. */
+        int target_is_psp = (lr_value & 4u) != 0;
+        uint32_t handler_msp = cpu_sp_msp_read();
+        uint32_t sp = target_is_psp ? cpu_sp_psp_read() : handler_msp;
+        int returning_to_thread =
+            (cpu.current_irq == 0xFFFFFFFFu) ||
+            (*p_exception_depth <= 0) ||
+            (exception_stack[*p_exception_depth - 1] == 0xFFFFFFFFu);
 
         /* Callee-saved integrity: r4-r11 must be bit-identical to entry
          * (see cpu_exception_entry snapshot). Report, don't stop — the
-         * guest fault that follows is the real symptom. */
+         * guest fault that follows is the real symptom. PendSV (and
+         * the SVC first-task launch) are exempt: they intentionally
+         * restore another task's r4-r11, so comparing against the
+         * interrupted thread's snapshot is a false alarm there. */
         {
             int slot = *p_exception_depth - 1;
-            if (slot >= 0 && slot < MAX_EXCEPTION_DEPTH) {
+            if (slot >= 0 && slot < MAX_EXCEPTION_DEPTH &&
+                cpu.current_irq != EXC_PENDSV && cpu.current_irq != EXC_SVCALL) {
                 for (int i = 0; i < 8; i++) {
                     if (cpu.r[4 + i] != exc_callee_saved[ac][slot][i]) {
                         fprintf(stderr,
@@ -2240,10 +2335,23 @@ void cpu_exception_return(uint32_t lr_value) {
         cpu.r[2] = r2;
         cpu.r[3] = r3;
         cpu.r[12] = r12;
-        cpu.r[13] = sp;
         cpu.r[14] = lr;
         cpu.r[15] = pc & ~1u;
         cpu.xpsr = xpsr;
+        /* Active stack after return: Thread gets the EXC_RETURN
+         * stack (SPSEL follows bit2); a nested handler stays on MSP.
+         * Refresh both banks so the inactive bank always holds the
+         * last value of its stack. */
+        if (returning_to_thread) {
+            cpu.sp_msp = handler_msp;
+            if (target_is_psp) cpu.sp_psp = sp;
+            else               cpu.sp_msp = sp;
+            cpu.r[13] = sp;
+            cpu.control = (cpu.control & ~2u) | (target_is_psp ? 2u : 0u);
+        } else {
+            if (target_is_psp) cpu.sp_psp = sp;
+            cpu.r[13] = target_is_psp ? handler_msp : sp;
+        }
 
         if (cpu.debug_enabled) {
             printf("[CPU] RESTORED: PC now=0x%08X SP now=0x%08X\n",
@@ -2807,6 +2915,8 @@ void dual_core_init(void) {
     uint32_t reset_vector = mem_read32(vector_table + 4);
 
     cores[CORE0].r[13] = initial_sp;
+    cores[CORE0].sp_msp = initial_sp;
+    cores[CORE0].sp_psp = initial_sp; /* bootrom leaves PSP = initial SP */
     cores[CORE0].r[15] = reset_vector & ~1;
 
     if (initial_sp != 0 || reset_vector != 0) {
@@ -2882,6 +2992,7 @@ int cpu_bind_core_context(int core_id, cpu_bind_context_t *ctx) {
     ctx->dcp_ns_from_int = cpu.dcp_ns_from_int; ctx->dcp_ns_rmode = cpu.dcp_ns_rmode;
     ctx->dcp_ns_wxms_lo = cpu.dcp_ns_wxms_lo; ctx->dcp_ns_wxms_seen = cpu.dcp_ns_wxms_seen;
     ctx->dcp_ns_pending_valid = cpu.dcp_ns_pending_valid; ctx->dcp_ns_pending = cpu.dcp_ns_pending;
+    ctx->sp_msp = cpu.sp_msp; ctx->sp_psp = cpu.sp_psp;
 
     memcpy(cpu.r, cores[core_id].r, sizeof(cpu.r));
     cpu.xpsr          = cores[core_id].xpsr;
@@ -2923,6 +3034,7 @@ int cpu_bind_core_context(int core_id, cpu_bind_context_t *ctx) {
     cpu.dcp_ns_wxms_seen = cores[core_id].dcp_ns_wxms_seen;
     cpu.dcp_ns_pending_valid = cores[core_id].dcp_ns_pending_valid;
     cpu.dcp_ns_pending = cores[core_id].dcp_ns_pending;
+    cpu.sp_msp = cores[core_id].sp_msp; cpu.sp_psp = cores[core_id].sp_psp;
 
     /* Use RP2350 SRAM if in RP2350 mode, otherwise RP2040 SRAM */
     if (membus_rp2350_mode && rp2350_sram_ptr) {
@@ -2976,6 +3088,7 @@ void cpu_unbind_core_context(int core_id, const cpu_bind_context_t *ctx) {
     cores[core_id].dcp_ns_wxms_seen = cpu.dcp_ns_wxms_seen;
     cores[core_id].dcp_ns_pending_valid = cpu.dcp_ns_pending_valid;
     cores[core_id].dcp_ns_pending = cpu.dcp_ns_pending;
+    cores[core_id].sp_msp = cpu.sp_msp; cores[core_id].sp_psp = cpu.sp_psp;
 
     memcpy(cpu.r, ctx->r, sizeof(cpu.r));
     cpu.xpsr = ctx->xpsr;
@@ -3003,6 +3116,7 @@ void cpu_unbind_core_context(int core_id, const cpu_bind_context_t *ctx) {
     cpu.dcp_ns_from_int = ctx->dcp_ns_from_int; cpu.dcp_ns_rmode = ctx->dcp_ns_rmode;
     cpu.dcp_ns_wxms_lo = ctx->dcp_ns_wxms_lo; cpu.dcp_ns_wxms_seen = ctx->dcp_ns_wxms_seen;
     cpu.dcp_ns_pending_valid = ctx->dcp_ns_pending_valid; cpu.dcp_ns_pending = ctx->dcp_ns_pending;
+    cpu.sp_msp = ctx->sp_msp; cpu.sp_psp = ctx->sp_psp;
 
     if (membus_rp2350_mode && rp2350_sram_ptr) {
         mem_set_ram_ptr(rp2350_sram_ptr, 0x20000000, 520 * 1024);
@@ -3043,6 +3157,7 @@ void cpu_step_core(int core_id) {
     uint8_t saved_ndfi = cpu.dcp_ns_from_int, saved_ndrm = cpu.dcp_ns_rmode;
     uint64_t saved_ndwl = cpu.dcp_ns_wxms_lo, saved_ndpd = cpu.dcp_ns_pending;
     uint8_t saved_ndws = cpu.dcp_ns_wxms_seen, saved_ndpv = cpu.dcp_ns_pending_valid;
+    uint32_t saved_sp_msp = cpu.sp_msp, saved_sp_psp = cpu.sp_psp;
     uint32_t saved_it = (uint32_t)cpu.it_base | ((uint32_t)cpu.it_mask << 4) |
                         ((uint32_t)cpu.it_pos << 8) | ((uint32_t)cpu.it_len << 12);
 
@@ -3081,6 +3196,7 @@ void cpu_step_core(int core_id) {
     cpu.dcp_ns_wxms_seen = cores[core_id].dcp_ns_wxms_seen;
     cpu.dcp_ns_pending_valid = cores[core_id].dcp_ns_pending_valid;
     cpu.dcp_ns_pending = cores[core_id].dcp_ns_pending;
+    cpu.sp_msp = cores[core_id].sp_msp; cpu.sp_psp = cores[core_id].sp_psp;
 
     if (membus_rp2350_mode && rp2350_sram_ptr) {
         mem_set_ram_ptr(rp2350_sram_ptr, 0x20000000, 520 * 1024);
@@ -3124,6 +3240,7 @@ void cpu_step_core(int core_id) {
     cores[core_id].dcp_ns_wxms_seen = cpu.dcp_ns_wxms_seen;
     cores[core_id].dcp_ns_pending_valid = cpu.dcp_ns_pending_valid;
     cores[core_id].dcp_ns_pending = cpu.dcp_ns_pending;
+    cores[core_id].sp_msp = cpu.sp_msp; cores[core_id].sp_psp = cpu.sp_psp;
 
     if (cpu.r[15] == 0xFFFFFFFF) {
         cores[core_id].is_halted = 1;
@@ -3151,6 +3268,7 @@ void cpu_step_core(int core_id) {
     cpu.dcp_ns_from_int = saved_ndfi; cpu.dcp_ns_rmode = saved_ndrm;
     cpu.dcp_ns_wxms_lo = saved_ndwl; cpu.dcp_ns_wxms_seen = saved_ndws;
     cpu.dcp_ns_pending_valid = saved_ndpv; cpu.dcp_ns_pending = saved_ndpd;
+    cpu.sp_msp = saved_sp_msp; cpu.sp_psp = saved_sp_psp;
     cpu.it_base = saved_it & 0xF;
     cpu.it_mask = (saved_it >> 4) & 0xF;
     cpu.it_pos = (saved_it >> 8) & 0xF;
@@ -3340,6 +3458,9 @@ void cpu_reset_core(int core_id) {
     c->it_pos = 0;
     c->it_len = 0;
     c->exception_depth = 0;
+    c->control = 0;
+    c->sp_msp = 0;
+    c->sp_psp = 0;
     c->is_nonsecure = 0; /* reset enters Secure state */
     memset(c->tz_exc_ns, 0, sizeof(c->tz_exc_ns));
     memset(c->exception_stack, 0, sizeof(c->exception_stack));
@@ -3388,6 +3509,12 @@ void cpu_reset_core(int core_id) {
             c->r[15] = reset_vector & ~1;
         }
 
+        /* Reset SP is the MSP (Thread, SPSEL=0); the bootrom leaves
+         * PSP = initial SP as well (an RTOS first PendSV with
+         * PSP=0 would save 0xFFFFFFD8 into the idle task's TCB). */
+        c->sp_msp = c->r[13];
+        c->sp_psp = c->r[13];
+
         if (c->debug_enabled) {
             printf("[CORE%d] Reset to PC=0x%08X SP=0x%08X\n",
                    core_id, c->r[15], c->r[13]);
@@ -3429,9 +3556,16 @@ void cpu_exception_entry_dual(int core_id, uint32_t vector_num) {
     sp -= 4; mem_write32_dual(core_id, sp, c->r[1]);
     sp -= 4; mem_write32_dual(core_id, sp, c->r[0]);
 
-    c->r[13] = sp;
+    /* Banked stacks, as in cpu_exception_entry: frame on the
+     * interrupted context's stack, handler on MSP. */
+    {
+        int src_psp = (c->current_irq == 0xFFFFFFFFu) && (c->control & 2u);
+        int src_handler = (c->current_irq != 0xFFFFFFFFu);
+        if (src_psp) { c->sp_psp = sp; c->r[13] = c->sp_msp; }
+        else c->r[13] = sp;
+        c->r[14] = src_handler ? 0xFFFFFFF1u : src_psp ? 0xFFFFFFFDu : 0xFFFFFFF9u;
+    }
     c->r[15] = handler_addr & ~1u;
-    c->r[14] = 0xFFFFFFF9;
     c->in_handler_mode = 1;
     c->it_base = 0;
     c->it_mask = 0;
@@ -3443,14 +3577,18 @@ void cpu_exception_entry_dual(int core_id, uint32_t vector_num) {
 }
 
 void cpu_exception_return_dual(int core_id, uint32_t lr_value) {
-    (void)lr_value;
-
     if (core_id >= NUM_CORES) return;
 
     cpu_state_dual_t *c = &cores[core_id];
     set_active_core(core_id);
 
-    uint32_t sp = c->r[13];
+    /* Unstack from the EXC_RETURN-selected stack (bit2=PSP). */
+    int target_psp = (lr_value & 4u) != 0;
+    uint32_t handler_msp = (c->current_irq == 0xFFFFFFFFu && (c->control & 2u))
+        ? c->sp_msp : c->r[13];
+    uint32_t sp = target_psp
+        ? (((c->current_irq == 0xFFFFFFFFu && (c->control & 2u)) ? c->r[13] : c->sp_psp))
+        : handler_msp;
 
     uint32_t r0 = mem_read32_dual(core_id, sp); sp += 4;
     uint32_t r1 = mem_read32_dual(core_id, sp); sp += 4;
@@ -3466,10 +3604,11 @@ void cpu_exception_return_dual(int core_id, uint32_t lr_value) {
     c->r[2] = r2;
     c->r[3] = r3;
     c->r[12] = r12;
-    c->r[13] = sp;
     c->r[14] = lr;
     c->r[15] = pc & ~1u;
     c->xpsr = xpsr;
+    if (target_psp) { c->sp_psp = sp; c->sp_msp = handler_msp; c->r[13] = sp; c->control |= 2u; }
+    else c->r[13] = sp;
     c->in_handler_mode = 0;
 
     if (c->debug_enabled) {
@@ -3546,6 +3685,11 @@ int sio_core1_bootrom_handle_fifo_write(uint32_t val) {
         memset(cores[CORE1].r, 0, sizeof(cores[CORE1].r));
         cores[CORE1].vtor = core1_bootrom.launch_words[3];
         cores[CORE1].r[13] = core1_bootrom.launch_words[4];
+        cores[CORE1].sp_msp = core1_bootrom.launch_words[4];
+        cores[CORE1].sp_psp = core1_bootrom.launch_words[4];
+        cores[CORE1].control = 0;
+        cores[CORE1].current_irq = 0xFFFFFFFFu;
+        cores[CORE1].exception_depth = 0;
         cores[CORE1].r[15] = core1_bootrom.launch_words[5] & ~1u;
         /* Bootrom launches with `blx entry`: LR = return address into the
          * bootrom dead-quiet hang (see CORE1_BOOTROM_DEAD_PC). Leaving LR=0

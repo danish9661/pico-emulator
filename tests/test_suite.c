@@ -3586,6 +3586,173 @@ TEST(test_exception_nesting_restores_previous_exception) {
     PASS();
 }
 
+/* Banked MSP/PSP (SliderMC/FreeRTOS regression): a Thread-mode task
+ * running on PSP (CONTROL.SPSEL=1) must get its exception frame on
+ * PSP, run its handler on MSP, receive EXC_RETURN=0xFFFFFFFD, and
+ * resume on PSP. Before the fix entry always used the single SP
+ * with LR=0xFFFFFFF9 and MRS PSP read 0, so the PendSV context
+ * switch saved r4-r11 to 0xFFFFFFE0 and restored garbage. */
+TEST(test_exception_psp_entry_return) {
+    reset_cpu();
+    const uint32_t MSP_ADDR = 0x20020000;
+    const uint32_t PSP_ADDR = 0x20010000;
+    cpu.r[0] = MSP_ADDR; instr_msr_32(0, 0x08); /* MSR MSP */
+    cpu.r[0] = PSP_ADDR; instr_msr_32(0, 0x09); /* MSR PSP (inactive bank) */
+    ASSERT_EQ(MSP_ADDR, cpu.r[13], "MSR PSP in MSP thread leaves SP on MSP");
+    instr_mrs_32(1, 0x09);
+    ASSERT_EQ(PSP_ADDR, cpu.r[1], "MRS PSP reads back the banked PSP");
+    instr_mrs_32(1, 0x08);
+    ASSERT_EQ(MSP_ADDR, cpu.r[1], "MRS MSP reads back MSP");
+    cpu.r[0] = 2; instr_msr_32(0, 0x14); /* MSR CONTROL: SPSEL=1 */
+    ASSERT_EQ(PSP_ADDR, cpu.r[13], "CONTROL.SPSEL=1 switches active SP to PSP");
+    ASSERT_TRUE(cpu.control & 2u, "CONTROL.SPSEL set");
+
+    uint32_t saved_pc = cpu.r[15];
+    uint32_t saved_lr = 0x12345678;
+    cpu.r[0] = 0xA0; cpu.r[1] = 0xA1; cpu.r[2] = 0xA2; cpu.r[3] = 0xA3;
+    cpu.r[12] = 0xAC; cpu.r[14] = saved_lr;
+    for (int i = 0; i < 8; i++) cpu.r[4 + i] = 0xB0 + (uint32_t)i;
+
+    install_vector_handler(16, FLASH_BASE + 0x300);
+    cpu_exception_entry(16);
+    ASSERT_EQ(0xFFFFFFFDu, cpu.r[14], "LR=EXC_RETURN thread/PSP for PSP thread");
+    ASSERT_EQ(MSP_ADDR, cpu.r[13], "Handler runs on MSP");
+    ASSERT_EQ(0xA0, mem_read32(PSP_ADDR - 32), "Frame stacked on PSP (r0 slot)");
+    ASSERT_EQ(saved_pc, mem_read32(PSP_ADDR - 32 + 24), "Frame PC slot on PSP");
+
+    cpu.r[13] = MSP_ADDR - 16; /* handler push */
+    cpu.r[0] = 0xDEADBEEF;     /* handler clobbers caller-saved */
+    cpu.r[13] = MSP_ADDR;      /* handler pop (balanced) */
+    cpu_exception_return(0xFFFFFFFDu);
+    ASSERT_EQ(saved_pc, cpu.r[15], "PC restored from PSP frame");
+    ASSERT_EQ(0xA0, cpu.r[0], "R0 restored from PSP frame");
+    ASSERT_EQ(PSP_ADDR, cpu.r[13], "Return to thread resumes on PSP");
+    ASSERT_TRUE(cpu.control & 2u, "SPSEL restored from EXC_RETURN");
+    ASSERT_EQ(0xFFFFFFFF, cpu.current_irq, "Back in thread mode");
+    for (int i = 0; i < 8; i++)
+        ASSERT_EQ(0xB0 + (uint32_t)i, cpu.r[4 + i], "Callee-saved preserved across PSP exception");
+    instr_mrs_32(5, 0x08);
+    ASSERT_EQ(MSP_ADDR, cpu.r[5], "MSP bank preserved while thread on PSP");
+
+    cpu.r[0] = 0; instr_msr_32(0, 0x14); /* SPSEL=0 */
+    ASSERT_EQ(MSP_ADDR, cpu.r[13], "CONTROL.SPSEL=0 switches back to MSP");
+    PASS();
+}
+
+TEST(test_pendsv_context_switch_psp) {
+    reset_cpu();
+    const uint32_t MSP_ADDR = 0x20020000;
+    const uint32_t PSP_A = 0x20010000;
+    const uint32_t PSP_B = 0x20018000;
+    cpu.r[0] = MSP_ADDR; instr_msr_32(0, 0x08);
+    cpu.r[0] = PSP_A; instr_msr_32(0, 0x09);
+    cpu.r[0] = 2; instr_msr_32(0, 0x14);
+
+    /* Task A registers + frame target */
+    for (int i = 0; i < 8; i++) cpu.r[4 + i] = 0xA0000000u + (uint32_t)i;
+    cpu.r[0] = 0xA0;
+    /* Task B saved context: [r4-r11][r0,r1,r2,r3,r12,lr,pc,xpsr] */
+    const uint32_t B_PC = FLASH_BASE + 0x500;
+    for (int i = 0; i < 8; i++) mem_write32(PSP_B + i * 4, 0xB0000000u + (uint32_t)i);
+    mem_write32(PSP_B + 32, 0xB0); mem_write32(PSP_B + 36, 0xB1);
+    mem_write32(PSP_B + 40, 0xB2); mem_write32(PSP_B + 44, 0xB3);
+    mem_write32(PSP_B + 48, 0xBC); mem_write32(PSP_B + 52, 0xBEEF);
+    mem_write32(PSP_B + 56, B_PC); mem_write32(PSP_B + 60, 0x01000000);
+
+    install_vector_handler(EXC_PENDSV, FLASH_BASE + 0x340);
+    cpu_exception_entry(EXC_PENDSV);
+    ASSERT_EQ(0xFFFFFFFDu, cpu.r[14], "PendSV from PSP thread gets FD EXC_RETURN");
+    ASSERT_EQ(MSP_ADDR, cpu.r[13], "PendSV handler on MSP");
+
+    /* Simulated PendSV body (FreeRTOS shape): save A r4-r11 below
+     * A's stacked frame, load B, MSR PSP to B's frame, BX LR. */
+    uint32_t psp = cpu_sp_psp_read();
+    ASSERT_EQ(PSP_A - 32, psp, "MRS PSP in PendSV is A's frame address");
+    uint32_t save_pt = psp - 32;
+    for (int i = 0; i < 8; i++) mem_write32(save_pt + i * 4, cpu.r[4 + i]);
+    for (int i = 0; i < 8; i++) cpu.r[4 + i] = mem_read32(PSP_B + i * 4);
+    cpu_sp_psp_write(PSP_B + 32);
+    cpu_exception_return(0xFFFFFFFDu);
+
+    ASSERT_EQ(B_PC, cpu.r[15], "BX EXC_RETURN resumes new task B at its PC");
+    ASSERT_EQ(0xB0, cpu.r[0], "B r0 unstacked from B PSP frame");
+    ASSERT_EQ(PSP_B + 64, cpu.r[13], "Thread SP is B PSP above its frame");
+    ASSERT_TRUE(cpu.control & 2u, "SPSEL=1 in B thread");
+    for (int i = 0; i < 8; i++)
+        ASSERT_EQ(0xB0000000u + (uint32_t)i, cpu.r[4 + i], "B callee-saved restored");
+    for (int i = 0; i < 8; i++)
+        ASSERT_EQ(0xA0000000u + (uint32_t)i, mem_read32(save_pt + i * 4),
+                  "A callee-saved saved to A PSP stack (not wild address)");
+    PASS();
+}
+
+TEST(test_exception_tailchain_psp_lr) {
+    reset_cpu();
+    const uint32_t MSP_ADDR = 0x20020000;
+    const uint32_t PSP_ADDR = 0x20010000;
+    cpu.r[0] = MSP_ADDR; instr_msr_32(0, 0x08);
+    cpu.r[0] = PSP_ADDR; instr_msr_32(0, 0x09);
+    cpu.r[0] = 2; instr_msr_32(0, 0x14);
+    uint32_t saved_pc = cpu.r[15];
+
+    install_vector_handler(21, FLASH_BASE + 0x380);
+    nvic_enable_irq(5);
+    nvic_set_pending(5);
+    cpu_exception_entry(21);
+    ASSERT_EQ(0xFFFFFFFDu, cpu.r[14], "USB IRQ from PSP thread gets FD");
+    ASSERT_EQ(1, cores[0].exception_depth, "Depth 1 in handler");
+
+    /* Pending again at return: tail-chain must preserve FD, stay
+     * on MSP, keep depth and the PSP frame untouched. */
+    cpu_exception_return(0xFFFFFFFDu);
+    ASSERT_EQ(21, cpu.current_irq, "Tail-chained back to same IRQ handler");
+    ASSERT_EQ(0xFFFFFFFDu, cpu.r[14], "Tail-chain preserves original EXC_RETURN (FD)");
+    ASSERT_EQ(MSP_ADDR, cpu.r[13], "Tail-chained handler still on MSP");
+    ASSERT_EQ(1, cores[0].exception_depth, "Tail-chain keeps nesting depth");
+    ASSERT_EQ(saved_pc, mem_read32(PSP_ADDR - 32 + 24), "PSP frame untouched by tail-chain");
+
+    cpu_exception_return(0xFFFFFFFDu);
+    ASSERT_EQ(saved_pc, cpu.r[15], "Second return unwinds PSP frame");
+    ASSERT_EQ(PSP_ADDR, cpu.r[13], "Back on PSP thread");
+    ASSERT_EQ(0, cores[0].exception_depth, "Depth 0 after return");
+    PASS();
+}
+
+TEST(test_psp_in_handler_and_nested_return) {
+    reset_cpu();
+    const uint32_t MSP_ADDR = 0x20020000;
+    const uint32_t PSP_VAL = 0x20010000;
+    cpu.r[0] = MSP_ADDR; instr_msr_32(0, 0x08);
+    uint32_t saved_pc = cpu.r[15];
+
+    install_vector_handler(16, FLASH_BASE + 0x300);
+    install_vector_handler(17, FLASH_BASE + 0x320);
+    cpu_exception_entry(16);
+    ASSERT_EQ(0xFFFFFFF9u, cpu.r[14], "MSP thread gets F9 EXC_RETURN");
+
+    cpu.r[0] = PSP_VAL; instr_msr_32(0, 0x09); /* MSR PSP in handler */
+    ASSERT_EQ(MSP_ADDR - 32, cpu.r[13], "MSR PSP in handler does not switch active SP");
+    instr_mrs_32(1, 0x09);
+    ASSERT_EQ(PSP_VAL, cpu.r[1], "MRS PSP in handler reads banked PSP");
+
+    cpu_exception_entry(17);
+    ASSERT_EQ(0xFFFFFFF1u, cpu.r[14], "Handler-nested entry gets F1 EXC_RETURN");
+    ASSERT_EQ(MSP_ADDR - 64, cpu.r[13], "Nested frame on MSP below outer frame");
+    ASSERT_EQ(FLASH_BASE + 0x300, mem_read32(MSP_ADDR - 64 + 24), "Nested frame PC = outer handler");
+
+    cpu_exception_return(0xFFFFFFF1u);
+    ASSERT_EQ(16, cpu.current_irq, "F1 return goes back to outer handler");
+    ASSERT_EQ(MSP_ADDR - 32, cpu.r[13], "Outer handler SP restored on MSP");
+    ASSERT_EQ(FLASH_BASE + 0x300, cpu.r[15], "Outer handler PC restored");
+
+    cpu_exception_return(0xFFFFFFF9u);
+    ASSERT_EQ(saved_pc, cpu.r[15], "Thread PC restored");
+    ASSERT_EQ(MSP_ADDR, cpu.r[13], "Thread back on MSP");
+    instr_mrs_32(1, 0x09);
+    ASSERT_EQ(PSP_VAL, cpu.r[1], "PSP bank preserved across exceptions");
+    PASS();
+}
+
 TEST(test_cpu_step_invalid_pc_enters_hardfault) {
     reset_cpu();
     uint32_t handler_addr = FLASH_BASE + 0x2A0;
@@ -12446,7 +12613,7 @@ TEST(test_m33_mpu_regions) {
     /* TT I-bit set when MPU denies: reprogram region AP=10 (priv-only),
      * then unprivileged TT must report no-read. */
     mem_write32(MPU_RBAR, 0x20000000 | (2u << 1)); /* AP=10 */
-    cpu.control = 0x2; /* unprivileged */
+    cpu.control = 0x1; /* unprivileged (CONTROL bit0 = nPRIV) */
     cpu.r[2] = 0x20000000;
     thumb32_step(0x10000100, 0xE842, 0xF200);
     ASSERT_TRUE(cpu.r[2] & (1u << 0), "TT I-bit on MPU-denied address");
@@ -16650,12 +16817,12 @@ TEST(test_tz_accessctrl_ns_blocked) {
     cpu.is_nonsecure = 0;
     ASSERT_EQ(0xCAFEBABEu, mem_read32(0x20000000), "blocked NS store did not land");
     /* Open NSP (0xFE: NSP set, NSU clear): NS privileged ok, NS
-     * unprivileged (CONTROL bit1 = nPRIV in this emulator) blocked */
+     * unprivileged (CONTROL bit0 = nPRIV, ARM spec) blocked */
     mem_write32(ACCESSCTRL_BASE_AC + ACCESSCTRL_SRAM0_OFF, 0xFE);
     cpu.is_nonsecure = 1;
     cpu.control = 0;
     ASSERT_EQ(0xCAFEBABEu, mem_read32(0x20000000), "NSP set: NS privileged read ok");
-    cpu.control = 2;
+    cpu.control = 1;
     cpu.r[15] = FLASH_BASE + 0x100;
     {
         volatile uint32_t v = mem_read32(0x20000000u);
@@ -16668,7 +16835,7 @@ TEST(test_tz_accessctrl_ns_blocked) {
     /* Clear the restriction fully: NS unprivileged works again */
     mem_write32(ACCESSCTRL_BASE_AC + ACCESSCTRL_SRAM0_OFF, 0xFF);
     cpu.is_nonsecure = 1;
-    cpu.control = 2;
+    cpu.control = 1;
     ASSERT_EQ(0xCAFEBABEu, mem_read32(0x20000000), "restriction cleared: NS unpriv read ok");
     cpu.control = 0;
     /* UART0 (real peripheral window @ RP2350 base 0x40070000): default
@@ -16821,7 +16988,7 @@ TEST(test_tz_cpacr_banking) {
     cpu.is_nonsecure = 0;
     mem_write32(SCB_CPACR_NS, 0x00D00000u);
     cpu.is_nonsecure = 1;
-    cpu.control = 2; /* nPRIV in this emulator's CONTROL convention */
+    cpu.control = 1; /* nPRIV (CONTROL bit0, ARM spec) */
     cpu.vfp_s[14] = 0;
     thumb32_step(0x1000, 0xEEB3, 0x7A0B);
     ASSERT_EQ(0x41D80000u, cpu.vfp_s[14], "CP10=01: NS unprivileged vmov.f32 executes (v8-M)");
@@ -27353,6 +27520,10 @@ int main(void) {
     RUN_TEST(test_exception_entry_return);
     RUN_TEST(test_cpu_step_delivers_pending_external_irq);
     RUN_TEST(test_exception_nesting_restores_previous_exception);
+    RUN_TEST(test_exception_psp_entry_return);
+    RUN_TEST(test_pendsv_context_switch_psp);
+    RUN_TEST(test_exception_tailchain_psp_lr);
+    RUN_TEST(test_psp_in_handler_and_nested_return);
     RUN_TEST(test_cpu_step_invalid_pc_enters_hardfault);
     RUN_TEST(test_double_hardfault_locks_up);
     END_CATEGORY("Exception Entry/Return");
