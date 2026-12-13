@@ -369,6 +369,20 @@ static void usb_enum_step(void) {
         break;
 
     case USB_ENUM_GET_DESC_8:
+        /* Gate the first SETUP on the guest acking BUS_RESET (clearing
+         * SIE_STATUS.BUS_RESET in its ISR). A real host holds reset for
+         * ~10ms and only then sends tokens, by which time the device has
+         * taken the reset IRQ. If SETUP_REC and BUS_RESET are ever both
+         * pending in the guest's INTS snapshot, TinyUSB's handler queues
+         * SETUP *before* BUS_RESET (dcd_rp2040.c handler order), so the
+         * thread arms the data stage, then processes BUS_RESET ->
+         * usbd_reset() zeroes _ctrl_xfer, then the XFER_COMPLETE event
+         * arrives with a zeroed request (direction=OUT) and the status
+         * stage silently never arms (PicoGhostHID/TinyOS-RV32 stall at
+         * ctrl=WAIT_STATUS_OUT; MP/CP only survived by taking the reset
+         * IRQ inside the old fixed 500-step delay). Wait for the ack;
+         * -timeout bounds guests that never clear it. */
+        if (usb_state.sie_status & USB_SIE_BUS_RESET) break;
         /* GET_DEVICE_DESCRIPTOR, first 8 bytes */
         usb_send_setup(0x80, 6, 0x0100, 0, 8);
         usb_state.enum_state = USB_ENUM_SET_ADDRESS;

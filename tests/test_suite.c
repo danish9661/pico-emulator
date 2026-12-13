@@ -3938,6 +3938,74 @@ TEST(test_usb_multipacket_in_keeps_per_packet_len) {
     PASS();
 }
 
+/* Regression (PicoGhostHID/TinyOS-RV32 EP0 status-stage stall): the host
+ * must not send the first SETUP while SIE_STATUS.BUS_RESET is still
+ * pending. If SETUP_REC and BUS_RESET are both in the guest ISR snapshot,
+ * TinyUSB (dcd_rp2040.c) queues SETUP before BUS_RESET; the thread arms
+ * the data stage, then usbd_reset() zeroes _ctrl_xfer, then the
+ * XFER_COMPLETE event finds a zeroed request (direction=OUT) and the
+ * status stage silently never arms. Simulate the guest sequence:
+ * ack reset (W1C SIE_STATUS) -> SETUP -> arm EP0 IN FULL|LAST|AVAIL|LEN8
+ * -> host completes -> guest W1C BUFF_STATUS -> arm EP0 OUT ZLP ->
+ * host completes status -> ctrl DONE -> next SETUP (SET_ADDRESS). */
+TEST(test_usb_ep0_status_stage_after_reset_ack) {
+    usb_init();
+    mem_write32(USBCTRL_REGS_BASE + USB_MAIN_CTRL, USB_MAIN_CTRL_EN);
+    mem_write32(USBCTRL_REGS_BASE + USB_SIE_CTRL, USB_SIE_CTRL_PULLUP_EN);
+
+    /* Run until the host has fired BUS_RESET and is at the first setup. */
+    int guard = 0;
+    while (usb_state.enum_state != USB_ENUM_GET_DESC_8 && guard++ < 10000)
+        usb_step();
+    ASSERT_EQ(USB_ENUM_GET_DESC_8, (int)usb_state.enum_state, "host should reach first setup state");
+    ASSERT_TRUE(usb_state.sie_status & USB_SIE_BUS_RESET, "BUS_RESET pending until guest acks");
+
+    /* Gate: with BUS_RESET unacked, no SETUP may be injected. */
+    for (int i = 0; i < 2000; i++) usb_step();
+    ASSERT_EQ(0, usb_state.dpram[0], "no SETUP bmRequestType before reset ack");
+    ASSERT_EQ(0, usb_state.dpram[1], "no SETUP bRequest before reset ack");
+    ASSERT_EQ(USB_CTRL_IDLE, (int)usb_state.ctrl_state, "ctrl stays idle before reset ack");
+
+    /* Guest ISR acks: W1C SIE_STATUS.BUS_RESET via the clear alias. */
+    mem_write32(USBCTRL_REGS_BASE + 0x3000 + USB_SIE_STATUS, USB_SIE_BUS_RESET);
+    guard = 0;
+    while (usb_state.ctrl_state != USB_CTRL_WAIT_DATA_IN && guard++ < 10000) usb_step();
+    ASSERT_EQ(0x80, usb_state.dpram[0], "GET_DESC setup bmRequestType after ack");
+    ASSERT_EQ(6, usb_state.dpram[1], "GET_DESC setup bRequest after ack");
+    ASSERT_EQ(USB_CTRL_WAIT_DATA_IN, (int)usb_state.ctrl_state, "ctrl waits for EP0 IN data");
+
+    /* Guest arms EP0 IN (bufctrl_prepare16: FULL|LAST|DATA1|SEL|AVAIL|LEN=8). */
+    for (int i = 0; i < 8; i++)
+        mem_write8(USBCTRL_DPRAM_BASE + USB_DPRAM_EP0_BUF + i, (uint8_t)(0x12 + i));
+    mem_write32(USBCTRL_DPRAM_BASE + USB_DPRAM_BUF_CTRL,
+                USB_BUF_CTRL_FULL | USB_BUF_CTRL_LAST | USB_BUF_CTRL_DATA_PID |
+                0x1000u /* SEL */ | USB_BUF_CTRL_AVAILABLE | 8u);
+    usb_step();
+    ASSERT_TRUE(usb_state.buff_status & (1u << 0), "EP0_IN buff_status raised");
+    {
+        uint32_t bc = mem_read32(USBCTRL_DPRAM_BASE + USB_DPRAM_BUF_CTRL);
+        ASSERT_EQ(0, (int)(bc & USB_BUF_CTRL_AVAILABLE), "TX completion clears AVAILABLE");
+        ASSERT_EQ(0, (int)(bc & USB_BUF_CTRL_FULL), "TX completion clears FULL");
+        ASSERT_EQ(8, (int)(bc & USB_BUF_CTRL_LEN_MASK), "TX completion preserves LEN");
+    }
+    ASSERT_EQ(USB_CTRL_WAIT_STATUS_OUT, (int)usb_state.ctrl_state, "ctrl waits for status OUT");
+
+    /* Guest ISR W1C-clears BUFF_STATUS, thread arms EP0 OUT status ZLP. */
+    mem_write32(USBCTRL_REGS_BASE + 0x3000 + USB_BUFF_STATUS, 1u << 0);
+    mem_write32(USBCTRL_DPRAM_BASE + USB_DPRAM_BUF_CTRL + 4,
+                USB_BUF_CTRL_LAST | 0x1000u /* SEL */ | USB_BUF_CTRL_AVAILABLE);
+    usb_step();
+    /* DONE is transient: usb_step runs ctrl then enum in one call, so the
+     * completed status OUT immediately triggers the SET_ADDRESS setup. */
+    ASSERT_TRUE(usb_state.buff_status & (1u << 1), "EP0_OUT buff_status raised (status consumed)");
+
+    /* Enumeration advances: next SETUP is SET_ADDRESS (bRequest 5). */
+    guard = 0;
+    while (usb_state.dpram[1] != 5 && guard++ < 10000) usb_step();
+    ASSERT_EQ(5, usb_state.dpram[1], "next SETUP is SET_ADDRESS");
+    PASS();
+}
+
 /* ========================================================================
  * Flash ROM Function Tests
  * ======================================================================== */
@@ -15827,6 +15895,11 @@ TEST(test_rv_usb_enumeration) {
         if (bus.clint.ext_pending & (1u << RP2350_IRQ_USBCTRL_IRQ)) saw_irq = 1;
 
         uint32_t sie = rv_mem_read32(&bus, USBCTRL_REGS_BASE + USB_SIE_STATUS);
+        if (sie & USB_SIE_BUS_RESET) {
+            /* Guest ISR acks bus reset (W1C); the host gates the first
+             * SETUP on this (see test_usb_ep0_status_stage_after_reset_ack). */
+            rv_mem_write32(&bus, USBCTRL_REGS_BASE + USB_SIE_STATUS, USB_SIE_BUS_RESET);
+        }
         if (sie & USB_SIE_SETUP_REC) {
             uint32_t bm = rv_mem_read8(&bus, USBCTRL_DPRAM_BASE + 0);
             uint32_t req = rv_mem_read8(&bus, USBCTRL_DPRAM_BASE + 1);
@@ -27328,6 +27401,7 @@ int main(void) {
     RUN_TEST(test_usb_cdc_stdio_active_requires_bidirectional_console);
     RUN_TEST(test_usb_cdc_rx_push_requires_ready_console);
     RUN_TEST(test_usb_multipacket_in_keeps_per_packet_len);
+    RUN_TEST(test_usb_ep0_status_stage_after_reset_ack);
     END_CATEGORY("USB Controller");
 
     BEGIN_CATEGORY("Flash ROM Functions");
