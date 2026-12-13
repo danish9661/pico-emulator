@@ -728,13 +728,12 @@ modes: `-net-live` (W5500), `-net-live6300` (W6300).
   MSP) as a task and later hit `prvTaskExitError` at 0x1001824C.
   Tail-chaining now preserves the triggering return LR; RP2350
   SliderMC runs real PendSV/SysTick task switches on both cores past
-  5M steps with no BKPT panic (no banner yet — that is gated on the
-  USB CDC path, unchanged). On RP2040 USB
-  enumeration completes every transfer (enum=17, ctrl DONE incl.
-  SET_CONFIGURATION and CDC line coding in 19/19 traced runs; the
-  earlier ctrl=3 stall does not reproduce on current main), but the
-  app then idles (both cores in FreeRTOS idle/WFE) with no CDC
-  traffic, so the `# MC V1` banner is not yet reachable.
+  5M steps with no BKPT panic. The `# MC V1` banner now prints on
+  both archs (threaded `-cores 2`): a WFE-parked core's SysTick now
+  free-runs through sleep by the peer-executed cycle delta, so the
+  guest tick advances and `setup()`/`delay()` complete (cooperative
+  mode reaches the banner too, just slower). App-level motion
+  behaviour beyond the banner is not yet evidenced.
 - **No live RP2350 MAXRAM firmware verified**: XIP-SRAM UF2 windows
   load and boot (pico-debug-maxram reaches USB enumeration); RP2350
   window coverage is synthetic-test only, and no CMSIS-DAP host
