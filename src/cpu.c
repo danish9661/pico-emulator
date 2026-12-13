@@ -3482,6 +3482,7 @@ void cpu_reset_core(int core_id) {
      * desyncs one board's lane forever. (is_wfi was missed here
      * before: a reset during sleep never woke.) */
     c->is_wfi = 0;
+    c->wfe_event = 0;
     c->faultmask = 0;
     c->in_handler_mode = 0;
     c->current_irq = 0xFFFFFFFF;
@@ -3710,13 +3711,52 @@ int sio_core1_bootrom_handle_fifo_write(uint32_t val) {
         return 0;
     }
 
+    /* Bootrom echoes every word back to core0 (readiness/lockout
+     * handshakes depend on it), but only the launch cmd_sequence
+     * {0,0,1,vtor,sp,entry} (pico-sdk multicore_launch_core1_raw)
+     * launches core1. launch_count is the sequence state: 0/1/2 =
+     * leading 0s / expecting 1, 3/4/5 = collecting vtor/sp/entry into
+     * launch_words[3..5]. Counting arbitrary pre-launch writes (e.g.
+     * multicore lockout magics 0x73a8831e during flash ops in guest
+     * setup(), before core1 is launched) launched core1 with garbage
+     * VTOR/SP/PC and then stopped echoing the real handshake —
+     * GP2040-CE deadlocked in multicore_launch_core1's pop, so its
+     * tud_task() loop never ran and USB enumeration stalled arming
+     * EP0 IN for the first GET_DESCRIPTOR. */
     fifo_try_push(CORE0, val);
-
-    if (core1_bootrom.launch_count < 6) {
-        core1_bootrom.launch_words[core1_bootrom.launch_count++] = val;
+    {
+        int launch_now = 0;
+        switch (core1_bootrom.launch_count) {
+        case 0: /* idle: 0 = readiness ping, 1 = launch */
+        case 1: /* saw ping(s), expecting launch 1 */
+            if (val == 1)
+                core1_bootrom.launch_count = 3;
+            else
+                core1_bootrom.launch_count = (val == 0) ? 1 : 0;
+            break;
+        case 2:
+            core1_bootrom.launch_count = 0;
+            break;
+        case 3:
+            core1_bootrom.launch_words[3] = val;
+            core1_bootrom.launch_count = 4;
+            break;
+        case 4:
+            core1_bootrom.launch_words[4] = val;
+            core1_bootrom.launch_count = 5;
+            break;
+        case 5:
+            core1_bootrom.launch_words[5] = val;
+            launch_now = 1;
+            break;
+        default:
+            core1_bootrom.launch_count = 0;
+            break;
+        }
+        if (!launch_now) return 1;
     }
 
-    if (core1_bootrom.launch_count == 6) {
+    {
         memset(cores[CORE1].r, 0, sizeof(cores[CORE1].r));
         cores[CORE1].vtor = core1_bootrom.launch_words[3];
         cores[CORE1].r[13] = core1_bootrom.launch_words[4];

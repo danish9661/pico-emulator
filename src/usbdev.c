@@ -291,7 +291,12 @@ int usbhost_post_config_setup(void) {
         msc_clear_guest_host_state();
         return 1;
     }
-    return 0; /* fall through to CDC setup in usb.c */
+    /* Vendor/other personalities (e.g. GP2040-CE's vendor-class
+     * XInput/WebUSB interface, no CDC/HID/MSC): enumeration is complete
+     * once configured; the generic endpoint pump loopbacks vendor bulk/
+     * interrupt endpoints. Sending the CDC SET_LINE_CODING tail here
+     * would target a nonexistent CDC interface and stall EP0. */
+    return 1;
 }
 
 /* HID class requests (control EP0, IN fills data). */

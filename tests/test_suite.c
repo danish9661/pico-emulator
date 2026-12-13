@@ -41,6 +41,7 @@
 #include "dma.h"
 #include "pio.h"
 #include "usb.h"
+#include "usbdev.h"
 #include "swd.h"
 #include "rtc.h"
 #include "sdcard.h"
@@ -4805,6 +4806,137 @@ TEST(test_usb_rp2040_pwr_override_no_vbus) {
     ASSERT_EQ(0, usb_read32(USBCTRL_REGS_BASE + USB_INTR) & USB_INTR_VBUS_DETECT,
               "RP2040 mode: no VBUS_DETECT intr bit");
     membus_rp2350_mode = saved_mode;
+    PASS();
+}
+
+/* Regression (GP2040-CE): the CDC-oriented host model sent SET_INTERFACE
+ * alt=0 unconditionally after SET_CONFIGURATION. GP2040-CE's default
+ * personality is a single vendor-class (0xFF) XInput/WebUSB interface
+ * with no alternate settings; its TinyUSB stalls EP0 on SET_INTERFACE
+ * (reads the SETUP, never arms the status-IN ZLP), wedging enumeration
+ * at ctrl=WAIT_STATUS_IN forever. A real host never sends SET_INTERFACE
+ * to single-alt HID/vendor devices. Vendor-only configs must skip it
+ * and reach ACTIVE; CDC configs must still send it. */
+TEST(test_usb_enum_vendor_skips_set_interface) {
+    /* Vendor-only config (GP2040-CE default shape): one FF interface,
+     * two interrupt endpoints. */
+    static const uint8_t vendor_cfg[] = {
+        0x09,0x02,0x30,0x00, 0x01,0x01,0x00,0x80,0xFA,
+        0x09,0x04,0x00,0x00, 0x02,0xFF,0x5D,0x01,0x00,
+        0x07,0x05,0x81,0x03, 0x20,0x00,0x01,
+        0x07,0x05,0x01,0x03, 0x20,0x00,0x08,
+        0x10,0x21,0x10,0x01,0x01,0x24,0x81,0x14,0x03,0x00,0x03,0x13,0x01,0x00,0x03,0x00,
+    };
+    usb_init();
+    usbhost_parse_config(vendor_cfg, (int)sizeof(vendor_cfg));
+    ASSERT_TRUE(usbhost_has_class(0xFF), "vendor config parsed");
+    ASSERT_EQ(0, usbhost_has_class(0x02), "no CDC comm interface");
+    ASSERT_EQ(1, usbhost_post_config_setup(), "vendor personality is handled (no CDC tail)");
+
+    usb_state.main_ctrl = USB_MAIN_CTRL_EN;
+    usb_state.enum_state = USB_ENUM_SET_CONFIG;
+    usb_state.ctrl_state = USB_CTRL_DONE;
+    usb_state.delay = 0;
+    usb_state.dpram[0] = 0; usb_state.dpram[1] = 0;
+    usb_step();
+    ASSERT_EQ(USB_ENUM_ACTIVE, (int)usb_state.enum_state, "vendor enum reaches ACTIVE");
+    ASSERT_EQ(0, usb_state.dpram[1], "no SET_INTERFACE SETUP injected");
+    ASSERT_EQ(USB_CTRL_IDLE, (int)usb_state.ctrl_state, "ctrl idle at ACTIVE");
+
+    /* CDC config must still get SET_INTERFACE (cdc_iface from parse). */
+    static const uint8_t cdc_cfg[] = {
+        0x09,0x02,0x30,0x00, 0x02,0x01,0x00,0x80,0xFA,
+        0x09,0x04,0x00,0x00, 0x01,0x02,0x02,0x01,0x00,
+        0x07,0x05,0x81,0x03, 0x08,0x00,0x10,
+        0x09,0x04,0x01,0x00, 0x02,0x0A,0x00,0x00,0x00,
+        0x07,0x05,0x02,0x02, 0x40,0x00,0x00,
+        0x07,0x05,0x82,0x02, 0x40,0x00,0x00,
+    };
+    usb_init();
+    usbhost_parse_config(cdc_cfg, (int)sizeof(cdc_cfg));
+    ASSERT_TRUE(usbhost_has_class(0x0A), "CDC data class parsed");
+    ASSERT_EQ(0, usbhost_post_config_setup(), "CDC personality keeps the line-coding tail");
+
+    usb_state.main_ctrl = USB_MAIN_CTRL_EN;
+    usb_state.enum_state = USB_ENUM_SET_CONFIG;
+    usb_state.ctrl_state = USB_CTRL_DONE;
+    usb_state.delay = 0;
+    usb_state.dpram[0] = 0; usb_state.dpram[1] = 0;
+    usb_step();
+    ASSERT_EQ(USB_ENUM_SET_INTERFACE, (int)usb_state.enum_state, "CDC enum sends SET_INTERFACE");
+    ASSERT_EQ(0x0B, usb_state.dpram[1], "SET_INTERFACE bRequest on the wire");
+    PASS();
+}
+
+/* Regression (GP2040-CE core1 launch deadlock): the bootrom FIFO handler
+ * counted *every* pre-launch FIFO write toward the 6-word launch
+ * sequence and echoed each back. GP2040-CE performs multicore lockout
+ * handshakes (request ids 0x73a8831e...) during flash ops in setup(),
+ * before core1 exists — those four writes filled launch_words[0..3],
+ * the first two launch words {0,0} completed a garbage launch
+ * (core1 PC=0/SP=0), the handler stopped waiting (and echoing), and
+ * core0 deadlocked in multicore_launch_core1's pop before its
+ * tud_task() loop ever ran. Only {0,0,1,vtor,sp,entry} may launch;
+ * everything else echoes without counting. */
+TEST(test_core1_bootrom_launch_only_on_cmd_sequence) {
+    reset_cpu();
+    sio_set_core1_reset(0); /* core1 out of reset into bootrom wait (pushes readiness 0) */
+    { uint32_t junk; while (fifo_try_pop(CORE0, &junk)) { } } /* drain announce + stale words */
+    ASSERT_TRUE(cores[CORE1].is_halted, "core1 halted before launch");
+
+    /* Pre-launch lockout traffic: echoed, but never launches. */
+    static const uint32_t lockout_ids[] = { 0x73a8831eu, 0x73a8831eu, 0x8c577ce1u, 0x8c577ce1u };
+    for (int i = 0; i < 4; i++) {
+        ASSERT_EQ(1, sio_core1_bootrom_handle_fifo_write(lockout_ids[i]), "bootrom consumes lockout write");
+        ASSERT_EQ((int)lockout_ids[i], (int)fifo_pop(CORE0), "bootrom echoes lockout word");
+        ASSERT_TRUE(cores[CORE1].is_halted, "lockout traffic must not launch core1");
+    }
+
+    /* The real launch sequence. */
+    static const uint32_t seq[] = { 0u, 0u, 1u, 0x20000000u, 0x20004000u, 0x10000101u };
+    for (int i = 0; i < 6; i++) {
+        sio_core1_bootrom_handle_fifo_write(seq[i]);
+        if (i < 5) fifo_pop(CORE0); /* drain echoes; entry echo may stay queued */
+    }
+    ASSERT_EQ(0, cores[CORE1].is_halted, "launch sequence starts core1");
+    ASSERT_EQ(0x20000000, (int)cores[CORE1].vtor, "core1 VTOR from launch word 3");
+    ASSERT_EQ(0x20004000, (int)cores[CORE1].sp_msp, "core1 SP from launch word 4");
+    ASSERT_EQ(0x10000100, (int)(cores[CORE1].r[15] & ~1u), "core1 PC from launch word 5 (thumb bit clear)");
+
+    sio_set_core1_reset(1); /* park core1 again for later tests */
+    PASS();
+}
+
+/* Regression (WFE event register): SEV must latch in each core's event
+ * register so a WFE executed after the SEV (the classic FIFO_ST-check ->
+ * peer push+SEV -> WFE race) returns immediately instead of sleeping
+ * forever. Without the latch the peer core sleeps through the event
+ * while the sender blocks waiting for its FIFO response. */
+TEST(test_wfe_event_register_latches_sev) {
+    reset_cpu();
+    set_active_core(CORE0);
+    cores[CORE0].is_wfi = 0;
+    cores[CORE0].wfe_event = 0;
+    cores[CORE1].is_wfi = 0;
+    cores[CORE1].wfe_event = 0;
+
+    instr_wfe(0);
+    ASSERT_EQ(1, cores[CORE0].is_wfi, "WFE with no event sleeps");
+
+    instr_sev(0);
+    ASSERT_EQ(0, cores[CORE0].is_wfi, "SEV wakes a sleeping core");
+    ASSERT_EQ(0, cores[CORE0].wfe_event, "wake consumes the sleeping core's event");
+    ASSERT_EQ(1, cores[CORE1].wfe_event, "SEV latches the running peer's event register");
+
+    /* Race shape: event arrives while awake, before the WFE. */
+    cores[CORE0].is_wfi = 0;
+    instr_sev(0);
+    ASSERT_EQ(1, cores[CORE0].wfe_event, "SEV latches own event register");
+    instr_wfe(0);
+    ASSERT_EQ(0, cores[CORE0].is_wfi, "WFE returns immediately on latched event");
+    ASSERT_EQ(0, cores[CORE0].wfe_event, "WFE consumes the latched event");
+    instr_wfe(0);
+    ASSERT_EQ(1, cores[CORE0].is_wfi, "next WFE sleeps again");
     PASS();
 }
 
@@ -28279,6 +28411,9 @@ int main(void) {
     RUN_TEST(test_usb_rp2350_pwr_override_presents_vbus);
     RUN_TEST(test_usb_rp2350_vbus_irq_then_pullup_enumerates);
     RUN_TEST(test_usb_rp2040_pwr_override_no_vbus);
+    RUN_TEST(test_usb_enum_vendor_skips_set_interface);
+    RUN_TEST(test_core1_bootrom_launch_only_on_cmd_sequence);
+    RUN_TEST(test_wfe_event_register_latches_sev);
     END_CATEGORY("USB Controller");
 
     BEGIN_CATEGORY("Flash ROM Functions");
