@@ -379,6 +379,13 @@ void nvic_disable_irq(uint32_t irq);
 void nvic_set_pending(uint32_t irq);
 void nvic_clear_pending(uint32_t irq);
 void nvic_set_priority(uint32_t irq, uint8_t priority);
+/* Implemented priority bits per byte: RP2350 Cortex-M33 implements the
+ * top 4 bits of each priority byte (0xF0; Pico SDK M33_NVIC_IPRn PRI_Nx
+ * fields are [31:28]/[23:20]/[15:12]/[7:4]); RP2040 Cortex-M0+ implements
+ * the top 2 (0xC0). Guests probe this readback (e.g. FreeRTOS SMP port
+ * writes 0xFF to SHPR2 and fatal-errors if bit 0x10 is missing), so the
+ * mask must follow the chip mode, not a hard-coded 2-bit constant. */
+uint8_t nvic_priority_mask(void);
 
 /* Two-word bit helpers: word = irq>>5, bit = irq&31. All NVIC bit
  * operations (enable/pending/iabr/active) go through these so IRQs

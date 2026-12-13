@@ -166,6 +166,11 @@ typedef struct {
      * the two stacks. Appended at the end for savestate compat. */
     uint32_t sp_msp;
     uint32_t sp_psp;
+    /* BASEPRI (ARMv8-M, per core like PRIMASK): nonzero masks
+     * configurable exceptions with priority >= basepri. Was a single
+     * global (m33_basepri), which let one core's critical section
+     * block the other core's IRQs (SliderMC SMP deadlock). */
+    uint32_t basepri;
 
 } cpu_state_t;
 
@@ -288,6 +293,7 @@ typedef struct {
      * by cpu_bind_core_context/cpu_step_core. */
     uint32_t sp_msp;
     uint32_t sp_psp;
+    uint32_t basepri;
 
 } cpu_state_dual_t;
 
@@ -486,6 +492,7 @@ typedef struct {
     uint64_t dcp_ns_pending;
     uint32_t sp_msp;
     uint32_t sp_psp;
+    uint32_t basepri;
 } cpu_bind_context_t;
 
 /* Initialization */

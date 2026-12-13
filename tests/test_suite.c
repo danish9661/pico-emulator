@@ -1044,6 +1044,72 @@ TEST(test_nvic_exception_priority_lookup) {
  * SCB Register Tests
  * ======================================================================== */
 
+TEST(test_rp2350_priority_bits_probe) {
+    /* SliderMC RP2350 (FreeRTOS SMP port) writes 0xFF000000 to SHPR2,
+     * reads it back and fatal-errors unless bit 0x10 survives. RP2350
+     * Cortex-M33 implements 4 priority bits (mask 0xF0); RP2040 M0+
+     * implements 2 (0xC0). The emulator previously hard-coded 0xC0,
+     * so the probe always failed on RP2350 ("Fatal error" panic). */
+    reset_cpu();
+    int saved_mode = membus_rp2350_mode;
+    membus_rp2350_mode = 1;
+    nvic_write_register(SCB_SHPR2, 0xFF000000u);
+    uint32_t v = nvic_read_register(SCB_SHPR2);
+    ASSERT_EQ(0xF0000000u, v, "RP2350 SHPR2 readback keeps top 4 bits");
+    ASSERT_TRUE(((v >> 24) & 0x10) != 0, "probe bit 0x10 must survive on RP2350");
+    ASSERT_EQ(0xF0, nvic_get_exception_priority(EXC_SVCALL), "SVC priority masked to 4 bits");
+    nvic_write_register(SCB_SHPR3, 0xFFFFFFFFu);
+    ASSERT_EQ(0xF0F00000u, nvic_read_register(SCB_SHPR3), "RP2350 SHPR3 readback keeps top 4 bits per byte");
+    nvic_write_register(NVIC_IPR, 0xFFFFFFFFu);
+    ASSERT_EQ(0xF0, nvic_states[0].priority[0], "RP2350 IPR priority masked to 4 bits");
+    ASSERT_EQ(0xF0, nvic_priority_mask(), "RP2350 priority mask is 0xF0");
+    membus_rp2350_mode = 0;
+    nvic_write_register(SCB_SHPR2, 0xFF000000u);
+    ASSERT_EQ(0xC0000000u, nvic_read_register(SCB_SHPR2), "RP2040 M0+ keeps 2-bit priority mask");
+    ASSERT_EQ(0xC0, nvic_priority_mask(), "RP2040 priority mask is 0xC0");
+    membus_rp2350_mode = saved_mode;
+    PASS();
+}
+
+TEST(test_basepri_per_core_bind) {
+    /* BASEPRI is per-core (like PRIMASK): core0 in a critical section
+     * must not block core1's IRQs. The old single global let one
+     * core's BASEPRI mask the other core (SliderMC SMP stall). */
+    reset_cpu();
+    cpu_bind_context_t ctx;
+    ASSERT_TRUE(cpu_bind_core_context(CORE0, &ctx), "bind core0");
+    cpu.basepri = 0x40;
+    cpu_unbind_core_context(CORE0, &ctx);
+    ASSERT_EQ(0x40, cores[CORE0].basepri, "core0 BASEPRI saved at unbind");
+    ASSERT_TRUE(cpu_bind_core_context(CORE1, &ctx), "bind core1");
+    ASSERT_EQ(0, cpu.basepri, "core1 BASEPRI unaffected by core0");
+    cpu.basepri = 0x10;
+    cpu_unbind_core_context(CORE1, &ctx);
+    ASSERT_EQ(0x10, cores[CORE1].basepri, "core1 BASEPRI saved at unbind");
+    ASSERT_TRUE(cpu_bind_core_context(CORE0, &ctx), "rebind core0");
+    ASSERT_EQ(0x40, cpu.basepri, "core0 BASEPRI restored after core1 bind");
+    cpu_unbind_core_context(CORE0, &ctx);
+    cpu.basepri = 0;
+    cores[CORE0].basepri = 0;
+    cores[CORE1].basepri = 0;
+    PASS();
+}
+
+TEST(test_excl_store_invalidates_other_core) {
+    /* Global-monitor semantics: when core0's STREX wins, core1's
+     * reservation for the same address must be invalidated at store
+     * time — otherwise both cores can acquire the same spinlock
+     * (SliderMC SMP pxCurrentTCBs corruption). */
+    reset_cpu();
+    arm_excl_set(0, 0x20001000u);
+    arm_excl_set(1, 0x20001000u);
+    ASSERT_TRUE(arm_excl_store(0, 0x20001000u), "first STREX wins");
+    ASSERT_TRUE(!arm_excl_store(1, 0x20001000u), "loser reservation invalidated by winner");
+    arm_excl_set(1, 0x20001004u);
+    ASSERT_TRUE(arm_excl_store(1, 0x20001004u), "different address still acquires");
+    PASS();
+}
+
 TEST(test_scb_shpr_registers) {
     reset_cpu();
     mem_write32(SCB_SHPR3, 0xC0C00000);
@@ -11819,23 +11885,22 @@ TEST(test_m33_cpuid) {
 
 TEST(test_m33_basepri) {
     reset_cpu();
-    extern uint32_t m33_basepri;
-    m33_basepri = 0;
+    cpu.basepri = 0;
     /* MSR BASEPRI, R0 (SYSm=0x11) — set BASEPRI to 0x40 */
     cpu.r[0] = 0x40;
     instr_msr_32(0, 0x11);
-    ASSERT_EQ(0x40, m33_basepri, "BASEPRI should be set to 0x40");
+    ASSERT_EQ(0x40, cpu.basepri, "BASEPRI should be set to 0x40");
     /* MRS R1, BASEPRI (SYSm=0x11) */
     instr_mrs_32(1, 0x11);
     ASSERT_EQ(0x40, cpu.r[1], "MRS BASEPRI should read 0x40");
     /* BASEPRI_MAX: only increases threshold */
     cpu.r[0] = 0x20;
     instr_msr_32(0, 0x12);  /* BASEPRI_MAX */
-    ASSERT_EQ(0x40, m33_basepri, "BASEPRI_MAX with lower value should not decrease");
+    ASSERT_EQ(0x40, cpu.basepri, "BASEPRI_MAX with lower value should not decrease");
     cpu.r[0] = 0x80;
     instr_msr_32(0, 0x12);
-    ASSERT_EQ(0x80, m33_basepri, "BASEPRI_MAX with higher value should increase");
-    m33_basepri = 0;
+    ASSERT_EQ(0x80, cpu.basepri, "BASEPRI_MAX with higher value should increase");
+    cpu.basepri = 0;
     PASS();
 }
 
@@ -27383,6 +27448,9 @@ int main(void) {
     RUN_TEST(test_nvic_priority_preemption_blocked);
     RUN_TEST(test_nvic_priority_preemption_allowed);
     RUN_TEST(test_nvic_exception_priority_lookup);
+    RUN_TEST(test_rp2350_priority_bits_probe);
+    RUN_TEST(test_basepri_per_core_bind);
+    RUN_TEST(test_excl_store_invalidates_other_core);
     END_CATEGORY("NVIC Priority Preemption");
 
     BEGIN_CATEGORY("SCB Registers");

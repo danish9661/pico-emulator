@@ -707,10 +707,20 @@ modes: `-net-live` (W5500), `-net-live6300` (W6300).
   driver reprograms SysTick to its maximum reload — no banner/REPL yet.
   The earlier pre-banner halt is fixed (ARMv8-M CPACR `01` = enabled).
 - **SliderMC (FreeRTOS dual-core)**: banked MSP/PSP exception handling
-  is modeled (the original callee-clobber crash is fixed); remaining
-  gaps are a guest abort lockup in the SysTick/scheduler-start path on
-  RP2350 and an EP0 status-stage stall (ctrl=3) on RP2040 — no banner
-  yet on either.
+  is modeled (the original callee-clobber crash is fixed). RP2350 NVIC
+  priorities now use the correct 4-bit mask (0xF0; RP2040 keeps 0xC0),
+  BASEPRI is per-core and enforced in dispatch, and a winning STREX
+  invalidates the other core's reservation. The guest's SHPR2
+  priority-bits probe at 0x100182A4 now passes and the SVC
+  scheduler-start path executes with real task switches on both
+  cores; it still ends in the port's `prvTaskExitError` assert
+  (a PendSV later restores the scheduler-start thread's saved frame
+  as if it were a task) — no banner yet on RP2350. On RP2040 USB
+  enumeration completes every transfer (enum=17, ctrl DONE incl.
+  SET_CONFIGURATION and CDC line coding in 19/19 traced runs; the
+  earlier ctrl=3 stall does not reproduce on current main), but the
+  app then idles (both cores in FreeRTOS idle/WFE) with no CDC
+  traffic, so the `# MC V1` banner is not yet reachable.
 - **RAM-only UF2 images are rejected**: the loader targets flash only
   (SRAM-target UF2s such as pico2-debug fail the load bounds check);
   the bootrom's SRAM-image path is not modeled.

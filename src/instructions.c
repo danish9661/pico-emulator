@@ -926,13 +926,16 @@ void instr_msr_32(uint8_t rn, uint8_t sysm) {
         case 0x11: /* BASEPRI (M33/M4 only) */
         case 0x12: /* BASEPRI_MAX — write only if new value > current */
         {
-            extern uint32_t m33_basepri;
+            /* RP2350 M33 BASEPRI implements only the top 4 bits (same
+             * priority-width rule as the NVIC registers). Per-core
+             * (cpu.basepri, swapped with the core context). */
+            uint32_t bv = val & (membus_rp2350_mode ? 0xF0u : 0xFFu);
             if (sysm == 0x12) {
                 /* BASEPRI_MAX: only increase the threshold */
-                if ((val & 0xFF) > m33_basepri || m33_basepri == 0)
-                    m33_basepri = val & 0xFF;
+                if (bv > cpu.basepri || cpu.basepri == 0)
+                    cpu.basepri = bv;
             } else {
-                m33_basepri = val & 0xFF;
+                cpu.basepri = bv;
             }
             break;
         }
@@ -988,8 +991,7 @@ void instr_mrs_32(uint8_t rd, uint8_t sysm) {
         case 0x11: /* BASEPRI (M33/M4 only) */
         case 0x12: /* BASEPRI_MAX */
         {
-            extern uint32_t m33_basepri;
-            val = m33_basepri;
+            val = cpu.basepri;
             break;
         }
         case 0x13: /* FAULTMASK */
