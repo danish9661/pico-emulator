@@ -24,11 +24,12 @@ static uint32_t rd32(const uint8_t *p) {
  * image type, load map) and *link_out (signed byte offset of the next
  * block from this block's start; 0 = loop to self), returns 1. */
 static int picobin_parse_block(const uint8_t *flash, uint32_t scan_size,
-                               uint32_t pos, picobin_info_t *blk,
+                               uint32_t pos, uint32_t base_addr,
+                               picobin_info_t *blk,
                                int32_t *link_out) {
     memset(blk, 0, sizeof(*blk));
     blk->selected_partition = -1;
-    blk->block_addr = PICOBIN_FLASH_BASE + pos;
+    blk->block_addr = base_addr + pos;
 
     uint32_t item_pos = pos + 4;
     int first_item = 1;
@@ -118,7 +119,7 @@ static int picobin_parse_block(const uint8_t *flash, uint32_t scan_size,
                     e->storage_addr = storage_rel;
                 } else {
                     /* Relative to the LOAD_MAP item address. */
-                    e->storage_addr = PICOBIN_FLASH_BASE + item_pos + storage_rel;
+                    e->storage_addr = base_addr + item_pos + storage_rel;
                 }
                 if (absolute) {
                     /* Third word is the end of the runtime region. */
@@ -288,7 +289,8 @@ static int picobin_parse_partition_image(const uint8_t *flash,
         if (rd32(&flash[p]) != PICOBIN_BLOCK_START) continue;
         picobin_info_t blk;
         int32_t link = 0;
-        if (!picobin_parse_block(flash, scan_size, p, &blk, &link)) continue;
+        if (!picobin_parse_block(flash, scan_size, p, PICOBIN_FLASH_BASE,
+                                 &blk, &link)) continue;
         if (!picobin_block_matches_want(&blk, part, want_riscv)) continue;
         *out = blk;
         *out_off = p;
@@ -323,8 +325,11 @@ static int picobin_try_partitions(const uint8_t *flash, uint32_t bound,
     return -1;
 }
 
-picobin_info_t picobin_scan_arch(const uint8_t *flash, uint32_t scan_size,
-                                 int want_riscv) {
+static picobin_info_t picobin_scan_arch_impl(const uint8_t *flash,
+                                             uint32_t scan_size,
+                                             int want_riscv,
+                                             uint32_t base_addr,
+                                             int allow_partitions) {
     picobin_info_t info;
     memset(&info, 0, sizeof(info));
     info.selected_partition = -1;
@@ -351,7 +356,7 @@ picobin_info_t picobin_scan_arch(const uint8_t *flash, uint32_t scan_size,
 
         picobin_info_t blk;
         int32_t link = 0;
-        if (!picobin_parse_block(flash, scan_size, bpos, &blk, &link)) {
+        if (!picobin_parse_block(flash, scan_size, bpos, base_addr, &blk, &link)) {
             if (have_first) break; /* bad later block: stop the loop */
             pos = bpos + 4;        /* keep searching for the first block */
             continue;
@@ -431,7 +436,7 @@ picobin_info_t picobin_scan_arch(const uint8_t *flash, uint32_t scan_size,
      * partition qualifies, the legacy selection stands (robustness
      * deviation: the bootrom would halt) with the table summary
      * attached for diagnosis. */
-    if (table_index >= 0) {
+    if (allow_partitions && table_index >= 0) {
         const picobin_info_t *tbl = &chain_blocks[table_index];
         int part_selected = -1;
         picobin_info_t part_blk;
@@ -479,6 +484,23 @@ picobin_info_t picobin_scan_arch(const uint8_t *flash, uint32_t scan_size,
         fprintf(stderr, "[PICOBIN] No picobin block found in first %u bytes\n", scan_size);
     }
     return info;
+}
+
+picobin_info_t picobin_scan_arch(const uint8_t *flash, uint32_t scan_size,
+                                 int want_riscv) {
+    return picobin_scan_arch_impl(flash, scan_size, want_riscv,
+                                  PICOBIN_FLASH_BASE, 1);
+}
+
+picobin_info_t picobin_scan_arch_base(const uint8_t *buf, uint32_t base_addr,
+                                      uint32_t scan_size, int want_riscv) {
+    if (!buf) {
+        picobin_info_t info;
+        memset(&info, 0, sizeof(info));
+        info.selected_partition = -1;
+        return info;
+    }
+    return picobin_scan_arch_impl(buf, scan_size, want_riscv, base_addr, 0);
 }
 
 picobin_info_t picobin_scan_arch_extended(const uint8_t *flash,
@@ -588,7 +610,8 @@ int picobin_scan_all(const uint8_t *flash, uint32_t scan_size,
         if (rd32(&flash[p]) != PICOBIN_BLOCK_START) continue;
         picobin_info_t blk;
         int32_t link = 0;
-        if (!picobin_parse_block(flash, scan_size, p, &blk, &link)) continue;
+        if (!picobin_parse_block(flash, scan_size, p, PICOBIN_FLASH_BASE,
+                                 &blk, &link)) continue;
         /* Skip duplicate hits inside an already-collected block. */
         int dup = 0;
         for (int i = 0; i < n; i++)

@@ -672,6 +672,319 @@ TEST(test_uf2_loader_rejects_oversized_payload) {
     PASS();
 }
 
+/* RAM-target UF2 helpers: emit one 256-byte UF2 block. */
+static void ramuf2_write_block(uint8_t *out, uint32_t target, uint32_t family,
+                               const uint8_t *payload, uint32_t block_no,
+                               uint32_t num_blocks) {
+    memset(out, 0, 512);
+    write_le32(out, 0, 0x0A324655);
+    write_le32(out, 4, 0x9E5D5157);
+    write_le32(out, 8, UF2_FLAG_FAMILY_PRESENT);
+    write_le32(out, 12, target);
+    write_le32(out, 16, 256);
+    write_le32(out, 20, block_no);
+    write_le32(out, 24, num_blocks);
+    write_le32(out, 28, family);
+    memcpy(out + 32, payload, 256);
+    write_le32(out, 508, 0x0AB16F30);
+}
+
+static void ramuf2_picobin_entry(uint8_t *payload, uint32_t off,
+                                 uint32_t pc, uint32_t sp) {
+    write_le32(payload, off + 0, PICOBIN_BLOCK_START);
+    write_le32(payload, off + 4,
+               (uint32_t)PICOBIN_ITEM_IMAGE_TYPE | (2u << 8) |
+               ((uint32_t)(PICOBIN_IMAGE_TYPE_EXE | PICOBIN_EXE_CPU_ARM |
+                           PICOBIN_EXE_CHIP_RP2350) << 16));
+    write_le32(payload, off + 12,
+               (uint32_t)PICOBIN_ITEM_ENTRY_POINT | (3u << 8));
+    write_le32(payload, off + 16, pc);
+    write_le32(payload, off + 20, sp);
+    write_le32(payload, off + 24, (uint32_t)PICOBIN_ITEM_LAST);
+    write_le32(payload, off + 28, 0);
+    write_le32(payload, off + 32, PICOBIN_BLOCK_END);
+}
+
+static void ramuf2_picobin_type_only(uint8_t *payload, uint32_t off) {
+    write_le32(payload, off + 0, PICOBIN_BLOCK_START);
+    write_le32(payload, off + 4,
+               (uint32_t)PICOBIN_ITEM_IMAGE_TYPE | (2u << 8) |
+               ((uint32_t)(PICOBIN_IMAGE_TYPE_EXE | PICOBIN_EXE_CPU_ARM |
+                           PICOBIN_EXE_CHIP_RP2350 |
+                           PICOBIN_EXE_SECURITY_S) << 16));
+    write_le32(payload, off + 12, (uint32_t)PICOBIN_ITEM_LAST);
+    write_le32(payload, off + 16, 0);
+    write_le32(payload, off + 20, PICOBIN_BLOCK_END);
+}
+
+TEST(test_uf2_loader_ram_rp2350_entry_point) {
+    /* Mixed flash+SRAM UF2 (RP2350-ARM family): 2 SRAM blocks at
+     * 0x2007B000 carrying a picobin ENTRY_POINT (distinct from the
+     * vector words), 1 flash block. Blocks must land in the 520KB
+     * rp2350_sram_ptr backing, and the RAM-window entry resolution
+     * must prefer ENTRY_POINT over the RAM vector table. */
+    static uint8_t backing[520 * 1024];
+    reset_cpu();
+    memset(backing, 0, sizeof(backing));
+    uint8_t *save_sram_ptr = rp2350_sram_ptr;
+    int save_membus = membus_rp2350_mode;
+    rp2350_sram_ptr = backing;
+    membus_rp2350_mode = 1;
+
+    uint8_t payload0[256], payload1[256], flash_payload[256];
+    memset(payload0, 0x11, sizeof(payload0));
+    write_le32(payload0, 0, 0x2007C000);   /* vector SP (must lose) */
+    write_le32(payload0, 4, 0x2007B201);   /* vector reset (must lose) */
+    ramuf2_picobin_entry(payload0, 0x40, 0x2007B101, 0x2007C000);
+    memset(payload1, 0x22, sizeof(payload1));
+    memset(flash_payload, 0x33, sizeof(flash_payload));
+
+    uint8_t uf2[512 * 3];
+    ramuf2_write_block(uf2 + 0, 0x2007B000, UF2_FAMILY_RP2350_ARM,
+                       payload0, 0, 3);
+    ramuf2_write_block(uf2 + 512, 0x2007B100, UF2_FAMILY_RP2350_ARM,
+                       payload1, 1, 3);
+    ramuf2_write_block(uf2 + 1024, FLASH_BASE + 0x1000,
+                       UF2_FAMILY_RP2350_ARM, flash_payload, 2, 3);
+    FILE *f = fopen("/tmp/test_ram_rp2350.uf2", "wb");
+    ASSERT_TRUE(f != NULL, "create RAM UF2 file");
+    fwrite(uf2, 1, sizeof(uf2), f);
+    fclose(f);
+
+    int result = load_uf2("/tmp/test_ram_rp2350.uf2");
+    unlink("/tmp/test_ram_rp2350.uf2");
+    int arch = loader_detected_arch();
+    int ram_blocks = loader_ram_block_count();
+    int flash_blocks = loader_flash_block_count();
+    uint32_t lowest = loader_ram_lowest_addr();
+    uint32_t bsize = 0;
+    uint8_t *back = loader_sram_backing(&bsize);
+    uint32_t pc = 0, sp = 0, vtor = 0;
+    int entry_ok = loader_apply_ram_image_arm_entry(backing,
+                                                    sizeof(backing),
+                                                    &pc, &sp, &vtor);
+    uint8_t sram0 = backing[0x7B000 + 0x20]; /* pattern byte past vectors */
+    uint8_t sram1 = backing[0x7B100];
+    uint8_t flash_b = cpu.flash[0x1000];
+    rp2350_sram_ptr = save_sram_ptr;
+    membus_rp2350_mode = save_membus;
+
+    ASSERT_EQ(1, result, "mixed RAM+flash UF2 loads");
+    ASSERT_EQ(2, ram_blocks, "two SRAM blocks counted");
+    ASSERT_EQ(1, flash_blocks, "one flash block counted");
+    ASSERT_EQ(0x2007B000u, lowest, "lowest SRAM target recorded");
+    ASSERT_EQ(FW_ARCH_ARM_M33, arch, "RP2350-ARM arch detected");
+    ASSERT_TRUE(back == backing, "SRAM backing is the 520KB buffer");
+    ASSERT_EQ(520 * 1024, bsize, "SRAM backing size is 520KB");
+    ASSERT_EQ(0x11, sram0, "SRAM block 0 payload landed in RAM");
+    ASSERT_EQ(0x22, sram1, "SRAM block 1 payload landed in RAM");
+    ASSERT_EQ(0x33, flash_b, "flash block landed in flash");
+    ASSERT_EQ(1, entry_ok, "RAM entry resolves");
+    ASSERT_EQ(0x2007B100u, pc, "ENTRY_POINT wins over RAM vector");
+    ASSERT_EQ(0x2007C000u, sp, "ENTRY_POINT SP");
+    ASSERT_EQ(0x2007B000u, vtor, "VTOR defaults to RAM window base");
+    PASS();
+}
+
+TEST(test_uf2_loader_ram_rp2040_entry) {
+    /* RP2040 RAM-only image: no picobin. The RP2040 bootrom UF2
+     * RAM launch is safe_reboot(lowest_addr, SRAM_END): PC=image
+     * base (preboot/crt0 code installs its own SP/VTOR), NOT a
+     * vector-table read. Blocks land in cpu.ram. */
+    reset_cpu();
+    uint8_t *save_sram_ptr = rp2350_sram_ptr;
+    int save_membus = membus_rp2350_mode;
+    rp2350_sram_ptr = NULL;
+    membus_rp2350_mode = 0;
+
+    uint8_t payload0[256], payload1[256];
+    memset(payload0, 0x44, sizeof(payload0));
+    memset(payload1, 0x55, sizeof(payload1));
+
+    uint8_t uf2[512 * 2];
+    ramuf2_write_block(uf2 + 0, RAM_BASE, UF2_FAMILY_RP2040, payload0, 0, 2);
+    ramuf2_write_block(uf2 + 512, RAM_BASE + 0x100, UF2_FAMILY_RP2040,
+                       payload1, 1, 2);
+    FILE *f = fopen("/tmp/test_ram_rp2040.uf2", "wb");
+    ASSERT_TRUE(f != NULL, "create RP2040 RAM UF2 file");
+    fwrite(uf2, 1, sizeof(uf2), f);
+    fclose(f);
+
+    int result = load_uf2("/tmp/test_ram_rp2040.uf2");
+    unlink("/tmp/test_ram_rp2040.uf2");
+    int arch = loader_detected_arch();
+    int ram_blocks = loader_ram_block_count();
+    uint32_t lowest = loader_ram_lowest_addr();
+    uint32_t bsize = 0;
+    uint8_t *back = loader_sram_backing(&bsize);
+    uint32_t pc = 0, sp = 0, vtor = 0;
+    int entry_ok = loader_apply_ram_image_arm_entry(cpu.ram, RAM_SIZE,
+                                                    &pc, &sp, &vtor);
+    uint8_t b1 = cpu.ram[0x100];
+    rp2350_sram_ptr = save_sram_ptr;
+    membus_rp2350_mode = save_membus;
+
+    ASSERT_EQ(1, result, "RP2040 RAM UF2 loads");
+    ASSERT_EQ(2, ram_blocks, "two SRAM blocks counted");
+    ASSERT_EQ(RAM_BASE, lowest, "lowest SRAM target is RAM base");
+    ASSERT_EQ(FW_ARCH_ARM_M0P, arch, "RP2040 arch detected");
+    ASSERT_TRUE(back == cpu.ram, "RP2040 backing is cpu.ram");
+    ASSERT_EQ(RAM_SIZE, bsize, "RP2040 backing size is 264KB");
+    ASSERT_EQ(0x55, b1, "second RAM block payload in cpu.ram");
+    ASSERT_EQ(1, entry_ok, "RP2040 RAM entry resolves");
+    ASSERT_EQ(RAM_BASE, pc, "PC is the lowest loaded address (bootrom RAM launch)");
+    ASSERT_EQ(RAM_BASE + RAM_SIZE, sp, "SP is SRAM_END (safe_reboot handoff)");
+    ASSERT_EQ(0, vtor, "VTOR untouched (image installs its own)");
+    PASS();
+}
+
+TEST(test_uf2_loader_ram_rp2350_vector_default) {
+    /* pico2-debug shape: picobin IMAGE_TYPE only (no ENTRY_POINT,
+     * Absolute UF2 family), SP/PC in the vector table at the image
+     * base. Bootrom defaulting must supply entry from that vector;
+     * arch must come from the RAM-window picobin IMAGE_TYPE. */
+    static uint8_t backing[520 * 1024];
+    reset_cpu();
+    memset(backing, 0, sizeof(backing));
+    uint8_t *save_sram_ptr = rp2350_sram_ptr;
+    int save_membus = membus_rp2350_mode;
+    rp2350_sram_ptr = backing;
+    membus_rp2350_mode = 1;
+
+    uint8_t payload0[256];
+    memset(payload0, 0xE7, sizeof(payload0));
+    write_le32(payload0, 0, 0x2007BED0);  /* SP, as in pico2-debug */
+    write_le32(payload0, 4, 0x2007B125);  /* reset, thumb */
+    ramuf2_picobin_type_only(payload0, 0x40);
+
+    uint8_t uf2[512];
+    ramuf2_write_block(uf2, 0x2007B000, UF2_FAMILY_RP2350_ABS, payload0, 0, 1);
+    FILE *f = fopen("/tmp/test_ram_vec.uf2", "wb");
+    ASSERT_TRUE(f != NULL, "create vector-default RAM UF2 file");
+    fwrite(uf2, 1, sizeof(uf2), f);
+    fclose(f);
+
+    int result = load_uf2("/tmp/test_ram_vec.uf2");
+    unlink("/tmp/test_ram_vec.uf2");
+    int arch = loader_detected_arch();
+    uint32_t pc = 0, sp = 0, vtor = 0;
+    int entry_ok = loader_apply_ram_image_arm_entry(backing,
+                                                    sizeof(backing),
+                                                    &pc, &sp, &vtor);
+    rp2350_sram_ptr = save_sram_ptr;
+    membus_rp2350_mode = save_membus;
+
+    ASSERT_EQ(1, result, "type-only picobin RAM UF2 loads");
+    ASSERT_EQ(FW_ARCH_ARM_M33, arch,
+              "arch from RAM-window picobin (ABS family otherwise silent)");
+    ASSERT_EQ(1, entry_ok, "vector-default entry resolves");
+    ASSERT_EQ(0x2007B124u, pc, "PC from vector at window base");
+    ASSERT_EQ(0x2007BED0u, sp, "SP from vector at window base");
+    ASSERT_EQ(0x2007B000u, vtor, "VTOR defaults to window base");
+    PASS();
+}
+
+TEST(test_uf2_loader_ram_rejects_out_of_range) {
+    /* Targets past the applicable SRAM window are rejected whole:
+     * 0x20082000 is one byte past the RP2350 520KB window, and
+     * 0x20042000 is past the RP2040 264KB window for an RP2040
+     * family image (no 520KB backing adoption on an RP2040 tag). */
+    static uint8_t backing[520 * 1024];
+    reset_cpu();
+    memset(backing, 0xAA, sizeof(backing));
+    uint8_t *save_sram_ptr = rp2350_sram_ptr;
+    int save_membus = membus_rp2350_mode;
+
+    uint8_t payload[256];
+    memset(payload, 0x66, sizeof(payload));
+    uint8_t uf2[512];
+
+    rp2350_sram_ptr = backing;
+    membus_rp2350_mode = 1;
+    ramuf2_write_block(uf2, 0x20082000, UF2_FAMILY_RP2350_ARM, payload, 0, 1);
+    FILE *f = fopen("/tmp/test_ram_oob.uf2", "wb");
+    ASSERT_TRUE(f != NULL, "create OOB RAM UF2 file");
+    fwrite(uf2, 1, sizeof(uf2), f);
+    fclose(f);
+    int result1 = load_uf2("/tmp/test_ram_oob.uf2");
+    int ram1 = loader_ram_block_count();
+    uint8_t sentinel = backing[520 * 1024 - 1];
+
+    rp2350_sram_ptr = NULL;
+    membus_rp2350_mode = 0;
+    reset_cpu();
+    cpu.flash[0] = 0xA5;
+    ramuf2_write_block(uf2, RAM_BASE + RAM_SIZE, UF2_FAMILY_RP2040,
+                       payload, 0, 1);
+    f = fopen("/tmp/test_ram_oob.uf2", "wb");
+    ASSERT_TRUE(f != NULL, "recreate OOB RP2040 UF2 file");
+    fwrite(uf2, 1, sizeof(uf2), f);
+    fclose(f);
+    int result2 = load_uf2("/tmp/test_ram_oob.uf2");
+    int ram2 = loader_ram_block_count();
+    uint8_t flash0 = cpu.flash[0];
+    unlink("/tmp/test_ram_oob.uf2");
+    rp2350_sram_ptr = save_sram_ptr;
+    membus_rp2350_mode = save_membus;
+
+    ASSERT_EQ(0, result1, "block at RP2350 SRAM end rejected");
+    ASSERT_EQ(0, ram1, "no SRAM blocks counted for OOB RP2350 load");
+    ASSERT_EQ(0xAA, sentinel, "520KB backing untouched by OOB block");
+    ASSERT_EQ(0, result2, "block past RP2040 RAM top rejected");
+    ASSERT_EQ(0, ram2, "no SRAM blocks counted for OOB RP2040 load");
+    ASSERT_EQ(0xA5, flash0, "flash untouched by rejected RAM blocks");
+    PASS();
+}
+
+TEST(test_picobin_load_map_ram_no_clobber) {
+    /* LOAD_MAP application over a UF2-loaded SRAM image (absolute
+     * form): a flash segment is copied to SRAM, an SRAM->same-SRAM
+     * entry is a no-op that must not clobber the loaded bytes, and
+     * a storage==0 entry clears only its named .bss range. */
+    static uint8_t flash[0x2000];
+    static uint8_t sram[520 * 1024];
+    memset(flash, 0, sizeof(flash));
+    memset(sram, 0, sizeof(sram));
+    memset(sram + 0x1000, 0xA1, 256); /* loaded RAM code (entry 2 src/dst) */
+    memset(sram + 0x3000, 0xB2, 256); /* clear target (entry 3) */
+    memset(flash + 0x1000, 0xC3, 256); /* flash-resident segment */
+
+    uint32_t off = 0;
+    write_le32(flash, off + 0, PICOBIN_BLOCK_START); off += 4;
+    write_le32(flash, off, (uint32_t)PICOBIN_ITEM_IMAGE_TYPE | (2u << 8) |
+               ((uint32_t)(PICOBIN_IMAGE_TYPE_EXE | PICOBIN_EXE_CPU_ARM |
+                           PICOBIN_EXE_CHIP_RP2350) << 16)); off += 8;
+    write_le32(flash, off, (uint32_t)PICOBIN_ITEM_ENTRY_POINT | (3u << 8));
+    write_le32(flash, off + 4, 0x20001001);
+    write_le32(flash, off + 8, 0x20008000); off += 12;
+    /* LOAD_MAP absolute, 3 entries: size = 1 + 3*3 words. */
+    write_le32(flash, off, (uint32_t)PICOBIN_ITEM_LOAD_MAP | (10u << 8) |
+               (3u << 24) | (1u << 31)); off += 4;
+    write_le32(flash, off + 0, FLASH_BASE + 0x1000);
+    write_le32(flash, off + 4, 0x20002000);
+    write_le32(flash, off + 8, 0x20002100); off += 12;
+    write_le32(flash, off + 0, 0x20001000);
+    write_le32(flash, off + 4, 0x20001000);
+    write_le32(flash, off + 8, 0x20001100); off += 12;
+    write_le32(flash, off + 0, 0);
+    write_le32(flash, off + 4, 0x20003000);
+    write_le32(flash, off + 8, 0x20003100); off += 12;
+    write_le32(flash, off, (uint32_t)PICOBIN_ITEM_LAST); off += 4;
+    write_le32(flash, off, 0); off += 4;
+    write_le32(flash, off, PICOBIN_BLOCK_END); off += 4;
+
+    picobin_info_t info = picobin_scan_arch(flash, sizeof(flash), 0);
+    ASSERT_TRUE(info.found, "LOAD_MAP picobin block found");
+    ASSERT_EQ(3, info.load_map_count, "three LOAD_MAP entries parsed");
+    int applied = picobin_apply_load_map(&info, flash, sizeof(flash),
+                                         sram, sizeof(sram));
+    ASSERT_EQ(2, applied, "copy + clear applied, self-copy skipped");
+    ASSERT_EQ(0xA1, sram[0x1000], "SRAM-loaded code not clobbered");
+    ASSERT_EQ(0xC3, sram[0x2000], "flash segment copied to SRAM");
+    ASSERT_EQ(0, sram[0x3000], "clear entry zeroed its range");
+    PASS();
+}
+
 TEST(test_elf_loader_rejects_segment_overflow) {
     reset_cpu();
     uint8_t elf_data[128];
@@ -27711,6 +28024,11 @@ int main(void) {
 
     BEGIN_CATEGORY("UF2 Loader");
     RUN_TEST(test_uf2_loader_rejects_oversized_payload);
+    RUN_TEST(test_uf2_loader_ram_rp2350_entry_point);
+    RUN_TEST(test_uf2_loader_ram_rp2040_entry);
+    RUN_TEST(test_uf2_loader_ram_rp2350_vector_default);
+    RUN_TEST(test_uf2_loader_ram_rejects_out_of_range);
+    RUN_TEST(test_picobin_load_map_ram_no_clobber);
     END_CATEGORY("UF2 Loader");
 
     BEGIN_CATEGORY("ELF Loader");
