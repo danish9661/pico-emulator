@@ -95,4 +95,18 @@ int corepool_detect_host_cpus(void);
 /* Configure threaded execution quantum (clamped to a safe range). */
 void corepool_set_step_quantum(int quantum);
 
+/* WFE/WFI sleep SysTick accounting (threaded mode): a core parked in WFE
+ * executes no instructions, so its per-core SysTick would never advance
+ * through timing_tick(). corepool_wfe_sleep_begin() snapshots the shared
+ * guest-cycle counter when the core goes to sleep;
+ * corepool_wfe_sleep_advance() advances that core's SysTick by the cycles
+ * its peer executed during the sleep (SysTick free-runs through WFE on
+ * silicon) and re-arms the snapshot; returns the cycle delta (0 if the
+ * core was not sleeping). corepool_wfe_sleep_wake() clears the snapshot
+ * when the core wakes. Caller must hold the emu lock (as the thread loop
+ * does); the shared counter is only updated under that lock. */
+void corepool_wfe_sleep_begin(int core_id);
+uint64_t corepool_wfe_sleep_advance(int core_id);
+void corepool_wfe_sleep_wake(int core_id);
+
 #endif /* COREPOOL_H */

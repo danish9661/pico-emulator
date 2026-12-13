@@ -5161,6 +5161,47 @@ TEST(test_wfe_event_register_latches_sev) {
     PASS();
 }
 
+/* Regression (threaded WFE SysTick starvation, SliderMC/FreeRTOS SMP):
+ * CORE0's app task sits in vTaskDelay while IdleCore0 parks in WFE. On
+ * silicon SysTick free-runs through WFE and wakes the core every tick,
+ * but a WFE-parked core executes no instructions, so per-instruction
+ * timing never ticks its SysTick. The threaded sleep path must advance
+ * the sleeping core's SysTick by the guest cycles its peer executed.
+ * Before the fix the guest tick froze at 23, setup()'s delay(200) never
+ * returned, no app task was ever created, and no banner was printed. */
+TEST(test_corepool_wfe_sleep_advances_systick) {
+    reset_cpu();
+    set_active_core(CORE0);
+    cores[CORE0].is_wfi = 1; /* parked in WFE idle */
+    cores[CORE1].is_wfi = 0;
+
+    /* Core0 SysTick enabled, 1000-cycle period (cvr loaded to RVR). */
+    nvic_write_register(SYST_RVR, 999);
+    nvic_write_register(SYST_CVR, 0);
+    nvic_write_register(SYST_CSR, 0x07);
+    systick_tick_for_core(CORE0, 1); /* silent reload: cvr = 999 */
+    ASSERT_EQ(0, systick_states[CORE0].pending, "reload does not pend");
+
+    corepool_wfe_sleep_begin(CORE0);
+
+    /* Peer core executes 2500 guest cycles while Core0 sleeps. Its own
+     * SysTick is disabled, so only the shared guest-cycle counter moves. */
+    set_active_core(CORE1);
+    timing_advance_cycles(2500);
+    set_active_core(CORE0);
+
+    uint64_t delta = corepool_wfe_sleep_advance(CORE0);
+    ASSERT_EQ(2500, delta, "sleep advance reports peer-executed cycles");
+    ASSERT_TRUE(systick_states[CORE0].pending,
+                "peer cycles pend the sleeping core's SysTick");
+
+    corepool_wfe_sleep_wake(CORE0);
+    ASSERT_EQ(0, corepool_wfe_sleep_advance(CORE0),
+              "no advance after wake clears the snapshot");
+    cores[CORE0].is_wfi = 0;
+    PASS();
+}
+
 /* ========================================================================
  * Flash ROM Function Tests
  * ======================================================================== */
@@ -28777,6 +28818,7 @@ int main(void) {
     RUN_TEST(test_usb_enum_vendor_skips_set_interface);
     RUN_TEST(test_core1_bootrom_launch_only_on_cmd_sequence);
     RUN_TEST(test_wfe_event_register_latches_sev);
+    RUN_TEST(test_corepool_wfe_sleep_advances_systick);
     END_CATEGORY("USB Controller");
 
     BEGIN_CATEGORY("Flash ROM Functions");

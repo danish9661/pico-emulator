@@ -28,6 +28,7 @@
 #include "rtc.h"
 #include "timer.h"
 #include "usb.h"
+#include "devtools.h"
 #include "rp2350_rv/rp2350_periph.h"
 
 /*
@@ -274,6 +275,47 @@ int corepool_query_cores(void) {
 }
 
 /* ========================================================================
+ * WFE Sleep SysTick Accounting
+ *
+ * A core parked in WFE executes no instructions, so the per-instruction
+ * timing_tick() never ticks its SysTick. On silicon SysTick free-runs
+ * through WFE and wakes the core every tick period; the guest idle loop
+ * (e.g. FreeRTOS SMP idle calling __wfe) depends on that to ever leave
+ * WFE. While the core sleeps, advance its SysTick by the shared guest
+ * cycles its peer executed (global_cycle_count deltas, updated only
+ * under emu_lock). The host-elapsed trickle in the thread loop remains
+ * as the fallback when no peer is executing (all cores asleep).
+ * ======================================================================== */
+
+static uint64_t wfe_sleep_snap_cycles[2] = {0, 0};
+static int wfe_sleep_snap_valid[2] = {0, 0};
+
+void corepool_wfe_sleep_begin(int core_id) {
+    if (core_id < 0 || core_id >= NUM_CORES || wfe_sleep_snap_valid[core_id]) return;
+    wfe_sleep_snap_cycles[core_id] = global_cycle_count;
+    wfe_sleep_snap_valid[core_id] = 1;
+}
+
+uint64_t corepool_wfe_sleep_advance(int core_id) {
+    if (core_id < 0 || core_id >= NUM_CORES || !wfe_sleep_snap_valid[core_id]) return 0;
+    uint64_t now = global_cycle_count;
+    uint64_t total = now - wfe_sleep_snap_cycles[core_id];
+    uint64_t delta = total;
+    wfe_sleep_snap_cycles[core_id] = now; /* re-arm for the next wait */
+    while (delta > 0) {
+        uint32_t chunk = (delta > 0xFFFFFFFFu) ? 0xFFFFFFFFu : (uint32_t)delta;
+        systick_tick_for_core(core_id, chunk);
+        delta -= chunk;
+    }
+    return total;
+}
+
+void corepool_wfe_sleep_wake(int core_id) {
+    if (core_id < 0 || core_id >= NUM_CORES) return;
+    wfe_sleep_snap_valid[core_id] = 0;
+}
+
+/* ========================================================================
  * Core Thread Entry Point
  *
  * Each thread runs one emulated core in a tight loop:
@@ -344,6 +386,7 @@ static void *core_thread_fn(void *arg) {
                 struct timespec ts;
                 struct timespec end;
 
+                corepool_wfe_sleep_begin(core_id);
                 clock_gettime(CLOCK_MONOTONIC, &start);
                 ts = start;
                 ts.tv_nsec += 1000000;  /* 1ms */
@@ -357,7 +400,13 @@ static void *core_thread_fn(void *arg) {
                 clock_gettime(CLOCK_MONOTONIC, &end);
                 uint32_t elapsed_us = corepool_elapsed_us_from_wait(&start, &end);
 
-                if (elapsed_us > 0) {
+                /* SysTick free-runs through WFE: advance this core's tick
+                 * by the guest cycles its peer executed while it slept.
+                 * Only fall back to the host-elapsed trickle when no peer
+                 * cycles were observed (all cores asleep/halted). */
+                uint64_t wfe_guest_delta = corepool_wfe_sleep_advance(core_id);
+
+                if (wfe_guest_delta == 0 && elapsed_us > 0) {
                     uint64_t elapsed_cycles = (uint64_t)elapsed_us * timing_config.cycles_per_us;
                     if (elapsed_cycles > 0xFFFFFFFFu) {
                         elapsed_cycles = 0xFFFFFFFFu;
@@ -384,7 +433,7 @@ static void *core_thread_fn(void *arg) {
                          * fast-forward extra. Timer/RTC get the full chunk
                          * (they received nothing yet on this path). */
                         uint32_t extra_us = tick_us - elapsed_us;
-                        if (extra_us > 0) {
+                        if (extra_us > 0 && wfe_guest_delta == 0) {
                             uint64_t extra_cycles = (uint64_t)extra_us * timing_config.cycles_per_us;
                             if (extra_cycles > 0xFFFFFFFFu) extra_cycles = 0xFFFFFFFFu;
                             systick_tick_for_core(core_id, (uint32_t)extra_cycles);
@@ -400,16 +449,19 @@ static void *core_thread_fn(void *arg) {
                     if (wfe_wake_acc_us[core_id] >= 5000) {
                         wfe_wake_acc_us[core_id] = 0;
                         cores[core_id].is_wfi = 0;
+                        corepool_wfe_sleep_wake(core_id);
                     }
                 }
-                /* NOTE: when other cores are active, guest steps advance
-                 * time via cpu_step; nothing to do here (matches the old
-                 * host-elapsed fallback, which also skipped that case). */
+                /* NOTE: when other cores are active, the guest-cycle delta
+                 * above already advanced this core's SysTick by the peer's
+                 * executed cycles; shared timer/RTC advanced via the peer's
+                 * own timing_tick. */
 
                 pthread_mutex_unlock(&corepool.emu_lock);
                 continue;
             }
             cores[core_id].is_wfi = 0;
+            corepool_wfe_sleep_wake(core_id);
         }
 
         cpu_bind_context_t bind_ctx;

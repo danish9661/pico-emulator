@@ -2448,6 +2448,12 @@ static void timing_tick(uint32_t cycles);
 void timing_advance_cycles(uint32_t cycles) { timing_tick(cycles); }
 
 static void __attribute__((hot)) timing_tick(uint32_t cycles) {
+    /* Shared guest-cycle counter: the threaded WFE path (corepool.c) uses
+     * deltas of this counter to advance a sleeping core's SysTick by the
+     * cycles its peer executed while it slept (real SysTick counters free-
+     * run through WFE; a WFE-parked core executes no instructions to tick
+     * its own counter). Also feeds irq-latency accounting. */
+    global_cycle_count += cycles;
     /* Timer and RTC: advance from Core 0 in the normal case, but let the
      * currently executing core own shared time whenever Core 0 is asleep or
      * halted so dual-core workloads do not starve the system timer. */
@@ -2843,8 +2849,6 @@ pc_valid:
     if (__builtin_expect(profile_enabled, 0))   profile_record(pc, cycles);
     if (__builtin_expect(stack_check_enabled, 0))
         stack_check_record(get_active_core(), cpu.r[13]);
-    if (__builtin_expect(irq_latency_enabled, 0))
-        global_cycle_count += cycles;
 }
 
 /* ========================================================================
