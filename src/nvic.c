@@ -207,26 +207,31 @@ void systick_tick_for_core(int core_id, uint32_t cycles) {
     set_active_core(saved_core);
 }
 
+uint8_t nvic_priority_mask(void) {
+    return membus_rp2350_mode ? 0xF0 : 0xC0;
+}
+
 /**
  * Get effective priority of an exception vector number.
  * Uses active core's NVIC state.
  */
 uint8_t nvic_get_exception_priority(uint32_t vector_num) {
     nvic_state_t *ns = nvic_cur();
+    uint8_t m = nvic_priority_mask();
     switch (vector_num) {
         case EXC_RESET:
         case EXC_NMI:
         case EXC_HARDFAULT:
             return 0; /* Fixed highest priority */
         case EXC_SVCALL:
-            return (ns->shpr2 >> 24) & 0xC0;
+            return (ns->shpr2 >> 24) & m;
         case EXC_PENDSV:
-            return (ns->shpr3 >> 16) & 0xC0;
+            return (ns->shpr3 >> 16) & m;
         case EXC_SYSTICK:
-            return (ns->shpr3 >> 24) & 0xC0;
+            return (ns->shpr3 >> 24) & m;
         default:
             if (vector_num >= 16 && (vector_num - 16) < NUM_EXTERNAL_IRQS_M33) {
-                return ns->priority[vector_num - 16] & 0xC0;
+                return ns->priority[vector_num - 16] & m;
             }
             return 0xFF;
     }
@@ -285,7 +290,7 @@ void nvic_clear_pending(uint32_t irq) {
 void nvic_set_priority(uint32_t irq, uint8_t priority) {
     if (irq < NUM_EXTERNAL_IRQS_M33) {
         nvic_state_t *ns = nvic_cur();
-        ns->priority[irq] = priority & 0xC0;
+        ns->priority[irq] = priority & nvic_priority_mask();
         /* Recompute fast-path flag */
         ns->priorities_nondefault = 0;
         for (uint32_t i = 0; i < NUM_EXTERNAL_IRQS_M33; i++) {
@@ -325,7 +330,7 @@ uint32_t nvic_get_pending_irq(void) {
         while (bits) {
             uint32_t bit = (uint32_t)__builtin_ctz(bits);
             uint32_t irq = (uint32_t)(w * 32) + bit;
-            uint8_t prio = ns->priority[irq] & 0xC0;
+            uint8_t prio = ns->priority[irq] & nvic_priority_mask();
 
             if (prio < highest_priority_value ||
                 (prio == highest_priority_value && irq < highest_priority_irq)) {
@@ -433,7 +438,7 @@ uint32_t nvic_read_register(uint32_t addr) {
                     for (int i = 0; i < 4; i++) {
                         uint32_t irq_idx = offset * 4 + i;
                         if (irq_idx < NUM_EXTERNAL_IRQS_M33) {
-                            result |= ((uint32_t)(ns->priority[irq_idx] & 0xC0u)) << (i * 8);
+                            result |= ((uint32_t)(ns->priority[irq_idx] & nvic_priority_mask())) << (i * 8);
                         }
                     }
                     return result;
@@ -709,13 +714,13 @@ void nvic_write_register(uint32_t addr, uint32_t val) {
                     for (int i = 0; i < 4; i++) {
                         uint32_t irq_idx = offset * 4 + i;
                         if (irq_idx < NUM_EXTERNAL_IRQS_M33) {
-                            ns->priority[irq_idx] = (uint8_t)((val >> (i * 8)) & 0xC0u);
+                            ns->priority[irq_idx] = (uint8_t)((val >> (i * 8)) & nvic_priority_mask());
                         }
                     }
                     /* Recompute fast-path flag (H9/L7: only effective bits) */
                     ns->priorities_nondefault = 0;
                     for (uint32_t i = 0; i < NUM_EXTERNAL_IRQS_M33; i++) {
-                        if ((ns->priority[i] & 0xC0u) != 0) { ns->priorities_nondefault = 1; break; }
+                        if ((ns->priority[i] & nvic_priority_mask()) != 0) { ns->priorities_nondefault = 1; break; }
                     }
                 }
             }
@@ -744,7 +749,7 @@ void nvic_write_register(uint32_t addr, uint32_t val) {
         case SCB_SHPR1:
             /* M33 fault priorities (MemManage/BusFault/UsageFault at
              * bytes 0-2). M0+: RAZ/WI. */
-            if (membus_rp2350_mode) ns->shpr1 = val & 0x00C0C0C0u;
+            if (membus_rp2350_mode) { uint32_t m = nvic_priority_mask(); ns->shpr1 = val & ((m << 16) | (m << 8) | m); }
             break;
 
         case SCB_SHCSR: {
@@ -864,11 +869,11 @@ void nvic_write_register(uint32_t addr, uint32_t val) {
             break;
 
         case SCB_SHPR2:
-            ns->shpr2 = val & 0xC0000000;
+            ns->shpr2 = val & ((uint32_t)nvic_priority_mask() << 24);
             break;
 
         case SCB_SHPR3:
-            ns->shpr3 = val & 0xC0C00000;
+            { uint32_t m = nvic_priority_mask(); ns->shpr3 = val & ((m << 24) | (m << 16)); }
             break;
 
         case SCB_AIRCR:

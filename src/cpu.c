@@ -1702,6 +1702,7 @@ void cpu_init(void) {
     cpu.debug_enabled = 0;
     cpu.current_irq = 0xFFFFFFFF;
     cpu.primask = 0;
+    cpu.basepri = 0;
     cpu.control = 0;
     cpu.sp_msp = 0;
     cpu.sp_psp = 0;
@@ -1779,6 +1780,7 @@ void cpu_reset_from_flash(void) {
     cpu.r[13] = initial_sp;
     cpu.sp_msp = initial_sp;
     cpu.sp_psp = initial_sp; /* bootrom leaves PSP = initial SP */
+    cpu.basepri = 0;
     cpu.r[15] = reset_vector & ~1u;
     cpu.r[14] = 0xFFFFFFFF;
     cpu.xpsr = 0x01000000;
@@ -1905,6 +1907,14 @@ static uint32_t exc_callee_vec[2][MAX_EXCEPTION_DEPTH];
  * a tail-chained handler must receive the LR of the original entry,
  * i.e. the stack/mode of the interrupted context, not 0xFFFFFFF9). */
 static uint32_t exc_return_lr[2][MAX_EXCEPTION_DEPTH];
+
+/* BASEPRI masking (ARMv8-M): a nonzero BASEPRI blocks configurable
+ * exceptions with priority >= BASEPRI. Only modelled in RP2350 mode
+ * (M33); M0+ has no BASEPRI. FreeRTOS relies on this during scheduler
+ * start (SysTick/PendSV must not fire while BASEPRI is raised). */
+static inline int basepri_blocks_pri(uint32_t pri) {
+    return membus_rp2350_mode && cpu.basepri != 0 && pri >= cpu.basepri;
+}
 
 /* Banked MSP/PSP: r[13] is the active SP. Handler mode always uses
  * MSP; Thread mode uses PSP iff CONTROL.SPSEL (bit1) is set. The
@@ -2084,12 +2094,12 @@ void cpu_exception_entry(uint32_t vector_num) {
 
         uint32_t pending_irq = nvic_get_pending_irq();
         if (pending_irq != 0xFFFFFFFF) {
-            uint8_t pri = ns->priority[pending_irq] & 0xC0;
-            if (pri < our_pri) late_vector = pending_irq + 16;
+            uint8_t pri = ns->priority[pending_irq] & nvic_priority_mask();
+            if (pri < our_pri && !basepri_blocks_pri(pri)) late_vector = pending_irq + 16;
         }
         if (late_vector == 0xFFFFFFFF && systick_states[ac].pending) {
             uint8_t pri = nvic_get_exception_priority(EXC_SYSTICK);
-            if (pri < our_pri) late_vector = EXC_SYSTICK;
+            if (pri < our_pri && !basepri_blocks_pri(pri)) late_vector = EXC_SYSTICK;
         }
 
         if (late_vector != 0xFFFFFFFF) {
@@ -2206,16 +2216,16 @@ void cpu_exception_return(uint32_t lr_value) {
             uint32_t tail_vector = 0xFFFFFFFF;
 
             if (pending_irq != 0xFFFFFFFF) {
-                uint8_t pri = ns->priority[pending_irq] & 0xC0;
-                if (pri < return_pri) tail_vector = pending_irq + 16;
+                uint8_t pri = ns->priority[pending_irq] & nvic_priority_mask();
+                if (pri < return_pri && !basepri_blocks_pri(pri)) tail_vector = pending_irq + 16;
             }
             if (tail_vector == 0xFFFFFFFF && systick_states[ac].pending) {
                 uint8_t pri = nvic_get_exception_priority(EXC_SYSTICK);
-                if (pri < return_pri) tail_vector = EXC_SYSTICK;
+                if (pri < return_pri && !basepri_blocks_pri(pri)) tail_vector = EXC_SYSTICK;
             }
             if (tail_vector == 0xFFFFFFFF && ns->pendsv_pending) {
                 uint8_t pri = nvic_get_exception_priority(EXC_PENDSV);
-                if (pri < return_pri) tail_vector = EXC_PENDSV;
+                if (pri < return_pri && !basepri_blocks_pri(pri)) tail_vector = EXC_PENDSV;
             }
 
             if (tail_vector != 0xFFFFFFFF) {
@@ -2579,8 +2589,8 @@ pc_valid:
             /* Check external IRQs */
             uint32_t pending_irq = nvic_get_pending_irq();
             if (pending_irq != 0xFFFFFFFF) {
-                uint8_t pending_pri = ns->priority[pending_irq] & 0xC0;
-                if (pending_pri < active_pri) {
+                uint8_t pending_pri = ns->priority[pending_irq] & nvic_priority_mask();
+                if (pending_pri < active_pri && !basepri_blocks_pri(pending_pri)) {
                     if (cpu.debug_enabled) {
                         printf("[CPU] *** INTERRUPT: IRQ %u (pri=0x%02X) preempting (active_pri=0x%02X) ***\n",
                                pending_irq, pending_pri, active_pri);
@@ -2595,7 +2605,7 @@ pc_valid:
             /* Check SysTick pending (per-core) */
             if (systick_states[ac].pending) {
                 uint8_t systick_pri = nvic_get_exception_priority(EXC_SYSTICK);
-                if (systick_pri < active_pri) {
+                if (systick_pri < active_pri && !basepri_blocks_pri(systick_pri)) {
                     systick_states[ac].pending = 0;
                     cpu_exception_entry(EXC_SYSTICK);
                     timing_tick(1);
@@ -2606,7 +2616,7 @@ pc_valid:
             /* Check PendSV pending (per-core) */
             if (ns->pendsv_pending) {
                 uint8_t pendsv_pri = nvic_get_exception_priority(EXC_PENDSV);
-                if (pendsv_pri < active_pri) {
+                if (pendsv_pri < active_pri && !basepri_blocks_pri(pendsv_pri)) {
                     ns->pendsv_pending = 0;
                     cpu_exception_entry(EXC_PENDSV);
                     timing_tick(1);
@@ -2842,11 +2852,21 @@ void arm_excl_set(int core, uint32_t addr) {
     arm_excl_valid[core] = 1;
 }
 
-/* Attempt an exclusive store: 1 = success (stored), 0 = failed (no store). */
+/* Attempt an exclusive store: 1 = success (stored), 0 = failed (no store).
+ * Success also invalidates the OTHER cores' reservations for addr
+ * (global-monitor semantics): with threaded dual-core execution the
+ * loser's STREX check can otherwise run between our check here and the
+ * actual mem_write (which observes/clears via arm_excl_observe_store),
+ * letting both cores "win" the same spinlock and corrupt shared
+ * scheduler state. */
 int arm_excl_store(int core, uint32_t addr) {
     if (core < 0 || core >= NUM_CORES) return 0;
     if (arm_excl_valid[core] && arm_excl_addr[core] == addr) {
         arm_excl_valid[core] = 0;
+        for (int c = 0; c < NUM_CORES; c++) {
+            if (c != core && arm_excl_valid[c] && arm_excl_addr[c] == addr)
+                arm_excl_valid[c] = 0;
+        }
         return 1;
     }
     return 0;
@@ -2917,6 +2937,7 @@ void dual_core_init(void) {
     cores[CORE0].r[13] = initial_sp;
     cores[CORE0].sp_msp = initial_sp;
     cores[CORE0].sp_psp = initial_sp; /* bootrom leaves PSP = initial SP */
+    cores[CORE0].basepri = 0;
     cores[CORE0].r[15] = reset_vector & ~1;
 
     if (initial_sp != 0 || reset_vector != 0) {
@@ -2973,6 +2994,7 @@ int cpu_bind_core_context(int core_id, cpu_bind_context_t *ctx) {
     ctx->debug_asm = cpu.debug_asm;
     ctx->current_irq = cpu.current_irq;
     ctx->primask = cpu.primask;
+    ctx->basepri = cpu.basepri;
     ctx->faultmask = cpu.faultmask;
     ctx->control = cpu.control;
     ctx->is_nonsecure = cpu.is_nonsecure;
@@ -3002,6 +3024,7 @@ int cpu_bind_core_context(int core_id, cpu_bind_context_t *ctx) {
     cpu.debug_asm     = cores[core_id].debug_asm;
     cpu.current_irq   = cores[core_id].current_irq;
     cpu.primask       = cores[core_id].primask;
+    cpu.basepri       = cores[core_id].basepri;
     cpu.faultmask     = cores[core_id].faultmask;
     cpu.control       = cores[core_id].control;
     cpu.is_nonsecure  = cores[core_id].is_nonsecure;
@@ -3059,6 +3082,7 @@ void cpu_unbind_core_context(int core_id, const cpu_bind_context_t *ctx) {
     cores[core_id].debug_asm     = cpu.debug_asm;
     cores[core_id].current_irq   = cpu.current_irq;
     cores[core_id].primask       = cpu.primask;
+    cores[core_id].basepri       = cpu.basepri;
     cores[core_id].faultmask     = cpu.faultmask;
     cores[core_id].control       = cpu.control;
     cores[core_id].is_nonsecure  = cpu.is_nonsecure;
@@ -3098,6 +3122,7 @@ void cpu_unbind_core_context(int core_id, const cpu_bind_context_t *ctx) {
     cpu.debug_asm = ctx->debug_asm;
     cpu.current_irq = ctx->current_irq;
     cpu.primask = ctx->primask;
+    cpu.basepri = ctx->basepri;
     cpu.faultmask = ctx->faultmask;
     cpu.control = ctx->control;
     cpu.is_nonsecure = ctx->is_nonsecure;
@@ -3142,6 +3167,7 @@ void cpu_step_core(int core_id) {
     int saved_debug_asm = cpu.debug_asm;
     uint32_t saved_irq = cpu.current_irq;
     uint32_t saved_primask = cpu.primask;
+    uint32_t saved_basepri = cpu.basepri;
     uint32_t saved_faultmask = cpu.faultmask;
     uint32_t saved_control = cpu.control;
     uint32_t saved_ns = cpu.is_nonsecure;
@@ -3169,6 +3195,7 @@ void cpu_step_core(int core_id) {
     cpu.debug_asm = cores[core_id].debug_asm;
     cpu.current_irq = cores[core_id].current_irq;
     cpu.primask = cores[core_id].primask;
+    cpu.basepri = cores[core_id].basepri;
     cpu.faultmask = cores[core_id].faultmask;
     cpu.control = cores[core_id].control;
     cpu.is_nonsecure = cores[core_id].is_nonsecure;
@@ -3213,6 +3240,7 @@ void cpu_step_core(int core_id) {
     cores[core_id].step_count = cpu.step_count;
     cores[core_id].current_irq = cpu.current_irq;
     cores[core_id].primask = cpu.primask;
+    cores[core_id].basepri = cpu.basepri;
     cores[core_id].faultmask = cpu.faultmask;
     cores[core_id].control = cpu.control;
     cores[core_id].is_nonsecure = cpu.is_nonsecure;
@@ -3254,6 +3282,7 @@ void cpu_step_core(int core_id) {
     cpu.debug_asm = saved_debug_asm;
     cpu.current_irq = saved_irq;
     cpu.primask = saved_primask;
+    cpu.basepri = saved_basepri;
     cpu.faultmask = saved_faultmask;
     cpu.control = saved_control;
     cpu.is_nonsecure = saved_ns;
@@ -3453,6 +3482,7 @@ void cpu_reset_core(int core_id) {
     c->current_irq = 0xFFFFFFFF;
     c->vtor = 0x10000100;
     c->primask = 0;
+    c->basepri = 0;
     c->it_base = 0;
     c->it_mask = 0;
     c->it_pos = 0;
@@ -3704,6 +3734,7 @@ int sio_core1_bootrom_handle_fifo_write(uint32_t val) {
         cores[CORE1].xpsr = 0x01000000;
         cores[CORE1].current_irq = 0xFFFFFFFF;
         cores[CORE1].primask = 0;
+        cores[CORE1].basepri = 0;
         cores[CORE1].control = 0;
         cores[CORE1].is_nonsecure = 0;
         cores[CORE1].is_halted = 0;
