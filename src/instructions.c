@@ -122,7 +122,14 @@ void instr_adds_reg_reg(uint16_t instr) {
 void instr_add_reg_high(uint16_t instr) {
     uint8_t reg_src = (instr >> 3) & 0x0F;
     uint8_t reg_dst = ((instr >> 4) & 0x08) | (instr & 0x07);
-    uint32_t result = cpu.r[reg_dst] + cpu.r[reg_src];
+    /* PC as either operand reads as (address of this instruction)+4,
+     * matching instr_mov_high_reg. Using raw cpu.r[15] here made every
+     * PIE `add Rd, pc` string pointer 4 bytes low (TinyOS ARM shell
+     * banner printed "rue2rio/en" -- suffixes of neighbouring strings
+     * -- instead of its format strings). */
+    uint32_t src_val = (reg_src == 15) ? cpu.r[15] + 4 : cpu.r[reg_src];
+    uint32_t dst_val = (reg_dst == 15) ? cpu.r[15] + 4 : cpu.r[reg_dst];
+    uint32_t result = dst_val + src_val;
 
     if (reg_dst == 15) {
         cpu.r[15] = result & ~1u;
@@ -861,7 +868,10 @@ void instr_svc(uint16_t instr) {
 void instr_add_high_reg(uint16_t instr) {
     uint8_t reg_src = (instr >> 3) & 0x0F;
     uint8_t reg_dst = ((instr >> 4) & 0x08) | (instr & 0x07);
-    uint32_t result = cpu.r[reg_dst] + cpu.r[reg_src];
+    /* PC operand reads as (instruction address)+4; see instr_add_reg_high. */
+    uint32_t src_val = (reg_src == 15) ? cpu.r[15] + 4 : cpu.r[reg_src];
+    uint32_t dst_val = (reg_dst == 15) ? cpu.r[15] + 4 : cpu.r[reg_dst];
+    uint32_t result = dst_val + src_val;
 
     if (reg_dst == 15) {
         cpu.r[15] = result & ~1u;

@@ -116,8 +116,9 @@ static uint32_t t32_shift_c(uint32_t val, int type, int n, int *carry_out) {
  * Helper: Data processing ALU op (shared by shifted-reg and mod-imm)
  * op: AND=0,BIC=1,ORR=2,ORN=3,EOR=4,ADD=8,ADC=10,SBC=11,SUB=13,RSB=14
  * ======================================================================== */
-static void t32_dp_exec(int op, int S, int Rn, int Rd, uint32_t imm32, int shift_c) {
-    uint32_t rn  = cpu.r[Rn];
+static void t32_dp_exec(uint32_t pc, int op, int S, int Rn, int Rd, uint32_t imm32, int shift_c) {
+    /* Thumb-2 PC reads as (address of this instruction)+4. */
+    uint32_t rn  = (Rn == 15) ? pc + 4 : cpu.r[Rn];
     uint32_t res = 0;
     int      wr  = 1;  /* write result to Rd */
 
@@ -381,7 +382,6 @@ static void t32_tbb_tbh(uint32_t pc, uint16_t upper, uint16_t lower) {
  * lower: 0 imm3(3) Rd(4) imm2(2) type(2) Rm(4)
  * ======================================================================== */
 static void t32_dp_shifted_reg(uint32_t pc, uint16_t upper, uint16_t lower) {
-    (void)pc;
     int      op    = (upper >> 5) & 0xF;
     int      S     = (upper >> 4) & 1;
     int      Rn    = upper & 0xF;
@@ -399,14 +399,14 @@ static void t32_dp_shifted_reg(uint32_t pc, uint16_t upper, uint16_t lower) {
          * only writes flags when S set). pico_double __aeabi_f2d relies on
          * the stale C from `lsls` surviving `mov.w`+ASR into this RRX;
          * without it every float->double promotion (printf %.1f) broke. */
-        uint32_t rmv = cpu.r[Rm];
+        uint32_t rmv = (Rm == 15) ? pc + 4 : cpu.r[Rm];
         carry = rmv & 1;
         shifted = ((cpu.xpsr & FLAG_C) ? 0x80000000u : 0) | (rmv >> 1);
     } else {
         if (type != 0 && n == 0) n = 32;  /* LSR#32 / ASR#32 */
-        shifted = t32_shift_c(cpu.r[Rm], type, n, &carry);
+        shifted = t32_shift_c((Rm == 15) ? pc + 4 : cpu.r[Rm], type, n, &carry);
     }
-    t32_dp_exec(op, S, Rn, Rd, shifted, carry);
+    t32_dp_exec(pc, op, S, Rn, Rd, shifted, carry);
 }
 
 /* ========================================================================
@@ -415,7 +415,6 @@ static void t32_dp_shifted_reg(uint32_t pc, uint16_t upper, uint16_t lower) {
  * lower: 0 imm3(3) Rd(4) imm8(8)
  * ======================================================================== */
 static void t32_dp_mod_imm(uint32_t pc, uint16_t upper, uint16_t lower) {
-    (void)pc;
     uint32_t i     = (upper >> 10) & 1;
     int      op    = (upper >> 5) & 0xF;
     int      S     = (upper >> 4) & 1;
@@ -427,7 +426,7 @@ static void t32_dp_mod_imm(uint32_t pc, uint16_t upper, uint16_t lower) {
     uint32_t imm32 = thumb32_expand_imm(imm12);
     /* carry from expansion: MSB of result for rotation case */
     int carry = (imm32 >> 31) & 1;
-    t32_dp_exec(op, S, Rn, Rd, imm32, carry);
+    t32_dp_exec(pc, op, S, Rn, Rd, imm32, carry);
 }
 
 /* ========================================================================

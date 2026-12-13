@@ -3753,6 +3753,40 @@ TEST(test_psp_in_handler_and_nested_return) {
     PASS();
 }
 
+/* Regression (TinyOS ARM shell): a Thumb PC operand reads as
+ * (address of the current instruction)+4. The 16-bit ADD-high
+ * handler used raw cpu.r[15] (the instruction address), so every
+ * PIE `ldr r0,[pc,#off]; add r0,pc` string pointer the shell built
+ * was 4 bytes low and it printed string suffixes ("rue2rio/en")
+ * instead of its banner, then rebooted. Thumb-2 shifted-register
+ * ADD with Rn/Rm=PC had the same raw-PC read in t32_dp_exec. */
+TEST(test_add_pc_reads_plus4) {
+    reset_cpu();
+    membus_rp2350_mode = 0;
+    const uint32_t CB = RAM_BASE + 0x400;
+    mem_write16(CB + 0x00, 0x4478); /* ADD r0, pc */
+    mem_write16(CB + 0x02, 0xEB0F); /* ADD.W r0, pc, r1 */
+    mem_write16(CB + 0x04, 0x0001);
+    mem_write16(CB + 0x06, 0xEB01); /* ADD.W r2, r1, pc */
+    mem_write16(CB + 0x08, 0x020F);
+    mem_write16(CB + 0x0A, 0xE7FE); /* B . */
+    cpu.r[0] = 0x100;
+    cpu.r[1] = 0x100;
+    cpu.r[15] = CB;
+    cpu_step(); /* ADD r0, pc at CB */
+    ASSERT_EQ(CB + 4 + 0x100, cpu.r[0], "ADD r0,pc: PC operand is insn+4");
+    cpu_step(); /* ADD.W r0, pc, r1 at CB+2 */
+    ASSERT_EQ(CB + 2 + 4 + 0x100, cpu.r[0], "ADD.W r0,pc,r1: Rn=PC is insn+4");
+    cpu_step(); /* ADD.W r2, r1, pc at CB+6 */
+    ASSERT_EQ(0x100 + CB + 6 + 4, cpu.r[2], "ADD.W r2,r1,pc: Rm=PC is insn+4");
+    /* ADD pc, r0 (destination PC also reads the old PC as insn+4) */
+    cpu.r[15] = CB;
+    cpu.r[0] = 0x10;
+    instr_add_reg_high(0x4487);
+    ASSERT_EQ(CB + 4 + 0x10, cpu.r[15], "ADD pc,r0: first operand PC is insn+4");
+    PASS();
+}
+
 TEST(test_cpu_step_invalid_pc_enters_hardfault) {
     reset_cpu();
     uint32_t handler_addr = FLASH_BASE + 0x2A0;
@@ -22215,6 +22249,62 @@ TEST(test_etm2_rv_retire_and_ecall) {
     PASS();
 }
 
+/* Regression (TinyOS RV32): trap entry forced mstatus.MPP=M-mode
+ * and mret never restored privilege, so a timer tick taken from a
+ * U-mode ELF thread looked like an M-mode trap to the guest: its
+ * MPP==0 stack-switch test never fired, the trap frame was built
+ * on the user stack, and its kernel-stack bounds check panicked
+ * ("kernel stack out of bounds: sp=2007fcf0"). Per spec: MPP :=
+ * previous privilege on entry, privilege := MPP on mret (MPP then
+ * clears to U), and ECALL from U reports cause 8, not 11. */
+TEST(test_rv_privilege_mpp_and_ecall_u) {
+    rv_cpu_state_t rv;
+    rv_membus_state_t bus;
+    const uint32_t CB = 0x10000000u;
+    const uint32_t HANDLER = CB + 0x80;
+    const uint32_t USER = CB + 0x28;
+    reset_cpu();
+    membus_rp2350_mode = 0;
+    static const uint32_t prog[] = {
+        0x100000B7u, /* lui x1, 0x10000 */
+        0x08008093u, /* addi x1, x1, 0x80 (handler = CB+0x80) */
+        0x30509073u, /* csrw mtvec, x1 */
+        0x100000B7u, /* lui x1, 0x10000 */
+        0x02808093u, /* addi x1, x1, 0x28 (user entry = CB+0x28) */
+        0x34109073u, /* csrw mepc, x1 */
+        0x08800093u, /* addi x1, x0, 0x88 (mstatus: MPIE|MIE, MPP=U) */
+        0x30009073u, /* csrw mstatus, x1 */
+        0x30200073u, /* mret -> USER in U-mode, MIE:=MPIE=1 */
+        0x06300213u, /* addi x4, x0, 99 (skipped if mret works) */
+        0x00000073u, /* USER: ecall */
+        0x0000006Fu, /* jal x0, 0 (park) */
+    };
+    static const uint32_t handler[] = {
+        0x300022F3u, /* csrr x5, mstatus */
+        0x34202373u, /* csrr x6, mcause */
+        0x341023F3u, /* csrr x7, mepc */
+        0x00438393u, /* addi x7, x7, 4 */
+        0x34139073u, /* csrw mepc, x7 */
+        0x30200073u, /* mret (MPP=0 saved -> back to U park) */
+    };
+    memcpy(&cpu.flash[0], prog, sizeof(prog));
+    memcpy(&cpu.flash[0x80], handler, sizeof(handler));
+    rv_cpu_init(&rv, 0);
+    rv_membus_init(&bus, cpu.flash, FLASH_SIZE, 1);
+    rv.bus = &bus;
+    rv_cpu_reset(&rv, CB);
+    for (int s = 0; s < 500 && rv.pc != CB + 0x2Cu; s++)
+        rv_cpu_step(&rv);
+    ASSERT_EQ(CB + 0x2Cu, rv.pc, "RV: parked at USER+4 after ECALL return");
+    ASSERT_EQ(0, rv.x[4], "RV: mret went to USER, skipped fallthrough addi");
+    ASSERT_EQ(0, (rv.x[5] >> 11) & 3u, "RV: trap from U saves MPP=U(0)");
+    ASSERT_TRUE(rv.x[5] & 0x80u, "RV: trap from U saves MPIE=MIE(1)");
+    ASSERT_EQ(0, rv.x[5] & 0x8u, "RV: trap entry clears MIE");
+    ASSERT_EQ(MCAUSE_ECALL_U, rv.x[6], "RV: ECALL from U reports cause 8");
+    ASSERT_EQ(0, rv.privilege, "RV: privilege restored to U after mret");
+    PASS();
+}
+
 TEST(test_etm2_formatter_timestamp_traceinfo) {
     const uint32_t CB = RAM_BASE + 0x400;
     static uint8_t stream[2048];
@@ -27524,6 +27614,7 @@ int main(void) {
     RUN_TEST(test_pendsv_context_switch_psp);
     RUN_TEST(test_exception_tailchain_psp_lr);
     RUN_TEST(test_psp_in_handler_and_nested_return);
+    RUN_TEST(test_add_pc_reads_plus4);
     RUN_TEST(test_cpu_step_invalid_pc_enters_hardfault);
     RUN_TEST(test_double_hardfault_locks_up);
     END_CATEGORY("Exception Entry/Return");
@@ -28133,6 +28224,7 @@ int main(void) {
     RUN_TEST(test_etm_trace_guest_enable);
     RUN_TEST(test_etm_trace_overflow_resync);
     RUN_TEST(test_etm2_rv_retire_and_ecall);
+    RUN_TEST(test_rv_privilege_mpp_and_ecall_u);
     RUN_TEST(test_etm2_formatter_timestamp_traceinfo);
     RUN_TEST(test_etm2_overflow_unknown_cc_and_hsync);
     RUN_TEST(test_etm2_stall_on_fifo_full);
