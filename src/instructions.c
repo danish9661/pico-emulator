@@ -886,6 +886,13 @@ void instr_mov_high_reg(uint16_t instr) {
     }
 
     if (reg_dst == 15) {
+        /* MOV PC, LR with an EXC_RETURN value is an exception
+         * return, not a branch (same check as BX/POP). */
+        if ((value & 0xFFFFFFF0u) == 0xFFFFFFF0u) {
+            cpu_exception_return(value);
+            pc_updated = 1;
+            return;
+        }
         cpu.r[15] = value & ~1u;
         pc_updated = 1;
     } else {
@@ -907,9 +914,11 @@ void instr_msr_32(uint8_t rn, uint8_t sysm) {
             cpu.xpsr = (cpu.xpsr & 0x0FFFFFFF) | (val & 0xF0000000);
             break;
         case 0x08: /* MSP (Main Stack Pointer) */
-            cpu.r[13] = val;
+            cpu_sp_msp_write(val);
             break;
-        case 0x09: /* PSP (Process Stack Pointer) - accept but no separate tracking */
+        case 0x09: /* PSP (Process Stack Pointer): banked; updates the
+                    * active SP only when PSP is the active stack */
+            cpu_sp_psp_write(val);
             break;
         case 0x10: /* PRIMASK */
             cpu.primask = val & 1;
@@ -930,8 +939,8 @@ void instr_msr_32(uint8_t rn, uint8_t sysm) {
         case 0x13: /* FAULTMASK */
             cpu.faultmask = val & 1;
             break;
-        case 0x14: /* CONTROL */
-            cpu.control = val & 0x3;
+        case 0x14: /* CONTROL (bit0 nPRIV, bit1 SPSEL) */
+            cpu_sp_control_write(val);
             break;
         default:
             break;
@@ -968,10 +977,10 @@ void instr_mrs_32(uint8_t rd, uint8_t sysm) {
             val = cpu.xpsr & 0x01000000;
             break;
         case 0x08: /* MSP */
-            val = cpu.r[13];
+            val = cpu_sp_msp_read();
             break;
         case 0x09: /* PSP */
-            val = 0; /* Not tracking PSP separately */
+            val = cpu_sp_psp_read();
             break;
         case 0x10: /* PRIMASK */
             val = cpu.primask;

@@ -158,6 +158,15 @@ typedef struct {
     uint8_t dcp_ns_pending_valid;      /* WXMO tail result pending */
     uint64_t dcp_ns_pending;           /* reconstructed packed-double tail result */
 
+    /* Banked stack pointers (ARMv6-M/v7-M): cpu.r[13] is the *active*
+     * SP (MSP in Handler mode or Thread+SPSEL=0, PSP in Thread+
+     * SPSEL=1). sp_msp/sp_psp hold the inactive bank's value (and are
+     * refreshed from r[13] every time a stack is switched away from),
+     * so MRS/MSR MSP/PSP and exception entry/return can move between
+     * the two stacks. Appended at the end for savestate compat. */
+    uint32_t sp_msp;
+    uint32_t sp_psp;
+
 } cpu_state_t;
 
 extern cpu_state_t cpu;
@@ -274,6 +283,11 @@ typedef struct {
     uint8_t dcp_ns_wxms_seen;
     uint8_t dcp_ns_pending_valid;
     uint64_t dcp_ns_pending;
+
+    /* Banked MSP/PSP (see cpu_state_t); swapped with the global cpu
+     * by cpu_bind_core_context/cpu_step_core. */
+    uint32_t sp_msp;
+    uint32_t sp_psp;
 
 } cpu_state_dual_t;
 
@@ -400,6 +414,17 @@ void it_set_state(uint16_t instr);
 
 void cpu_exception_entry(uint32_t vector_num);
 void cpu_exception_return(uint32_t lr_value);
+/* Banked MSP/PSP access (cpu.r[13] is the active SP): reads return
+ * the banked value of the inactive stack; writes update the active
+ * SP when that bank is active. cpu_sp_control_write implements MSR
+ * CONTROL (bit0 nPRIV, bit1 SPSEL; SPSEL switches the active stack
+ * in Thread mode). */
+uint32_t cpu_sp_msp_read(void);
+uint32_t cpu_sp_psp_read(void);
+void cpu_sp_msp_write(uint32_t v);
+void cpu_sp_psp_write(uint32_t v);
+void cpu_sp_control_write(uint32_t v);
+int cpu_sp_active_is_psp(void);
 
 /* Decoded instruction cache */
 void icache_init(void);
@@ -459,6 +484,8 @@ typedef struct {
     uint8_t dcp_ns_wxms_seen;
     uint8_t dcp_ns_pending_valid;
     uint64_t dcp_ns_pending;
+    uint32_t sp_msp;
+    uint32_t sp_psp;
 } cpu_bind_context_t;
 
 /* Initialization */
