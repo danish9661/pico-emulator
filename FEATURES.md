@@ -695,24 +695,22 @@ modes: `-net-live` (W5500), `-net-live6300` (W6300).
   after reset in `loadImage`).
 - **LTDC display is N/A-BY-SILICON** on RP2040/RP2350 (no such peripheral;
   the model is an STM32F4-runner framebuffer sink with only VCC/GND pins).
-- **USB EP0 status stage (some TinyUSB device builds)**: CircuitPython /
-  MicroPython enumerate and run CDC/HID fine, but PicoGhostHID-class
-  TinyUSB firmware never arms EP0 OUT after the first IN data packet, so
-  enumeration stalls at `WAIT_STATUS_OUT` (host model completes the IN
-  packet and signals completion; the guest's status arming never
-  arrives). Same class blocks the TinyOS RV32 banner at its USB stage.
+- **TinyOS (both archs)**: boots and banners (USB enumeration fixed by
+  gating the first SETUP on the guest's BUS_RESET acknowledgement —
+  PicoGhostHID-class TinyUSB builds otherwise queue BUS_RESET after
+  SETUP and wipe their control state); TinyOS then panics
+  (`kernel stack out of bounds`) and reboot-loops on ARM and RV32 —
+  a separate kernel issue, not USB.
 - **Zephyr (CircuitPython-on-Zephyr Pico 2)**: boots crt0 and kernel
   init into the scheduler (FPU/CPACR, VTOR, SysTick init all run), then
   spins in the SysTick announce/cycle-counter path after the tickless
   driver reprograms SysTick to its maximum reload — no banner/REPL yet.
   The earlier pre-banner halt is fixed (ARMv8-M CPACR `01` = enabled).
-- **PicoMite RP2350**: banner + format attempt reached (watchdog-reboot
-  ROM re-patch fixed); its littlefs A:-drive format then reports
-  `No space left on device` — the guest's flash-size detection wraps
-  (block_count = 0xFFFFF) despite correct JEDEC/SFDP/XIP-wrap answers.
-  The RP2040 PicoMite build runs fully (banner, prompt, eval).
-- **SliderMC (FreeRTOS dual-core)**: USB-IRQ callee-clobber fault on
-  core 0 (vec 14, corrupted return pattern) on both archs; no banner.
+- **SliderMC (FreeRTOS dual-core)**: banked MSP/PSP exception handling
+  is modeled (the original callee-clobber crash is fixed); remaining
+  gaps are a guest abort lockup in the SysTick/scheduler-start path on
+  RP2350 and an EP0 status-stage stall (ctrl=3) on RP2040 — no banner
+  yet on either.
 - **RAM-only UF2 images are rejected**: the loader targets flash only
   (SRAM-target UF2s such as pico2-debug fail the load bounds check);
   the bootrom's SRAM-image path is not modeled.
