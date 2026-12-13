@@ -393,7 +393,7 @@ static void bootrom_reapply_rv_entry(void) {
          * hart SRAM that survived the watchdog reset (no re-copy
          * of the loader image here — the guest's SRAM persists). */
         picobin_info_t rpbi;
-        uint32_t ram_pc = loader_ram_lowest_addr(), ram_sp = 0;
+        uint32_t ram_pc = loader_ram_entry_addr(), ram_sp = 0;
         int have_ram_picobin = loader_ram_image_info(1, &rpbi);
         if (pbi.found)
             picobin_apply_load_map(&pbi, cpu.flash, rv_bus.flash_size,
@@ -1840,7 +1840,7 @@ skip_fuse:
              * blocks were already copied into rv_bus.sram above;
              * apply any flash/RAM LOAD_MAPs on top. */
             picobin_info_t rpbi;
-            uint32_t ram_pc = loader_ram_lowest_addr(), ram_sp = 0;
+            uint32_t ram_pc = loader_ram_entry_addr(), ram_sp = 0;
             int have_ram_picobin = loader_ram_image_info(1, &rpbi);
             if (pbi.found)
                 picobin_apply_load_map(&pbi, cpu.flash, rv_bus.flash_size,

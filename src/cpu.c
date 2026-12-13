@@ -1816,6 +1816,17 @@ int cpu_is_halted(void) {
         return 0;
     }
 
+    /* Execute from XIP cache-as-SRAM (arch window, mode-aware) */
+    if (!membus_rp2350_mode &&
+        pc >= XIP_SRAM_BASE && pc < XIP_SRAM_BASE + XIP_SRAM_SIZE) {
+        return 0;
+    }
+    if (membus_rp2350_mode &&
+        pc >= RP2350_XIP_SRAM_BASE_U &&
+        pc < RP2350_XIP_SRAM_BASE_U + XIP_SRAM_SIZE) {
+        return 0;
+    }
+
     return 1;
 }
 
@@ -2541,6 +2552,15 @@ __attribute__((hot)) void cpu_step(void) {
         goto pc_valid;
     }
     if (pc >= RAM_BASE && pc < mem_ram_top()) goto pc_valid;
+    /* XIP cache-as-SRAM is executable (pico-debug MAXRAM core1 runs
+     * from 0x15000000; RP2350 pinned lines at 0x13FFC000). */
+    if (!membus_rp2350_mode &&
+        pc >= XIP_SRAM_BASE && pc < XIP_SRAM_BASE + XIP_SRAM_SIZE)
+        goto pc_valid;
+    if (membus_rp2350_mode &&
+        pc >= RP2350_XIP_SRAM_BASE_U &&
+        pc < RP2350_XIP_SRAM_BASE_U + XIP_SRAM_SIZE)
+        goto pc_valid;
     if (pc == 0xFFFFFFFF) return;
 
     /* HardFault: PC out of executable range */

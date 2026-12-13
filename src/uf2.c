@@ -77,21 +77,41 @@ static int uf2_block_flash_offset(const uf2_block_t *block, uint32_t *offset_out
 /*     keeps the loaded image instead of zeroing over it.              */
 /* The SRAM alias window (+0x01000000) maps onto the same backing      */
 /* with the canonical 0x20000000-based address recorded.               */
+/*                                                                      */
+/* XIP-SRAM windows (cache-as-SRAM) are a SEPARATE 16KB backing, not    */
+/* an alias of main SRAM: the flash cache RAM itself (RP2040 datasheet */
+/* §2.6.2.1 "If flash XIP caching is disabled, the cache becomes       */
+/* available as a 16kB memory starting at 0x15000000", bootrom RAM-only */
+/* binary windows §2.8; RP2350 SDK addressmap XIP_SRAM_BASE 0x13FFC000 */
+/* ..XIP_SRAM_END 0x14000000, pinning cache lines as RAM). Loader       */
+/* blocks there land in membus_xip_sram() — the same cells guest        */
+/* accesses at the window decode to — and do NOT alias cpu.ram /        */
+/* rp2350_sram_ptr offsets. pico-debug MAXRAM shoehorns itself into     */
+/* this window precisely so all main SRAM stays free for user code.     */
+/* Entry preference mirrors pico-bootrom virtual_disk.c: lowest_addr    */
+/* never picks XIP-cache over main RAM when both are present.           */
 /* ------------------------------------------------------------------ */
 
 #define UF2_RP2350_SRAM_SIZE RP2350_SRAM_SIZE /* 520KB */
 
 static uint8_t uf2_owned_sram[UF2_RP2350_SRAM_SIZE];
 
-static int loader_ram_blocks;
+static int loader_ram_blocks;        /* canonical-SRAM + XIP-SRAM blocks */
+static int loader_xip_blocks;
 static int loader_flash_blocks;
 static uint32_t loader_ram_lowest;       /* canonical; 0 = none */
+static uint32_t loader_xip_lowest;       /* as targeted; 0 = none */
 static uint8_t *loader_sram_used;        /* backing chosen last load */
 static uint32_t loader_sram_used_size;
 
 int loader_ram_block_count(void) { return loader_ram_blocks; }
+int loader_xip_block_count(void) { return loader_xip_blocks; }
 int loader_flash_block_count(void) { return loader_flash_blocks; }
 uint32_t loader_ram_lowest_addr(void) { return loader_ram_lowest; }
+uint32_t loader_xip_lowest_addr(void) { return loader_xip_lowest; }
+uint32_t loader_ram_entry_addr(void) {
+    return loader_ram_lowest ? loader_ram_lowest : loader_xip_lowest;
+}
 
 uint8_t *loader_sram_backing(uint32_t *size_out) {
     if (size_out) *size_out = 0;
@@ -108,12 +128,17 @@ uint8_t *loader_sram_backing(uint32_t *size_out) {
  * at init (WASM M33 init, cpu_init/reset paths). */
 static void loader_reset_ram_state(void) {
     loader_ram_blocks = 0;
+    loader_xip_blocks = 0;
     loader_flash_blocks = 0;
     loader_ram_lowest = 0;
+    loader_xip_lowest = 0;
     loader_sram_used = NULL;
     loader_sram_used_size = 0;
     if (rp2350_sram_ptr == uf2_owned_sram)
         memset(uf2_owned_sram, 0, sizeof(uf2_owned_sram));
+    /* XIP cache RAM is loader/membus-owned (no caller installs it):
+     * zero it per load so a fresh image has no stale bytes. */
+    memset(membus_xip_sram(), 0, XIP_SRAM_SIZE);
 }
 
 void loader_clear_ram_load_state(void) { loader_reset_ram_state(); }
@@ -165,6 +190,45 @@ static int uf2_block_sram_offset(uint32_t target, uint32_t *offset_out) {
     return 0;
 }
 
+/* Offset into the 16KB XIP-SRAM backing for either arch window;
+ * 1 on hit. Pure address math (loader side is mode-independent:
+ * the buffer offsets are identical, only the live window base
+ * differs by arch). */
+static int uf2_xip_window_offset(uint32_t target, uint32_t *offset_out) {
+    if (target >= XIP_SRAM_BASE && target < XIP_SRAM_BASE + XIP_SRAM_SIZE) {
+        *offset_out = target - XIP_SRAM_BASE;
+        return 1;
+    }
+    if (target >= RP2350_XIP_SRAM_BASE_U &&
+        target < RP2350_XIP_SRAM_BASE_U + XIP_SRAM_SIZE) {
+        *offset_out = target - RP2350_XIP_SRAM_BASE_U;
+        return 1;
+    }
+    return 0;
+}
+
+/* Arch-gated XIP offset for a UF2 block: RP2040-family images use
+ * the 0x15000000 window only, RP2350/ABS images 0x13FFC000 only,
+ * unknown family (no family flag seen yet) either — the address
+ * itself disambiguates the 16KB window. */
+static int uf2_block_xip_offset(uint32_t target, int family_detected,
+                                uint32_t family_id, uint32_t *offset_out) {
+    int rp2040_win = target >= XIP_SRAM_BASE &&
+                     target < XIP_SRAM_BASE + XIP_SRAM_SIZE;
+    int rp2350_win = target >= RP2350_XIP_SRAM_BASE_U &&
+                     target < RP2350_XIP_SRAM_BASE_U + XIP_SRAM_SIZE;
+    if (!rp2040_win && !rp2350_win) return 0;
+    if (family_detected && family_id == UF2_FAMILY_RP2040) {
+        if (!rp2040_win) return 0;
+    } else if (family_detected &&
+               (family_id == UF2_FAMILY_RP2350_ARM ||
+                family_id == UF2_FAMILY_RP2350_RV ||
+                family_id == UF2_FAMILY_RP2350_ABS)) {
+        if (!rp2350_win) return 0;
+    }
+    return uf2_xip_window_offset(target, offset_out);
+}
+
 /* Scan the RAM-image window in the loader backing (lowest target ..
  * backing end) for a picobin block, mirroring the bootrom's RAM
  * window search. out must point at a picobin_info_t. */
@@ -172,12 +236,27 @@ int loader_ram_image_info(int want_riscv, void *out) {
     picobin_info_t *pbi = (picobin_info_t *)out;
     uint32_t size = 0;
     uint8_t *backing = loader_sram_backing(&size);
-    if (!backing || !loader_ram_lowest) return 0;
-    uint32_t off = loader_ram_lowest - RAM_BASE;
-    if (off >= size) return 0;
-    *pbi = picobin_scan_arch_base(backing + off, loader_ram_lowest,
-                                  size - off, want_riscv);
-    return pbi->found ? 1 : 0;
+    if (backing && loader_ram_lowest) {
+        uint32_t off = loader_ram_lowest - RAM_BASE;
+        if (off < size) {
+            *pbi = picobin_scan_arch_base(backing + off, loader_ram_lowest,
+                                          size - off, want_riscv);
+            if (pbi->found) return 1;
+        }
+    }
+    /* XIP-SRAM window fallback (XIP-only images, or a picobin that
+     * lives in the cache-RAM window). */
+    if (loader_xip_blocks && loader_xip_lowest) {
+        uint32_t xoff = 0;
+        if (uf2_xip_window_offset(loader_xip_lowest, &xoff) &&
+            xoff < XIP_SRAM_SIZE) {
+            *pbi = picobin_scan_arch_base(membus_xip_sram() + xoff,
+                                          loader_xip_lowest,
+                                          XIP_SRAM_SIZE - xoff, want_riscv);
+            return pbi->found ? 1 : 0;
+        }
+    }
+    return 0;
 }
 
 static int ram_window_read32(const uint8_t *sram, uint32_t sram_size,
@@ -190,6 +269,13 @@ static int ram_window_read32(const uint8_t *sram, uint32_t sram_size,
         (base - RAM_BASE) + 4 <= sram_size) {
         memcpy(out, sram + (base - RAM_BASE), 4);
         return 1;
+    }
+    {
+        uint32_t xoff = 0;
+        if (uf2_xip_window_offset(base, &xoff) && xoff + 4 <= XIP_SRAM_SIZE) {
+            memcpy(out, membus_xip_sram() + xoff, 4);
+            return 1;
+        }
     }
     if (base >= FLASH_BASE && base < FLASH_BASE + FLASH_SIZE_MAX) {
         uint32_t off = base - FLASH_BASE;
@@ -227,16 +313,37 @@ int loader_apply_ram_image_arm_entry(uint8_t *sram, uint32_t sram_size,
     if (pc_out) *pc_out = 0;
     if (sp_out) *sp_out = 0;
     if (vtor_out) *vtor_out = 0;
-    if (!loader_ram_blocks || !loader_ram_lowest || !sram || !sram_size)
+    if (!loader_ram_blocks || !sram || !sram_size)
         return 0;
-    uint32_t win_off = loader_ram_lowest - RAM_BASE;
-    if (win_off >= sram_size) return 0;
+    if (!loader_ram_lowest && !loader_xip_lowest)
+        return 0;
+    uint32_t win_off = loader_ram_lowest ? loader_ram_lowest - RAM_BASE : 0;
+    int have_main_win = loader_ram_lowest && win_off < sram_size;
+    /* Window whose picobin/vector the bootrom would use: the
+     * canonical-SRAM window when the scan hits there, else the
+     * XIP-SRAM window (XIP-only images). */
+    uint32_t window_base = loader_ram_lowest ? loader_ram_lowest
+                                             : loader_xip_lowest;
 
     picobin_info_t rpbi;
     memset(&rpbi, 0, sizeof(rpbi));
     rpbi.selected_partition = -1;
-    rpbi = picobin_scan_arch_base(sram + win_off, loader_ram_lowest,
-                                  sram_size - win_off, 0);
+    if (have_main_win)
+        rpbi = picobin_scan_arch_base(sram + win_off, loader_ram_lowest,
+                                      sram_size - win_off, 0);
+    if (!rpbi.found && loader_xip_blocks && loader_xip_lowest) {
+        uint32_t xoff = 0;
+        if (uf2_xip_window_offset(loader_xip_lowest, &xoff) &&
+            xoff < XIP_SRAM_SIZE) {
+            picobin_info_t xpbi = picobin_scan_arch_base(
+                membus_xip_sram() + xoff, loader_xip_lowest,
+                XIP_SRAM_SIZE - xoff, 0);
+            if (xpbi.found) {
+                rpbi = xpbi;
+                window_base = loader_xip_lowest;
+            }
+        }
+    }
     picobin_info_t fpbi;
     memset(&fpbi, 0, sizeof(fpbi));
     fpbi.selected_partition = -1;
@@ -255,12 +362,12 @@ int loader_apply_ram_image_arm_entry(uint8_t *sram, uint32_t sram_size,
         pc = rpbi.entry_pc;
         sp = rpbi.entry_sp;
         /* Bootrom default: no VECTOR_TABLE item -> window base. */
-        vtor = rpbi.vtor ? rpbi.vtor : loader_ram_lowest;
+        vtor = rpbi.vtor ? rpbi.vtor : window_base;
     } else if (rpbi.found) {
         /* No ENTRY_POINT (e.g. pico2-debug): SP/PC from the vector
          * table at VECTOR_TABLE or, by default, the window base —
          * the bootrom's rolled_vector_table_addr defaulting. */
-        vtor = rpbi.vtor ? rpbi.vtor : loader_ram_lowest;
+        vtor = rpbi.vtor ? rpbi.vtor : window_base;
         if (!ram_window_read32(sram, sram_size, vtor, &sp) ||
             !ram_window_read32(sram, sram_size, vtor + 4, &pc) || pc == 0)
             return 0;
@@ -279,7 +386,11 @@ int loader_apply_ram_image_arm_entry(uint8_t *sram, uint32_t sram_size,
          * images always carry a picobin block, so this fallback
          * is RP2040-only; M33 with no picobin keeps the caller's
          * flash reset state. */
-        pc = loader_ram_lowest;
+        /* Bootrom lowest preference: main-RAM lowest wins over
+         * XIP-cache lowest (pico-bootrom virtual_disk.c). For
+         * pico-debug MAXRAM that is the 0x2003C000 stub, which
+         * reads the XIP-resident vector table itself. */
+        pc = loader_ram_entry_addr();
         sp = RAM_BASE + sram_size;
         vtor = 0; /* bootrom leaves VTOR at its ROM default */
     } else {
@@ -295,7 +406,7 @@ int loader_apply_ram_image_arm_entry(uint8_t *sram, uint32_t sram_size,
             pc & ~1u, sp, vtor,
             rpbi.found ? "picobin RAM window" :
             fpbi.found ? "picobin flash ENTRY_POINT" : "RP2040 RAM base entry",
-            loader_ram_blocks, loader_ram_lowest);
+            loader_ram_blocks, loader_ram_entry_addr());
     return 1;
 }
 
@@ -392,8 +503,20 @@ int load_uf2(const char *filename) {
         uint32_t offset;
         uint8_t *dest = NULL;
         int dest_is_sram = 0;
+        int dest_is_xip = 0;
         if (uf2_block_flash_offset(&block, &offset)) {
             dest = &cpu.flash[offset];
+        } else if (block.payload_size != 0 &&
+                   block.payload_size % 256 == 0 &&
+                   block.payload_size <= sizeof(block.data) &&
+                   !(block.target_addr & 0xFFu) &&
+                   uf2_block_xip_offset(block.target_addr, family_detected,
+                                        family_id, &offset) &&
+                   block.payload_size <= XIP_SRAM_SIZE - offset) {
+            /* XIP cache-as-SRAM window (arch-gated): separate 16KB
+             * backing, same cells the guest bus decodes. */
+            dest = membus_xip_sram() + offset;
+            dest_is_xip = 1;
         } else {
             /* Not a flash block: try the SRAM windows (canonical
              * 0x20000000 and its alias). Payload/alignment rules are
@@ -437,7 +560,12 @@ int load_uf2(const char *filename) {
         /* Write payload to flash or SRAM backing */
         memcpy(dest, block.data, block.payload_size);
         blocks_loaded++;
-        if (dest_is_sram) {
+        if (dest_is_xip) {
+            loader_ram_blocks++;
+            loader_xip_blocks++;
+            if (!loader_xip_lowest || block.target_addr < loader_xip_lowest)
+                loader_xip_lowest = block.target_addr;
+        } else if (dest_is_sram) {
             uint32_t canon = RAM_BASE + offset;
             loader_ram_blocks++;
             if (!loader_ram_lowest || canon < loader_ram_lowest)
@@ -451,6 +579,7 @@ int load_uf2(const char *filename) {
             uint32_t verify;
             memcpy(&verify, dest, 4);
             fprintf(stderr, "[LOADER] Wrote to %s[0x%08X] = 0x%08X\n",
+                    dest_is_xip ? "XIP_SRAM" :
                     dest_is_sram ? "SRAM" : "flash", offset, verify);
         }
     }
@@ -465,6 +594,12 @@ int load_uf2(const char *filename) {
                 "lowest SRAM target 0x%08X, SRAM backing %u bytes\n",
                 loader_ram_blocks, loader_flash_blocks,
                 loader_ram_lowest, sram_size);
+        if (loader_xip_blocks > 0)
+            fprintf(stderr,
+                    "[LOADER] XIP-SRAM blocks: %d, lowest XIP target 0x%08X, "
+                    "entry (bootrom lowest) 0x%08X\n",
+                    loader_xip_blocks, loader_xip_lowest,
+                    loader_ram_entry_addr());
     }
 
     if (!family_detected)

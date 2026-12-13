@@ -45,7 +45,10 @@ static uint32_t xip_ctr_acc = 0;
 static uint32_t xip_stream_addr = 0;
 static uint32_t xip_stream_ctr = 0;
 
-/* XIP SRAM: 16KB cache memory usable as SRAM */
+/* XIP SRAM: 16KB cache memory usable as SRAM. Physically the flash
+ * cache array used as RAM — SEPARATE cells from main SRAM, addressed
+ * at RP2040 0x15000000 or RP2350 0x13FFC000 (pinned cache lines).
+ * Loader UF2 blocks targeting either window land here. */
 uint8_t xip_sram[XIP_SRAM_SIZE];
 uint8_t *membus_xip_sram(void) { return xip_sram; }
 
@@ -75,6 +78,25 @@ static void mem_raise_busfault(uint32_t addr, int is_write) {
  * RP2350-specific peripherals are routed through rp2350_periph.
  * Set by main.c when -arch m33 or -arch rv32. */
 int membus_rp2350_mode = 0;
+
+/* Mode-aware XIP-SRAM window decode: RP2040 window in RP2040 mode,
+ * RP2350 window in RP2350 mode (the other arch's window keeps its
+ * flash-mirror meaning). 1 + buffer offset on hit. */
+static int xip_sram_offset(uint32_t addr, uint32_t *off_out) {
+    if (!membus_rp2350_mode) {
+        if (addr >= XIP_SRAM_BASE && addr < XIP_SRAM_BASE + XIP_SRAM_SIZE) {
+            *off_out = addr - XIP_SRAM_BASE;
+            return 1;
+        }
+        return 0;
+    }
+    if (addr >= RP2350_XIP_SRAM_BASE_U &&
+        addr < RP2350_XIP_SRAM_BASE_U + XIP_SRAM_SIZE) {
+        *off_out = addr - RP2350_XIP_SRAM_BASE_U;
+        return 1;
+    }
+    return 0;
+}
 
 /* TrustZone gate for guest data accesses (M33/RP2350 mode only).
  * Returns 1 when the access is suppressed (fault already raised).
@@ -1653,6 +1675,19 @@ void mem_write32(uint32_t addr, uint32_t val) {
     }
     if (tz_gate(addr)) return;
 
+    /* XIP SRAM window first: on RP2350, 0x13FFC000 falls inside the
+     * legacy 0x13000000 flash-mirror range below, which must not
+     * preempt the cache-as-SRAM decode. */
+    {
+        uint32_t offset;
+        if (xip_sram_offset(addr, &offset)) {
+            memcpy(&xip_sram[offset], &val, 4);
+            icache_invalidate_addr(addr);
+            jit_invalidate_addr(addr);
+            return;
+        }
+    }
+
     /* Fast path: RAM writes are the most common case */
     if (addr >= active_ram_base && addr < active_ram_base + active_ram_size) {
         uint32_t offset = addr - active_ram_base;
@@ -1721,10 +1756,14 @@ void mem_write32(uint32_t addr, uint32_t val) {
     }
 
     /* XIP SRAM (cache as SRAM) */
-    if (addr >= XIP_SRAM_BASE && addr < XIP_SRAM_BASE + XIP_SRAM_SIZE) {
-        uint32_t offset = addr - XIP_SRAM_BASE;
-        memcpy(&xip_sram[offset], &val, 4);
-        return;
+    {
+        uint32_t offset;
+        if (xip_sram_offset(addr, &offset)) {
+            memcpy(&xip_sram[offset], &val, 4);
+            icache_invalidate_addr(addr);
+            jit_invalidate_addr(addr);
+            return;
+        }
     }
 
     /* XIP SSI registers (including atomic aliases: XOR +0x1000, SET +0x2000, CLR +0x3000) */
@@ -2119,15 +2158,30 @@ void mem_write16(uint32_t addr, uint16_t val) {
     addr = sram_alias_translate(addr);
     if (tz_gate(addr)) return;
 
+    /* XIP SRAM window first (see mem_write32). */
+    {
+        uint32_t offset;
+        if (xip_sram_offset(addr, &offset)) {
+            memcpy(&xip_sram[offset], &val, 2);
+            icache_invalidate_addr(addr);
+            jit_invalidate_addr(addr);
+            return;
+        }
+    }
+
     if (addr >= FLASH_BASE && addr < FLASH_BASE + qdev_flash_window_size()) {
         return;
     }
 
     /* XIP SRAM */
-    if (addr >= XIP_SRAM_BASE && addr < XIP_SRAM_BASE + XIP_SRAM_SIZE) {
-        uint32_t offset = addr - XIP_SRAM_BASE;
-        memcpy(&xip_sram[offset], &val, 2);
-        return;
+    {
+        uint32_t offset;
+        if (xip_sram_offset(addr, &offset)) {
+            memcpy(&xip_sram[offset], &val, 2);
+            icache_invalidate_addr(addr);
+            jit_invalidate_addr(addr);
+            return;
+        }
     }
 
     if (addr >= active_ram_base && addr < active_ram_base + active_ram_size) {
@@ -2261,14 +2315,30 @@ void mem_write8(uint32_t addr, uint8_t val) {
     addr = sram_alias_translate(addr);
     if (tz_gate(addr)) return;
 
+    /* XIP SRAM window first (see mem_write32). */
+    {
+        uint32_t offset;
+        if (xip_sram_offset(addr, &offset)) {
+            xip_sram[offset] = val;
+            icache_invalidate_addr(addr);
+            jit_invalidate_addr(addr);
+            return;
+        }
+    }
+
     if (addr >= FLASH_BASE && addr < FLASH_BASE + qdev_flash_window_size()) {
         return;  /* Flash writes ignored */
     }
 
     /* XIP SRAM */
-    if (addr >= XIP_SRAM_BASE && addr < XIP_SRAM_BASE + XIP_SRAM_SIZE) {
-        xip_sram[addr - XIP_SRAM_BASE] = val;
-        return;
+    {
+        uint32_t offset;
+        if (xip_sram_offset(addr, &offset)) {
+            xip_sram[offset] = val;
+            icache_invalidate_addr(addr);
+            jit_invalidate_addr(addr);
+            return;
+        }
     }
 
     if (addr >= active_ram_base && addr < active_ram_base + active_ram_size) {
@@ -2397,6 +2467,16 @@ uint32_t mem_read32(uint32_t addr) {
         return nvic_read_register(addr);
     if (tz_gate(addr)) return 0;
 
+    /* XIP SRAM window first (see mem_write32). */
+    {
+        uint32_t offset;
+        if (xip_sram_offset(addr, &offset)) {
+            uint32_t v;
+            memcpy(&v, &xip_sram[offset], 4);
+            return v;
+        }
+    }
+
     /* Fast path: RAM reads are extremely common */
     if (addr >= active_ram_base && addr < active_ram_base + active_ram_size) {
         uint32_t offset = addr - active_ram_base;
@@ -2480,11 +2560,13 @@ uint32_t mem_read32(uint32_t addr) {
     }
 
     /* XIP SRAM */
-    if (addr >= XIP_SRAM_BASE && addr < XIP_SRAM_BASE + XIP_SRAM_SIZE) {
-        uint32_t offset = addr - XIP_SRAM_BASE;
-        uint32_t val;
-        memcpy(&val, &xip_sram[offset], 4);
-        return val;
+    {
+        uint32_t offset;
+        if (xip_sram_offset(addr, &offset)) {
+            uint32_t val;
+            memcpy(&val, &xip_sram[offset], 4);
+            return val;
+        }
     }
 
     /* XIP SSI registers (including atomic aliases) */
@@ -2704,6 +2786,16 @@ uint16_t mem_read16(uint32_t addr) {
     addr = sram_alias_translate(addr);
     if (tz_gate(addr)) return 0;
 
+    /* XIP SRAM window first (see mem_write32). */
+    {
+        uint32_t offset;
+        if (xip_sram_offset(addr, &offset)) {
+            uint16_t v;
+            memcpy(&v, &xip_sram[offset], 2);
+            return v;
+        }
+    }
+
     /* ROM */
     if (addr < ROM_SIZE) {
         return rom_read16(addr);
@@ -2725,11 +2817,13 @@ uint16_t mem_read16(uint32_t addr) {
     }
 
     /* XIP SRAM */
-    if (addr >= XIP_SRAM_BASE && addr < XIP_SRAM_BASE + XIP_SRAM_SIZE) {
-        uint32_t offset = addr - XIP_SRAM_BASE;
-        uint16_t val;
-        memcpy(&val, &xip_sram[offset], 2);
-        return val;
+    {
+        uint32_t offset;
+        if (xip_sram_offset(addr, &offset)) {
+            uint16_t val;
+            memcpy(&val, &xip_sram[offset], 2);
+            return val;
+        }
     }
 
     if (addr >= active_ram_base && addr < active_ram_base + active_ram_size) {
@@ -2808,6 +2902,13 @@ uint8_t mem_read8(uint32_t addr) {
     addr = sram_alias_translate(addr);
     if (tz_gate(addr)) return 0;
 
+    /* XIP SRAM window first (see mem_write32). */
+    {
+        uint32_t offset;
+        if (xip_sram_offset(addr, &offset))
+            return xip_sram[offset];
+    }
+
     /* ROM */
     if (addr < ROM_SIZE) {
         return rom_read8(addr);
@@ -2824,8 +2925,10 @@ uint8_t mem_read8(uint32_t addr) {
     }
 
     /* XIP SRAM */
-    if (addr >= XIP_SRAM_BASE && addr < XIP_SRAM_BASE + XIP_SRAM_SIZE) {
-        return xip_sram[addr - XIP_SRAM_BASE];
+    {
+        uint32_t offset;
+        if (xip_sram_offset(addr, &offset))
+            return xip_sram[offset];
     }
 
     if (addr >= active_ram_base && addr < active_ram_base + active_ram_size) {

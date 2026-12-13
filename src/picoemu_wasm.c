@@ -370,7 +370,7 @@ void picoemu_reset(void) {
              * the window-base default; loader blocks were copied
              * into rv_bus.sram above. */
             picobin_info_t rpbi;
-            uint32_t ram_pc = loader_ram_lowest_addr(), ram_sp = 0;
+            uint32_t ram_pc = loader_ram_entry_addr(), ram_sp = 0;
             int have_ram_picobin = loader_ram_image_info(1, &rpbi);
             if (pbi.found)
                 picobin_apply_load_map(&pbi, cpu.flash, FLASH_SIZE_MAX,
@@ -666,7 +666,7 @@ static void wasm_bootrom_reapply_rv_entry(void) {
         /* RAM-window entry on the persistent hart SRAM (watchdog:
          * no loader-image re-copy, LOAD_MAPs re-applied only). */
         picobin_info_t rpbi;
-        uint32_t ram_pc = loader_ram_lowest_addr(), ram_sp = 0;
+        uint32_t ram_pc = loader_ram_entry_addr(), ram_sp = 0;
         int have_ram_picobin = loader_ram_image_info(1, &rpbi);
         if (pbi.found)
             picobin_apply_load_map(&pbi, cpu.flash, FLASH_SIZE_MAX,

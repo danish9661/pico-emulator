@@ -45,8 +45,17 @@
 #define XIP_NOCACHE_BASE     0x12000000  /* XIP cache bypass */
 #define XIP_NOCACHE_NOALLOC  0x13000000  /* XIP bypass + non-allocating */
 #define XIP_CTRL_BASE        0x14000000  /* XIP cache control registers */
-#define XIP_SRAM_BASE        0x15000000  /* XIP cache as SRAM (16KB) */
+#define XIP_SRAM_BASE        0x15000000  /* RP2040 XIP cache as SRAM (16KB) */
 #define XIP_SRAM_SIZE        (16 * 1024)
+/* RP2350 XIP-SRAM window (16KB at top of cached XIP window; SDK
+ * addressmap.h XIP_SRAM_BASE/XIP_SRAM_END, default_locations.ld
+ * XIP_RAM_ORIGIN_DEFAULT). Defined in rp2350_memmap.h as
+ * RP2350_XIP_SRAM_BASE; mirrored here for membus/loader users that
+ * do not include the RP2350 memmap. The window holds the flash
+ * cache RAM pinned as SRAM — physically SEPARATE cells from main
+ * SRAM (RP2040 datasheet §2.6.2.1/§2.8; RP2350 datasheet §5.9.3.2
+ * XIP pinning via LOAD_MAP), not an alias of SRAM end. */
+#define RP2350_XIP_SRAM_BASE_U 0x13FFC000u
 #define XIP_SSI_BASE         0x18000000  /* XIP SSI (flash serial interface) */
 
 /* Emulator guard (not a hardware boundary) */
@@ -641,10 +650,27 @@ int loader_detected_arch(void);
  * RAM backing instead of flash. Counters are reset at the start
  * of every load_uf2. */
 void loader_clear_ram_load_state(void); /* reset counters (elf.c calls) */
-int loader_ram_block_count(void);       /* SRAM blocks written */
+/* RAM-image blocks written (canonical-SRAM + XIP-SRAM windows). */
+int loader_ram_block_count(void);
+/* XIP-SRAM-window blocks written (subset of loader_ram_block_count). */
+int loader_xip_block_count(void);
 int loader_flash_block_count(void);     /* flash blocks written */
-/* Lowest canonical SRAM address (0x20000000-based) written, or 0. */
+/* Lowest canonical SRAM address (0x20000000-based) written, or 0
+ * when the last load wrote no canonical-SRAM block. */
 uint32_t loader_ram_lowest_addr(void);
+/* Lowest XIP-SRAM-window address written (arch window base as
+ * targeted), or 0 when the last load wrote no XIP-SRAM block. */
+uint32_t loader_xip_lowest_addr(void);
+/* Bootrom RAM-launch entry address (pico-bootrom virtual_disk.c
+ * lowest_addr preference: lowest canonical-SRAM block when present
+ * — XIP-cache blocks never win over main RAM — else lowest
+ * XIP-SRAM block; 0 when no RAM-image block was written). */
+uint32_t loader_ram_entry_addr(void);
+/* The 16KB XIP cache-as-SRAM backing (membus.c). RP2040 window
+ * 0x15000000 and RP2350 window 0x13FFC000 offset into this one
+ * buffer (only one arch window is live at a time); savestate
+ * persists it as the XRAM section. */
+uint8_t *membus_xip_sram(void);
 /* Canonical SRAM backing the last load wrote to (rp2350_sram_ptr
  * when the RP2350 520KB window was used, else cpu.ram), or NULL
  * when the last load had no SRAM blocks. *size_out gets its size. */

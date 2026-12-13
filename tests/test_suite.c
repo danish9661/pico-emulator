@@ -937,6 +937,227 @@ TEST(test_uf2_loader_ram_rejects_out_of_range) {
     PASS();
 }
 
+TEST(test_uf2_loader_xip_sram_rp2040_maxram) {
+    /* pico-debug MAXRAM shape (RP2040): vector+code blocks in the
+     * XIP cache-as-SRAM window 0x15000000 plus a small main-SRAM
+     * stub at 0x2003C000. XIP blocks must land in the separate
+     * 16KB membus xip_sram backing (guest reads at 0x15000000 see
+     * them; canonical SRAM cells do NOT alias them), and the
+     * bootrom lowest-preference entry stays the main-SRAM stub
+     * (pico-bootrom: never pick XIP-cache over RAM). */
+    reset_cpu();
+    uint8_t *save_sram_ptr = rp2350_sram_ptr;
+    int save_membus = membus_rp2350_mode;
+    rp2350_sram_ptr = NULL;
+    membus_rp2350_mode = 0;
+
+    uint8_t payload0[256], payload1[256], payload2[256];
+    memset(payload0, 0x11, sizeof(payload0));
+    write_le32(payload0, 0, 0x15003CF0);  /* vector SP, as in maxram */
+    write_le32(payload0, 4, 0x150000A9);  /* vector reset */
+    memset(payload1, 0x22, sizeof(payload1));
+    memset(payload2, 0x33, sizeof(payload2));
+
+    uint8_t uf2[512 * 3];
+    ramuf2_write_block(uf2 + 0, XIP_SRAM_BASE, UF2_FAMILY_RP2040,
+                       payload0, 0, 3);
+    ramuf2_write_block(uf2 + 512, XIP_SRAM_BASE + 0x100, UF2_FAMILY_RP2040,
+                       payload1, 1, 3);
+    ramuf2_write_block(uf2 + 1024, 0x2003C000, UF2_FAMILY_RP2040,
+                       payload2, 2, 3);
+    FILE *f = fopen("/tmp/test_xip2040.uf2", "wb");
+    ASSERT_TRUE(f != NULL, "create XIP RP2040 UF2 file");
+    fwrite(uf2, 1, sizeof(uf2), f);
+    fclose(f);
+
+    int result = load_uf2("/tmp/test_xip2040.uf2");
+    unlink("/tmp/test_xip2040.uf2");
+    int arch = loader_detected_arch();
+    int ram_blocks = loader_ram_block_count();
+    int xip_blocks = loader_xip_block_count();
+    uint32_t lowest = loader_ram_lowest_addr();
+    uint32_t xip_lowest = loader_xip_lowest_addr();
+    uint32_t entry = loader_ram_entry_addr();
+    uint32_t pc = 0, sp = 0, vtor = 0;
+    int entry_ok = loader_apply_ram_image_arm_entry(cpu.ram, RAM_SIZE,
+                                                    &pc, &sp, &vtor);
+    uint32_t xip_word0, xip_word1;
+    memcpy(&xip_word0, membus_xip_sram(), 4);
+    memcpy(&xip_word1, membus_xip_sram() + 0x100, 4);
+    uint32_t via_bus0 = mem_read32(XIP_SRAM_BASE);
+    uint32_t via_bus1 = mem_read32(XIP_SRAM_BASE + 0x100);
+    /* Coherence: bus writes to the XIP window land in xip_sram and
+     * read back through every width; neither window aliases the
+     * other's cells. */
+    mem_write32(XIP_SRAM_BASE, 0xDEADBEEFu);
+    uint32_t ram_word0;
+    memcpy(&ram_word0, &cpu.ram[0], 4);
+    uint32_t xip_after_bus_write = mem_read32(XIP_SRAM_BASE);
+    uint16_t xip_half = mem_read16(XIP_SRAM_BASE);
+    mem_write32(RAM_BASE, 0x0BADF00Du);
+    uint32_t xip_after_ram_write = mem_read32(XIP_SRAM_BASE);
+    rp2350_sram_ptr = save_sram_ptr;
+    membus_rp2350_mode = save_membus;
+
+    ASSERT_EQ(1, result, "maxram-shape UF2 loads fully");
+    ASSERT_EQ(3, ram_blocks, "all RAM-image blocks counted (2 XIP + 1 SRAM)");
+    ASSERT_EQ(2, xip_blocks, "two XIP-SRAM blocks counted");
+    ASSERT_EQ(0x2003C000u, lowest, "lowest canonical SRAM target is the stub");
+    ASSERT_EQ((uint32_t)XIP_SRAM_BASE, xip_lowest, "lowest XIP target recorded");
+    ASSERT_EQ(0x2003C000u, entry, "bootrom entry prefers main RAM over XIP");
+    ASSERT_EQ(FW_ARCH_ARM_M0P, arch, "RP2040 arch detected");
+    ASSERT_EQ(0x15003CF0u, xip_word0, "XIP block 0 landed in xip_sram");
+    ASSERT_EQ(0x22222222u, xip_word1, "XIP block 1 landed in xip_sram");
+    ASSERT_EQ(0x15003CF0u, via_bus0, "guest read at 0x15000000 sees loader bytes");
+    ASSERT_EQ(0x22222222u, via_bus1, "guest read at 0x15000100 sees loader bytes");
+    ASSERT_EQ(1, entry_ok, "RP2040 RAM entry resolves");
+    ASSERT_EQ(0x2003C000u, pc, "PC is the main-SRAM stub (bootrom lowest)");
+    ASSERT_EQ(RAM_BASE + RAM_SIZE, sp, "SP is SRAM_END (safe_reboot handoff)");
+    ASSERT_EQ(0, vtor, "VTOR untouched (stub installs its own)");
+    ASSERT_EQ(0xDEADBEEFu, xip_after_bus_write, "bus write visible via bus read");
+    ASSERT_TRUE(ram_word0 != 0xDEADBEEFu,
+                "XIP write does not alias canonical SRAM cell 0");
+    ASSERT_EQ(0xBEEF, xip_half, "subword read agrees with word write");
+    ASSERT_EQ(0xDEADBEEFu, xip_after_ram_write,
+              "canonical SRAM write does not alias XIP cells");
+    PASS();
+}
+
+TEST(test_uf2_loader_xip_sram_rp2350) {
+    /* RP2350 XIP window 0x13FFC000 (SDK XIP_SRAM_BASE): a type-only
+     * picobin + vector at the window base must load into xip_sram,
+     * resolve entry from the XIP vector table, and stay coherent
+     * through the RP2350-mode bus without aliasing main SRAM. */
+    static uint8_t backing[520 * 1024];
+    reset_cpu();
+    memset(backing, 0, sizeof(backing));
+    uint8_t *save_sram_ptr = rp2350_sram_ptr;
+    int save_membus = membus_rp2350_mode;
+    rp2350_sram_ptr = backing;
+    membus_rp2350_mode = 1;
+
+    uint8_t payload0[256];
+    memset(payload0, 0x77, sizeof(payload0));
+    write_le32(payload0, 0, 0x13FFD000);  /* SP inside XIP window */
+    write_le32(payload0, 4, 0x13FFC101);  /* reset, thumb */
+    ramuf2_picobin_type_only(payload0, 0x40);
+
+    uint8_t uf2[512];
+    ramuf2_write_block(uf2, RP2350_XIP_SRAM_BASE_U, UF2_FAMILY_RP2350_ARM,
+                       payload0, 0, 1);
+    FILE *f = fopen("/tmp/test_xip2350.uf2", "wb");
+    ASSERT_TRUE(f != NULL, "create XIP RP2350 UF2 file");
+    fwrite(uf2, 1, sizeof(uf2), f);
+    fclose(f);
+
+    int result = load_uf2("/tmp/test_xip2350.uf2");
+    unlink("/tmp/test_xip2350.uf2");
+    int arch = loader_detected_arch();
+    int ram_blocks = loader_ram_block_count();
+    int xip_blocks = loader_xip_block_count();
+    uint32_t xip_lowest = loader_xip_lowest_addr();
+    uint32_t pc = 0, sp = 0, vtor = 0;
+    int entry_ok = loader_apply_ram_image_arm_entry(backing,
+                                                    sizeof(backing),
+                                                    &pc, &sp, &vtor);
+    uint32_t via_bus = mem_read32(RP2350_XIP_SRAM_BASE_U);
+    mem_write32(RP2350_XIP_SRAM_BASE_U, 0xAABBCCDDu);
+    uint32_t after_write = mem_read32(RP2350_XIP_SRAM_BASE_U);
+    uint8_t main_b0 = backing[0];
+    mem_write32(RAM_BASE, 0x11223344u);
+    uint32_t xip_after_ram_write = mem_read32(RP2350_XIP_SRAM_BASE_U);
+    rp2350_sram_ptr = save_sram_ptr;
+    membus_rp2350_mode = save_membus;
+
+    ASSERT_EQ(1, result, "RP2350 XIP UF2 loads");
+    ASSERT_EQ(1, ram_blocks, "one RAM-image block counted");
+    ASSERT_EQ(1, xip_blocks, "one XIP-SRAM block counted");
+    ASSERT_EQ(RP2350_XIP_SRAM_BASE_U, xip_lowest, "lowest XIP target recorded");
+    ASSERT_EQ(0, loader_ram_lowest_addr(), "no canonical SRAM block written");
+    ASSERT_EQ(FW_ARCH_ARM_M33, arch, "RP2350-ARM arch detected");
+    ASSERT_EQ(1, entry_ok, "XIP-window entry resolves");
+    ASSERT_EQ(RP2350_XIP_SRAM_BASE_U + 0x100u, pc, "PC from XIP vector table");
+    ASSERT_EQ(0x13FFD000u, sp, "SP from XIP vector table");
+    ASSERT_EQ(RP2350_XIP_SRAM_BASE_U, vtor, "VTOR defaults to XIP window base");
+    ASSERT_EQ(0x13FFD000u, via_bus, "guest read at 0x13FFC000 sees loader bytes");
+    ASSERT_EQ(0xAABBCCDDu, after_write, "bus write visible via bus read");
+    ASSERT_EQ(0, main_b0, "XIP write does not alias main SRAM cell 0");
+    ASSERT_EQ(0xAABBCCDDu, xip_after_ram_write,
+              "canonical SRAM write does not alias XIP cells");
+    PASS();
+}
+
+TEST(test_uf2_loader_xip_sram_rejects_out_of_window) {
+    /* Window ends and wrong-arch windows are rejected whole; a
+     * block ending exactly at the window end is accepted. */
+    reset_cpu();
+    uint8_t *save_sram_ptr = rp2350_sram_ptr;
+    int save_membus = membus_rp2350_mode;
+    uint8_t payload[256];
+    memset(payload, 0x66, sizeof(payload));
+    uint8_t uf2[512];
+    FILE *f;
+    int result1, result2, result3, result4;
+    int ram1, xip2, xip4;
+    uint8_t xip_tail;
+
+    rp2350_sram_ptr = NULL;
+    membus_rp2350_mode = 0;
+    ramuf2_write_block(uf2, XIP_SRAM_BASE + XIP_SRAM_SIZE,
+                       UF2_FAMILY_RP2040, payload, 0, 1);
+    f = fopen("/tmp/test_xip_oob.uf2", "wb");
+    ASSERT_TRUE(f != NULL, "create OOB XIP UF2 file");
+    fwrite(uf2, 1, sizeof(uf2), f);
+    fclose(f);
+    result1 = load_uf2("/tmp/test_xip_oob.uf2");
+    ram1 = loader_ram_block_count();
+
+    /* Exactly-fitting final block: accepted. */
+    ramuf2_write_block(uf2, XIP_SRAM_BASE + XIP_SRAM_SIZE - 256,
+                       UF2_FAMILY_RP2040, payload, 0, 1);
+    f = fopen("/tmp/test_xip_oob.uf2", "wb");
+    ASSERT_TRUE(f != NULL, "create edge XIP UF2 file");
+    fwrite(uf2, 1, sizeof(uf2), f);
+    fclose(f);
+    result4 = load_uf2("/tmp/test_xip_oob.uf2");
+    xip4 = loader_xip_block_count();
+    xip_tail = membus_xip_sram()[XIP_SRAM_SIZE - 1];
+
+    rp2350_sram_ptr = NULL;
+    membus_rp2350_mode = 1;
+    /* RP2040 window under an RP2350 family tag: wrong arch. */
+    ramuf2_write_block(uf2, XIP_SRAM_BASE, UF2_FAMILY_RP2350_ARM,
+                       payload, 0, 1);
+    f = fopen("/tmp/test_xip_oob.uf2", "wb");
+    ASSERT_TRUE(f != NULL, "create wrong-arch XIP UF2 file");
+    fwrite(uf2, 1, sizeof(uf2), f);
+    fclose(f);
+    result2 = load_uf2("/tmp/test_xip_oob.uf2");
+    xip2 = loader_xip_block_count();
+
+    /* One block below the RP2350 window: out of window. */
+    ramuf2_write_block(uf2, RP2350_XIP_SRAM_BASE_U - 256,
+                       UF2_FAMILY_RP2350_ARM, payload, 0, 1);
+    f = fopen("/tmp/test_xip_oob.uf2", "wb");
+    ASSERT_TRUE(f != NULL, "create below-window XIP UF2 file");
+    fwrite(uf2, 1, sizeof(uf2), f);
+    fclose(f);
+    result3 = load_uf2("/tmp/test_xip_oob.uf2");
+    unlink("/tmp/test_xip_oob.uf2");
+    rp2350_sram_ptr = save_sram_ptr;
+    membus_rp2350_mode = save_membus;
+
+    ASSERT_EQ(0, result1, "block at XIP window end rejected");
+    ASSERT_EQ(0, ram1, "no RAM blocks counted for OOB XIP load");
+    ASSERT_EQ(1, result4, "block ending exactly at window end accepted");
+    ASSERT_EQ(1, xip4, "edge block counted as XIP");
+    ASSERT_EQ(0x66, xip_tail, "edge block landed at window tail");
+    ASSERT_EQ(0, result2, "RP2040 window rejected under RP2350 family");
+    ASSERT_EQ(0, xip2, "no XIP blocks counted for wrong-arch load");
+    ASSERT_EQ(0, result3, "block below RP2350 XIP window rejected");
+    PASS();
+}
+
 TEST(test_picobin_load_map_ram_no_clobber) {
     /* LOAD_MAP application over a UF2-loaded SRAM image (absolute
      * form): a flash segment is copied to SRAM, an SRAM->same-SRAM
@@ -28299,6 +28520,9 @@ int main(void) {
     RUN_TEST(test_uf2_loader_ram_rp2040_entry);
     RUN_TEST(test_uf2_loader_ram_rp2350_vector_default);
     RUN_TEST(test_uf2_loader_ram_rejects_out_of_range);
+    RUN_TEST(test_uf2_loader_xip_sram_rp2040_maxram);
+    RUN_TEST(test_uf2_loader_xip_sram_rp2350);
+    RUN_TEST(test_uf2_loader_xip_sram_rejects_out_of_window);
     RUN_TEST(test_picobin_load_map_ram_no_clobber);
     END_CATEGORY("UF2 Loader");
 

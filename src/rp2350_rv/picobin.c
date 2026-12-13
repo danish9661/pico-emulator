@@ -14,6 +14,11 @@
 
 #define PICOBIN_FLASH_BASE RP2350_FLASH_BASE
 
+/* 16KB XIP cache-as-SRAM backing (membus.c; RP2040 window base). */
+extern uint8_t *membus_xip_sram(void);
+#define PICOBIN_XIP_SRAM_BASE_RP2040 0x15000000u
+#define PICOBIN_XIP_SRAM_SIZE_U      (16 * 1024)
+
 static uint32_t rd32(const uint8_t *p) {
     uint32_t v;
     memcpy(&v, p, 4);
@@ -598,6 +603,21 @@ static uint8_t *picobin_resolve(uint32_t addr, uint32_t size,
     if (addr >= RP2350_SRAM_ALIAS_BASE &&
         end <= (uint64_t)RP2350_SRAM_ALIAS_BASE + sram_size) {
         return sram + (addr - RP2350_SRAM_ALIAS_BASE);
+    }
+    /* XIP cache-as-SRAM windows (RP2350 0x13FFC000 pinned lines,
+     * RP2040 0x15000000): resolve into the membus 16KB backing so
+     * LOAD_MAP flash->XIP copies land where the guest executes,
+     * and storage==runtime pinning entries hit the src==dst skip. */
+    {
+        uint8_t *xip = membus_xip_sram();
+        if (addr >= RP2350_XIP_SRAM_BASE &&
+            end <= (uint64_t)RP2350_XIP_SRAM_BASE + PICOBIN_XIP_SRAM_SIZE_U) {
+            return xip + (addr - RP2350_XIP_SRAM_BASE);
+        }
+        if (addr >= PICOBIN_XIP_SRAM_BASE_RP2040 &&
+            end <= (uint64_t)PICOBIN_XIP_SRAM_BASE_RP2040 + PICOBIN_XIP_SRAM_SIZE_U) {
+            return xip + (addr - PICOBIN_XIP_SRAM_BASE_RP2040);
+        }
     }
     return NULL;
 }
