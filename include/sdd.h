@@ -139,6 +139,11 @@ int  picoemu_spimirror_pending(void);
 int  picoemu_spimirror_drops(void);
 int  picoemu_spimirror_pop(uint16_t *out, int max);
 int  picoemu_spimirror_inject(const uint8_t *data, int len);
+/* Opt-in byte reversal at the mirror boundary, keyed ONLY off
+ * explicit firmware provenance (browser-pack SPI driver). Default
+ * off = byte-verbatim. Cleared on spimirror_reset(). */
+void picoemu_spimirror_set_byte_reverse(int en);
+int  picoemu_spimirror_byte_reverse(void);
 void spimirror_reset(void);
 
 #endif /* SDD_H */

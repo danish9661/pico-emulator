@@ -39,14 +39,24 @@ static inline int rv_sram_fast(rv_cpu_state_t *cpu, uint32_t addr) {
     return cpu->bus && addr >= RV_SRAM_FAST_BASE &&
            addr < RV_SRAM_FAST_BASE + RV_SRAM_SIZE;
 }
+/* Record which hart is accessing the bus: the shared SIO model keys
+ * per-core state (FIFO ends, CPUID, interpolators) off the executing
+ * core, and RV harts otherwise all alias hart 0 there. */
+static inline void rv_bus_set_hart(rv_cpu_state_t *cpu) {
+    if (cpu->bus) {
+        int h = cpu->hart_id;
+        ((rv_membus_state_t *)cpu->bus)->current_hart =
+            (h >= 0 && h < 2) ? h : 0;
+    }
+}
 static inline uint32_t rv_read32(rv_cpu_state_t *cpu, uint32_t addr) {
     if (rv_sram_fast(cpu, addr)) {
         uint32_t v;
         memcpy(&v, &((rv_membus_state_t *)cpu->bus)->sram[addr - RV_SRAM_FAST_BASE], 4);
         return v;
     }
-    if (cpu->bus)
-        return rv_mem_read32((rv_membus_state_t *)cpu->bus, addr);
+    if (cpu->bus) { rv_bus_set_hart(cpu);
+        return rv_mem_read32((rv_membus_state_t *)cpu->bus, addr); }
     return mem_read32(addr);
 }
 
@@ -55,8 +65,8 @@ static inline void rv_write32(rv_cpu_state_t *cpu, uint32_t addr, uint32_t val) 
         memcpy(&((rv_membus_state_t *)cpu->bus)->sram[addr - RV_SRAM_FAST_BASE], &val, 4);
         return;
     }
-    if (cpu->bus)
-        rv_mem_write32((rv_membus_state_t *)cpu->bus, addr, val);
+    if (cpu->bus) { rv_bus_set_hart(cpu);
+        rv_mem_write32((rv_membus_state_t *)cpu->bus, addr, val); }
     else
         mem_write32(addr, val);
 }
@@ -67,8 +77,8 @@ static inline uint16_t rv_read16(rv_cpu_state_t *cpu, uint32_t addr) {
         memcpy(&v, &((rv_membus_state_t *)cpu->bus)->sram[addr - RV_SRAM_FAST_BASE], 2);
         return v;
     }
-    if (cpu->bus)
-        return rv_mem_read16((rv_membus_state_t *)cpu->bus, addr);
+    if (cpu->bus) { rv_bus_set_hart(cpu);
+        return rv_mem_read16((rv_membus_state_t *)cpu->bus, addr); }
     return mem_read16(addr);
 }
 
@@ -77,8 +87,8 @@ static inline void rv_write16(rv_cpu_state_t *cpu, uint32_t addr, uint16_t val) 
         memcpy(&((rv_membus_state_t *)cpu->bus)->sram[addr - RV_SRAM_FAST_BASE], &val, 2);
         return;
     }
-    if (cpu->bus)
-        rv_mem_write16((rv_membus_state_t *)cpu->bus, addr, val);
+    if (cpu->bus) { rv_bus_set_hart(cpu);
+        rv_mem_write16((rv_membus_state_t *)cpu->bus, addr, val); }
     else
         mem_write16(addr, val);
 }
@@ -86,8 +96,8 @@ static inline void rv_write16(rv_cpu_state_t *cpu, uint32_t addr, uint16_t val) 
 static inline uint8_t rv_read8(rv_cpu_state_t *cpu, uint32_t addr) {
     if (rv_sram_fast(cpu, addr))
         return ((rv_membus_state_t *)cpu->bus)->sram[addr - RV_SRAM_FAST_BASE];
-    if (cpu->bus)
-        return rv_mem_read8((rv_membus_state_t *)cpu->bus, addr);
+    if (cpu->bus) { rv_bus_set_hart(cpu);
+        return rv_mem_read8((rv_membus_state_t *)cpu->bus, addr); }
     return mem_read8(addr);
 }
 
@@ -96,8 +106,8 @@ static inline void rv_write8(rv_cpu_state_t *cpu, uint32_t addr, uint8_t val) {
         ((rv_membus_state_t *)cpu->bus)->sram[addr - RV_SRAM_FAST_BASE] = val;
         return;
     }
-    if (cpu->bus)
-        rv_mem_write8((rv_membus_state_t *)cpu->bus, addr, val);
+    if (cpu->bus) { rv_bus_set_hart(cpu);
+        rv_mem_write8((rv_membus_state_t *)cpu->bus, addr, val); }
     else
         mem_write8(addr, val);
 }
@@ -158,6 +168,7 @@ void rv_cpu_init(rv_cpu_state_t *cpu, int hart_id) {
      * Writes store through the generic array (dynamic IRQ-number
      * fields are not tracked — no in-tree guest needs them). */
     cpu->csr[CSR_MEICONTEXT] = 0x8000u;
+    cpu->eirq_ctx_noirq = 1;    /* MEICONTEXT reset: NOIRQ, preempt stack 0 */
 
     /* mstatus: machine mode, interrupts disabled */
     cpu->csr[CSR_MSTATUS] = MSTATUS_MPP;  /* MPP = M-mode */
@@ -192,54 +203,83 @@ uint32_t rv_csr_read(rv_cpu_state_t *cpu, uint16_t addr) {
     case CSR_MINSTRETH: return (uint32_t)(cpu->instret_count >> 32);
     case CSR_MHARTID:   return (uint32_t)cpu->hart_id;
 
-    /* Hazard3 external interrupt CSRs (read from CLINT state via bus) */
-    case CSR_MEIP0: {   /* Pending IRQs [31:0] — read-only, computed from hardware */
-        if (cpu->bus) {
+    /* Hazard3 Xh3irq array CSRs (window selected by meiea_index,
+     * preset by the CSR execute path from the write data). */
+    case CSR_MEIEA: {
+        if (cpu->bus && cpu->meiea_index < 4) {
             rv_membus_state_t *bus = (rv_membus_state_t *)cpu->bus;
-            return (uint32_t)(bus->clint.ext_pending & cpu->csr[CSR_MEIE0]);
+            int h = cpu->hart_id < 2 ? cpu->hart_id : 0;
+            return (uint32_t)(((bus->clint.ext_enable[h] >> (cpu->meiea_index * 16)) & 0xFFFFu) << 16);
         }
         return 0;
     }
-    case CSR_MEIP1: {   /* Pending IRQs [51:32] — read-only */
-        if (cpu->bus) {
+    case CSR_MEIPA: {
+        if (cpu->bus && cpu->meiea_index < 4) {
             rv_membus_state_t *bus = (rv_membus_state_t *)cpu->bus;
-            return (uint32_t)((bus->clint.ext_pending >> 32) & cpu->csr[CSR_MEIE1]);
+            int h = cpu->hart_id < 2 ? cpu->hart_id : 0;
+            uint64_t pend = bus->clint.ext_pending | bus->clint.ext_force[h];
+            return (uint32_t)(((pend >> (cpu->meiea_index * 16)) & 0xFFFFu) << 16);
         }
         return 0;
     }
-    case CSR_MLEI: {    /* Lowest enabled pending IRQ number — read-only */
+    case CSR_MEIFA: {
+        if (cpu->bus && cpu->meiea_index < 4) {
+            rv_membus_state_t *bus = (rv_membus_state_t *)cpu->bus;
+            int h = cpu->hart_id < 2 ? cpu->hart_id : 0;
+            return (uint32_t)(((bus->clint.ext_force[h] >> (cpu->meiea_index * 16)) & 0xFFFFu) << 16);
+        }
+        return 0;
+    }
+    case CSR_MEIPRA: {
+        if (cpu->meiea_index < 128)
+            return (uint32_t)cpu->meipra_windows[cpu->meiea_index] << 16;
+        return 0;
+    }
+    case CSR_MEINEXT: {   /* Next IRQ index <<2, MSB set when none (RO).
+        * Samples at or above ppreempt, highest priority wins (ties:
+        * lowest number). Any read clears the MEIFA force bit of the
+        * returned IRQ (Hazard3 RTL), and stashes the sample for a
+        * same-instruction update write (csrrsi meinext,1). */
+        uint32_t cand_irq = 0, cand_prio = 0;
+        int has = 0;
         if (cpu->bus) {
             rv_membus_state_t *bus = (rv_membus_state_t *)cpu->bus;
-            uint64_t enabled_pending = bus->clint.ext_pending &
-                ((uint64_t)cpu->csr[CSR_MEIE1] << 32 | cpu->csr[CSR_MEIE0]);
-            if (enabled_pending == 0) return 0xFFFFFFFF;  /* No pending */
-            /* Find lowest set bit */
-            for (uint32_t i = 0; i < 52; i++) {
-                if (enabled_pending & (1ULL << i)) return i;
-            }
-            return 0xFFFFFFFF;
+            has = rv_eirq_candidate(&bus->clint, cpu, cpu->eirq_ppreempt,
+                                    &cand_irq, &cand_prio);
         }
-        return 0xFFFFFFFF;
+        cpu->meinext_sample_valid = 1;
+        cpu->meinext_sample_noirq = has ? 0 : 1;
+        cpu->meinext_sample_irq = has ? cand_irq : 0;
+        cpu->meinext_sample_prio = has ? cand_prio : 0;
+        if (has && cpu->bus) {
+            rv_membus_state_t *bus = (rv_membus_state_t *)cpu->bus;
+            int h = (cpu->hart_id >= 0 && cpu->hart_id < 2) ? cpu->hart_id : 0;
+            bus->clint.ext_force[h] &= ~(1ULL << cand_irq);
+            return cand_irq << 2;
+        }
+        return 0x80000000u;
     }
-    case CSR_MEICONTEXT: {  /* EIC context: NOIRQ/IRQ computed live.
-        * NOIRQ (bit 15) = no enabled-pending external IRQ; IRQ[15:4]
-        * = lowest such number (0x8000 reset == NOIRQ, no IRQ).
-        * RW fields (preempt/save/clear/mret) store through the array.
-        * Dynamic IRQ tracking is what un-hung RV32 SDK boot (it asserts
-        * NOIRQ via csrr+bltz and ebreaks otherwise). */
+    case CSR_MEICONTEXT: {  /* EIC context: preempt stack from the tracked
+        * fields; NOIRQ/IRQ computed live from the ppreempt candidate
+        * (0x8000 reset == NOIRQ; live tracking is what un-hung RV32 SDK
+        * boot, which asserts NOIRQ via csrr+bltz). mtiesave/msiesave
+        * present the current mie.mtie/msie (the SDK save sequence reads
+        * with clearts in the same instruction and restores them on the
+        * csrw back). */
         uint32_t irq_field = 0x8000u;
         if (cpu->bus) {
             rv_membus_state_t *bus = (rv_membus_state_t *)cpu->bus;
-            uint64_t enabled_pending = bus->clint.ext_pending &
-                ((uint64_t)cpu->csr[CSR_MEIE1] << 32 | cpu->csr[CSR_MEIE0]);
-            for (uint32_t i = 0; i < 52; i++) {
-                if (enabled_pending & (1ULL << i)) {
-                    irq_field = (i & 0xFFFu) << 4;
-                    break;
-                }
-            }
+            uint32_t cand_irq = 0, cand_prio = 0;
+            if (rv_eirq_candidate(&bus->clint, cpu, cpu->eirq_ppreempt,
+                                  &cand_irq, &cand_prio))
+                irq_field = (cand_irq & 0x1FFu) << 4;
         }
-        return (cpu->csr[CSR_MEICONTEXT] & ~0xFFF0u) | irq_field;
+        uint32_t mie = cpu->csr[CSR_MIE];
+        uint32_t tsave = ((mie >> 7) & 1u) << 3 | ((mie >> 3) & 1u) << 2;
+        return ((cpu->eirq_pppreempt & 0xFu) << 28) |
+               ((cpu->eirq_ppreempt & 0xFu) << 24) |
+               ((cpu->eirq_preempt & 0x1Fu) << 16) |
+               irq_field | tsave | (cpu->eirq_mreteirq & 1u);
     }
 
     /* Stack protection */
@@ -270,30 +310,78 @@ void rv_csr_write(rv_cpu_state_t *cpu, uint16_t addr, uint32_t val) {
     case CSR_MARCHID:   break;  /* Read-only */
     case CSR_MIMPID:    break;  /* Read-only */
 
-    /* Hazard3 external interrupt enable */
-    case CSR_MEIE0:
-        cpu->csr[CSR_MEIE0] = val;
-        /* Update CLINT ext_enable for this hart */
-        if (cpu->bus) {
+    /* Hazard3 Xh3irq array writes: WINDOW[31:16] replaces the
+     * 16-bit window selected by meiea_index (preset by the CSR
+     * execute path from this instruction's write data). */
+    case CSR_MEIEA:
+        if (cpu->bus && cpu->meiea_index < 4) {
             rv_membus_state_t *bus = (rv_membus_state_t *)cpu->bus;
             int h = cpu->hart_id < 2 ? cpu->hart_id : 0;
-            bus->clint.ext_enable[h] = (bus->clint.ext_enable[h] & 0xFFFFFFFF00000000ULL) | val;
+            uint64_t m = 0xFFFFULL << (cpu->meiea_index * 16);
+            bus->clint.ext_enable[h] = (bus->clint.ext_enable[h] & ~m) |
+                (((uint64_t)(val >> 16) & 0xFFFFu) << (cpu->meiea_index * 16));
         }
         break;
-    case CSR_MEIE1:
-        cpu->csr[CSR_MEIE1] = val & 0x000FFFFF;  /* Only 20 bits for IRQs 32-51 */
-        if (cpu->bus) {
+    case CSR_MEIFA:
+        if (cpu->bus && cpu->meiea_index < 4) {
             rv_membus_state_t *bus = (rv_membus_state_t *)cpu->bus;
             int h = cpu->hart_id < 2 ? cpu->hart_id : 0;
-            bus->clint.ext_enable[h] = (bus->clint.ext_enable[h] & 0xFFFFFFFF) |
-                                       ((uint64_t)(val & 0x000FFFFF) << 32);
+            uint64_t m = 0xFFFFULL << (cpu->meiea_index * 16);
+            bus->clint.ext_force[h] = (bus->clint.ext_force[h] & ~m) |
+                (((uint64_t)(val >> 16) & 0xFFFFu) << (cpu->meiea_index * 16));
         }
         break;
-
-    /* Read-only Hazard3 CSRs */
-    case CSR_MEIP0: break;
-    case CSR_MEIP1: break;
-    case CSR_MLEI:  break;
+    case CSR_MEIPA:   /* Read-only array; write carries only INDEX */
+        break;
+    case CSR_MEIPRA:
+        if (cpu->meiea_index < 128)
+            cpu->meipra_windows[cpu->meiea_index] = (uint16_t)(val >> 16);
+        break;
+    case CSR_MEINEXT: /* Update bit (self-clearing): raise preempt to one
+        * level above the sampled IRQ (16 when none), so the sampled
+        * level IRQ cannot re-trap the dispatch loop that sampled it.
+        * Uses the read sample stashed by this instruction's read half. */
+        if (val & 1u) {
+            uint32_t noirq, irq_n, prio;
+            if (cpu->meinext_sample_valid) {
+                noirq = cpu->meinext_sample_noirq;
+                irq_n = cpu->meinext_sample_irq;
+                prio = cpu->meinext_sample_prio;
+            } else {
+                noirq = 1; irq_n = 0; prio = 0;
+                if (cpu->bus) {
+                    rv_membus_state_t *bus = (rv_membus_state_t *)cpu->bus;
+                    if (rv_eirq_candidate(&bus->clint, cpu, cpu->eirq_ppreempt,
+                                          &irq_n, &prio))
+                        noirq = 0;
+                }
+            }
+            cpu->eirq_preempt = noirq ? 16u : (prio + 1 > 16u ? 16u : prio + 1);
+            cpu->eirq_ctx_noirq = noirq;
+            cpu->eirq_ctx_irq = noirq ? 0 : irq_n;
+        }
+        break;
+    case CSR_MEICONTEXT: {
+        /* Preempt stack + stored context fields. clearts (bit1 in the
+         * written value, e.g. csrrsi meicontext,2 on handler entry)
+         * clears mie.mtie/msie with precedence over mtiesave/msiesave;
+         * otherwise mtiesave/msiesave OR back into mie (handler exit
+         * csrw of the saved value). */
+        cpu->eirq_pppreempt = (val >> 28) & 0xFu;
+        cpu->eirq_ppreempt = (val >> 24) & 0xFu;
+        cpu->eirq_preempt = (val >> 16) & 0x1Fu;
+        cpu->eirq_ctx_noirq = (val >> 15) & 1u;
+        cpu->eirq_ctx_irq = (val >> 4) & 0x1FFu;
+        cpu->eirq_mreteirq = val & 1u;
+        if (val & 2u) {
+            cpu->csr[CSR_MIE] &= ~((1u << 7) | (1u << 3)); /* MTIE|MSIE */
+        } else {
+            if (val & 8u) cpu->csr[CSR_MIE] |= (1u << 7);
+            if (val & 4u) cpu->csr[CSR_MIE] |= (1u << 3);
+        }
+        cpu->csr[CSR_MEICONTEXT] = val;
+        break;
+    }
 
     /* Zfinx float CSRs */
     case CSR_FFLAGS:
@@ -328,6 +416,26 @@ void rv_csr_write(rv_cpu_state_t *cpu, uint16_t addr, uint32_t val) {
  * ======================================================================== */
 
 void rv_trap_enter(rv_cpu_state_t *cpu, uint32_t cause, uint32_t tval) {
+    /* Xh3irq priority-stack push on external-interrupt trap entry
+     * (Hazard3 RTL): pppreempt <- ppreempt <- preempt, preempt rises to
+     * one level above the top candidate at the old ppreempt, mreteirq
+     * set. Any other trap clears mreteirq. Returns via mret restore. */
+    if (cause == MCAUSE_MEI) {
+        uint32_t cand_irq = 0, cand_prio = 0;
+        int has = 0;
+        if (cpu->bus) {
+            rv_membus_state_t *bus = (rv_membus_state_t *)cpu->bus;
+            has = rv_eirq_candidate(&bus->clint, cpu, cpu->eirq_ppreempt,
+                                    &cand_irq, &cand_prio);
+        }
+        (void)cand_irq;
+        cpu->eirq_pppreempt = cpu->eirq_ppreempt & 0xFu;
+        cpu->eirq_ppreempt = cpu->eirq_preempt & 0xFu;
+        cpu->eirq_preempt = has ? (cand_prio + 1 > 16u ? 16u : cand_prio + 1) : 16u;
+        cpu->eirq_mreteirq = 1;
+    } else {
+        cpu->eirq_mreteirq = 0;
+    }
     /* Save current state */
     cpu->csr[CSR_MEPC] = cpu->pc;
     cpu->csr[CSR_MCAUSE] = cause;
@@ -364,12 +472,40 @@ void rv_trap_enter(rv_cpu_state_t *cpu, uint32_t cause, uint32_t tval) {
 
     cpu->in_trap = 1;
 
+    /* ETM trace (documented mapping): a RISC-V trap entry is emitted
+     * as an ETMv4 Exception packet (IHI0064 §6.4). RV32 has no ARM
+     * vector numbering, so TYPE = mcause code for exceptions, or
+     * 16+code when the interrupt bit (mcause[31]) is set -- mirroring
+     * the ARM convention that external interrupts start at ERR=16.
+     * ECALL from M-mode is code 11, timer interrupt 7 (-> TYPE 23),
+     * external interrupt 11 (-> TYPE 27). The encoder's TYPE field
+     * is 10 bits (5 + extended byte), ample for RV cause codes.
+     * preferred-return address = mepc, handler = the mtvec target
+     * just computed. Also bumps etm_exc_seq, which the rv_cpu_step
+     * wrapper uses to suppress a duplicate retire observation. */
+    if (__builtin_expect(etm_trace_active, 0)) {
+        uint32_t code = cause & ~MCAUSE_INTERRUPT_BIT;
+        uint32_t vec = (cause & MCAUSE_INTERRUPT_BIT) ? (16u + code) : code;
+        etm_observe_exception_entry(cpu->hart_id, vec,
+                                    cpu->csr[CSR_MEPC], cpu->pc);
+    }
+
     if (cpu->debug_enabled)
         fprintf(stderr, "[RV-CORE%d] TRAP: cause=0x%08X mepc=0x%08X -> handler=0x%08X\n",
                 cpu->hart_id, cause, cpu->csr[CSR_MEPC], cpu->pc);
 }
 
 void rv_trap_return(rv_cpu_state_t *cpu) {
+    /* Xh3irq mret restore (Hazard3 RTL): when mreteirq is set, preempt
+     * <- ppreempt and pppreempt clears (ppreempt itself unchanged);
+     * mreteirq always clears on mret. The SDK handler csrw-restores a
+     * saved meicontext before mret, so this lands preempt on the
+     * foreground level. */
+    if (cpu->eirq_mreteirq) {
+        cpu->eirq_preempt = cpu->eirq_ppreempt & 0xFu;
+        cpu->eirq_pppreempt = 0;
+    }
+    cpu->eirq_mreteirq = 0;
     /* Restore state from mepc */
     cpu->pc = cpu->csr[CSR_MEPC];
 
@@ -383,6 +519,11 @@ void rv_trap_return(rv_cpu_state_t *cpu) {
     cpu->csr[CSR_MSTATUS] = mstatus;
 
     cpu->in_trap = 0;
+
+    /* ETM trace: MRET is the RV32 exception return; emit an
+     * Exception Return packet with the restored PC (mepc). */
+    if (__builtin_expect(etm_trace_active, 0))
+        etm_observe_exception_return(cpu->hart_id, cpu->pc);
 
     if (cpu->debug_enabled)
         fprintf(stderr, "[RV-CORE%d] MRET -> PC=0x%08X\n", cpu->hart_id, cpu->pc);
@@ -494,7 +635,9 @@ static double rv_f_to_round_int(float fa, uint32_t rm) {
  * RV32I Instruction Execution
  * ======================================================================== */
 
-int rv_cpu_step(rv_cpu_state_t *cpu) {
+/* Inner single-step (the original rv_cpu_step body). The public
+ * rv_cpu_step() below wraps it with the ETM retirement observer. */
+static int rv_cpu_step_inner(rv_cpu_state_t *cpu) {
     if (cpu->is_halted) return -1;
 
     uint32_t pc = cpu->pc;
@@ -598,6 +741,7 @@ int rv_cpu_step(rv_cpu_state_t *cpu) {
                         npc = pc + (uint32_t)imm;
                         if (npc & 1) { rv_trap_enter(cpu, MCAUSE_INSTR_MISALIGNED, npc); return 0; }
                         break;
+                    case RVCLS_FENCE: break; /* NOP (icache: flash immutable; RAM uncached) */
                     case RVCLS_OP_LUI: if (rd) cpu->x[rd] = (uint32_t)imm; break;
                     case RVCLS_OP_AUIPC: if (rd) cpu->x[rd] = pc + (uint32_t)imm; break;
                     case RVCLS_OP_JAL:
@@ -711,6 +855,95 @@ int rv_cpu_step(rv_cpu_state_t *cpu) {
                         if (rd) cpu->x[rd] = res;
                         break;
                     }
+                    case RVCLS_OP_REGX: {
+                        uint32_t a = cpu->x[rs1], b = cpu->x[rs2], res;
+                        uint32_t f7 = (uint32_t)imm;
+                        if (f7 == 0x10) { /* Zba */
+                            if (e->f3 == 2) res = b + (a << 1);
+                            else if (e->f3 == 4) res = b + (a << 2);
+                            else if (e->f3 == 6) res = b + (a << 3);
+                            else goto decode;
+                        } else if (f7 == 0x05) { /* Zbb min/max */
+                            if (e->f3 == 4) res = ((int32_t)a < (int32_t)b) ? a : b;
+                            else if (e->f3 == 5) res = a < b ? a : b;
+                            else if (e->f3 == 6) res = ((int32_t)a > (int32_t)b) ? a : b;
+                            else if (e->f3 == 7) res = a > b ? a : b;
+                            else goto decode;
+                        } else if (f7 == 0x04) { /* Zbkb pack */
+                            if (e->f3 == 4) res = (a & 0xFFFFu) | ((b & 0xFFFFu) << 16);
+                            else if (e->f3 == 5 || e->f3 == 7) res = (a & 0xFFu) | ((b & 0xFFu) << 8);
+                            else goto decode;
+                        } else if (f7 == 0x24) { /* Zbs BCLR/BEXT */
+                            uint32_t sh = b & 0x1F;
+                            if (e->f3 == 1) res = a & ~(1u << sh);
+                            else if (e->f3 == 5) res = (a >> sh) & 1;
+                            else goto decode;
+                        } else if (f7 == 0x14) { /* Zbs BSET */
+                            if (e->f3 == 1) res = a | (1u << (b & 0x1F));
+                            else goto decode;
+                        } else if (f7 == 0x34) { /* Zbs BINV */
+                            if (e->f3 == 1) res = a ^ (1u << (b & 0x1F));
+                            else goto decode;
+                        } else if (f7 == 0x01) { /* M extension */
+                            switch (e->f3) {
+                            case 0: res = a * b; break;
+                            case 1: res = (uint32_t)(((int64_t)(int32_t)a * (int64_t)(int32_t)b) >> 32); break;
+                            case 2: res = (uint32_t)(((int64_t)(int32_t)a * (uint64_t)b) >> 32); break;
+                            case 3: res = (uint32_t)(((uint64_t)a * (uint64_t)b) >> 32); break;
+                            case 4:
+                                if (b == 0) res = 0xFFFFFFFF;
+                                else if ((int32_t)a == INT32_MIN && (int32_t)b == -1) res = a;
+                                else res = (uint32_t)((int32_t)a / (int32_t)b);
+                                break;
+                            case 5: res = (b == 0) ? 0xFFFFFFFF : a / b; break;
+                            case 6:
+                                if (b == 0) res = a;
+                                else if ((int32_t)a == INT32_MIN && (int32_t)b == -1) res = 0;
+                                else res = (uint32_t)((int32_t)a % (int32_t)b);
+                                break;
+                            case 7: res = (b == 0) ? a : a % b; break;
+                            default: goto decode;
+                            }
+                        } else goto decode;
+                        if (rd) cpu->x[rd] = res;
+                        break;
+                    }
+                    case RVCLS_OP_IMMX: {
+                        uint32_t src = cpu->x[rs1];
+                        uint32_t res;
+                        uint32_t f7 = (uint32_t)imm >> 5;
+                        uint32_t sh = rs2 & 0x1F;
+                        if (e->f3 == 1) {
+                            if (f7 == 0x14) res = src | (1u << sh);
+                            else if (f7 == 0x24) res = src & ~(1u << sh);
+                            else if (f7 == 0x34) res = src ^ (1u << sh);
+                            else if (f7 == 0x30) {
+                                switch (rs2) {
+                                case 0x00: res = src ? (uint32_t)__builtin_clz(src) : 32; break;
+                                case 0x01: res = src ? (uint32_t)__builtin_ctz(src) : 32; break;
+                                case 0x02: res = (uint32_t)__builtin_popcount(src); break;
+                                case 0x04: res = (uint32_t)(int32_t)(int8_t)src; break;
+                                case 0x05: res = (uint32_t)(int32_t)(int16_t)src; break;
+                                default: goto decode;
+                                }
+                            } else goto decode;
+                        } else if (e->f3 == 5) {
+                            if (f7 == 0x24) res = (src >> sh) & 1;
+                            else if (f7 == 0x14 && rs2 == 0x07) {
+                                res = 0;
+                                if (src & 0x000000FFu) res |= 0x000000FFu;
+                                if (src & 0x0000FF00u) res |= 0x0000FF00u;
+                                if (src & 0x00FF0000u) res |= 0x00FF0000u;
+                                if (src & 0xFF000000u) res |= 0xFF000000u;
+                            } else if (f7 == 0x30) {
+                                res = sh ? ((src >> sh) | (src << (32 - sh))) : src;
+                            } else if (f7 == 0x34 && rs2 == 0x18) {
+                                res = __builtin_bswap32(src);
+                            } else goto decode;
+                        } else goto decode;
+                        if (rd) cpu->x[rd] = res;
+                        break;
+                    }
                     case RVCLS_SYSTEM: {
                         /* CSR ops + ECALL/EBREAK/WFI/MRET family:
                          * delegate field semantics to the same helpers
@@ -740,9 +973,12 @@ int rv_cpu_step(rv_cpu_state_t *cpu) {
                         }
                         {
                             uint16_t csr = (uint16_t)(imm & 0xFFF);
+                            uint32_t src = (f3 >= 5) ? rs1 : cpu->x[rs1];
+                            if (csr >= CSR_MEIEA && csr <= CSR_MEIPRA)
+                                cpu->meiea_index = ((f3 == 1 || f3 == 5) || src != 0)
+                                                   ? (src & (csr == CSR_MEIPRA ? 0x7F : 0x1F)) : 0;
                             uint32_t old_val = rv_csr_read(cpu, csr);
                             uint32_t new_val;
-                            uint32_t src = (f3 >= 5) ? rs1 : cpu->x[rs1];
                             int do_write = 1;
                             switch (f3) {
                             case 1: new_val = src; break;                        /* CSRRW */
@@ -1063,50 +1299,71 @@ decode:
                         cpu->step_count++; cpu->cycle_count++; cpu->instret_count++;
                         return 0;
                     } else if (rd == 0) {
-                        /* Zcmp: cm.push, cm.pop, cm.popret, cm.popretz */
-                        uint32_t op = (ci >> 8) & 0x7;
-                        if (op == 6) { /* cm.push */
-                            uint32_t rlist = (ci >> 4) & 0xF;
-                            uint32_t sp_adj = (ci >> 2) & 0x3;
-                            if (rlist >= 4) {
-                                uint32_t regs[] = {1, 8, 9, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27};
-                                uint32_t num_to_push = rlist - 3;
-                                for (uint32_t i = 0; i < num_to_push && i < 13; i++) {
-                                    cpu->x[2] -= 4;
-                                    rv_write32(cpu, cpu->x[2], cpu->x[regs[i]]);
-                                }
-                            }
-                            cpu->x[2] -= (sp_adj * 16);
-                        } else if (op == 7) { /* cm.pop / cm.popret */
-                            uint32_t rlist = (ci >> 4) & 0xF;
-                            uint32_t sp_adj = (ci >> 2) & 0x3;
-                            uint32_t ret = (ci & 0x3); /* 0: pop, 1: popret, 2: popretz */
-                            if (rlist >= 4) {
-                                uint32_t regs[] = {1, 8, 9, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27};
-                                uint32_t num_to_pop = rlist - 3;
-                                uint32_t current_sp = cpu->x[2] + (sp_adj * 16);
-                                uint32_t total_sp = current_sp + (num_to_pop * 4);
-                                for (uint32_t i = 0; i < num_to_pop && i < 13; i++) {
-                                    cpu->x[regs[i]] = rv_read32(cpu, current_sp);
-                                    current_sp += 4;
-                                }
-                                cpu->x[2] = total_sp;
-                            } else {
-                                cpu->x[2] += (sp_adj * 16);
-                            }
-                            if (ret == 1 || ret == 2) {
-                                if (ret == 2) cpu->x[10] = 0; /* a0 = 0 */
-                                cpu->pc = cpu->x[1];
-                                cpu->x[0] = 0;
-                                cpu->step_count++; cpu->cycle_count++; cpu->instret_count++;
-                                return 0;
-                            }
-                        } else {
-                            goto c_illegal;
-                        }
+                        goto c_illegal; /* C.ADD with rd=x0 is reserved */
                     } else {
                         /* C.ADD: add rd, rd, rs2 */
                         cpu->x[rd] = cpu->x[rd] + cpu->x[rs2];
+                    }
+                }
+                break;
+            }
+            case 5: { /* Zcmp: cm.push/pop/popret/popretz, cm.mvsa01/mva01s.
+                * (Base C.FSD is illegal on RP2350 Hazard3 — no F/D — and
+                * these funct3=101 encodings are the Zcmp space. The SDK
+                * IRQ handler chain is built on cm.push {ra},-16 (0xB842)
+                * and cm.popret {ra},16 (0xBE42); without this, shared-
+                * handler IRQs (e.g. TinyUSB USB) illegal-trap on entry.
+                * Stack layout per Hazard3 RTL decompress: stores happen
+                * at sp-n*4..sp-4 in ra,s0,s1,s2..s11 order, then sp moves
+                * by the full stack adjustment. */
+                uint32_t op3 = (ci >> 10) & 7; /* bits[12:10] */
+                if (op3 == 3) { /* cm.mvsa01 / cm.mva01s */
+                    uint32_t sa = (ci >> 5) & 3;
+                    /* Operand regnums per RTL: {any, ~any, field} packed
+                     * into 5 bits (valid encodings land on s0/s1/a0/a1). */
+                    uint32_t f98 = (ci >> 8) & 3, f43 = (ci >> 3) & 3;
+                    uint32_t rn1 = ((f98 ? 1u : 0u) << 4) | ((f98 ? 0u : 1u) << 3) | ((ci >> 7) & 7);
+                    uint32_t rn2 = ((f43 ? 1u : 0u) << 4) | ((f43 ? 0u : 1u) << 3) | ((ci >> 2) & 7);
+                    if (sa == 1) { /* mvsa01: r1s<-a0, r2s<-a1 */
+                        cpu->x[rn1] = cpu->x[10];
+                        cpu->x[rn2] = cpu->x[11];
+                    } else if (sa == 3) { /* mva01s: a0<-r1s, a1<-r2s */
+                        cpu->x[10] = cpu->x[rn1];
+                        cpu->x[11] = cpu->x[rn2];
+                    } else goto c_illegal;
+                    cpu->x[0] = 0;
+                    break;
+                }
+                {
+                    uint32_t op5 = (ci >> 8) & 0x1F; /* bits[12:8] */
+                    int is_push = (op5 == 0x18), is_pop = (op5 == 0x1A);
+                    int is_popretz = (op5 == 0x1C), is_popret = (op5 == 0x1E);
+                    if (!is_push && !is_pop && !is_popretz && !is_popret)
+                        goto c_illegal;
+                    uint32_t rlist = (ci >> 4) & 0xF;
+                    if (rlist < 4) goto c_illegal;
+                    uint32_t n_regs = (rlist == 15) ? 13 : rlist - 3;
+                    uint32_t adj_base = (rlist == 15) ? 64 : (rlist >= 12 ? 48 : (rlist >= 8 ? 32 : 16));
+                    uint32_t stack_adj = adj_base + (((ci >> 2) & 3) << 4);
+                    static const uint32_t zregs[13] = {1, 8, 9, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27};
+                    if (is_push) {
+                        uint32_t sp0 = cpu->x[2];
+                        for (uint32_t i = 0; i < n_regs; i++)
+                            rv_write32(cpu, sp0 - (n_regs - i) * 4, cpu->x[zregs[i]]);
+                        cpu->x[2] = sp0 - stack_adj;
+                    } else {
+                        uint32_t sp0 = cpu->x[2];
+                        uint32_t base = sp0 + stack_adj - n_regs * 4;
+                        for (uint32_t i = 0; i < n_regs; i++)
+                            cpu->x[zregs[i]] = rv_read32(cpu, base + i * 4);
+                        cpu->x[2] = sp0 + stack_adj;
+                        if (is_popret || is_popretz) {
+                            if (is_popretz) cpu->x[10] = 0;
+                            cpu->pc = cpu->x[1] & ~1u;
+                            cpu->x[0] = 0;
+                            cpu->step_count++; cpu->cycle_count++; cpu->instret_count++;
+                            return 0;
+                        }
                     }
                 }
                 break;
@@ -1652,6 +1909,11 @@ decode:
         } else {
             /* CSR instructions */
             uint16_t csr_addr = (uint16_t)((instr >> 20) & 0xFFF);
+            if (csr_addr >= CSR_MEIEA && csr_addr <= CSR_MEIPRA) {
+                uint32_t src_pre = (funct3 >= 5) ? (uint32_t)rs1 : cpu->x[rs1];
+                cpu->meiea_index = ((funct3 == 1 || funct3 == 5) || src_pre != 0)
+                                   ? (src_pre & (csr_addr == CSR_MEIPRA ? 0x7F : 0x1F)) : 0;
+            }
             uint32_t old_val = rv_csr_read(cpu, csr_addr);
             uint32_t new_val;
 
@@ -1906,6 +2168,60 @@ illegal:
     return 0;
 }
 
+/* Public single-step: when this hart's ETM is enabled, observe the
+ * retirement (pc -> next pc) after the inner step, mirroring the M33
+ * hooks in cpu.c. Conditional branches (opcode 0x63, C.BEQZ/C.BNEZ)
+ * are classified here by a pre-fetch of the instruction at pc0; the
+ * outcome (taken/not-taken) is derived by the encoder from pc0/next.
+ * A trap entry/return inside the step bumps etm_exc_seq (via the
+ * observers in rv_trap_enter/rv_trap_return), which suppresses the
+ * duplicate retire observation exactly as on the M33 path.
+ * TRCSTALLCTLR.ISTALL stalls retire here: the inner step is not
+ * executed at all while the trace FIFO is at the stall level. */
+int rv_cpu_step(rv_cpu_state_t *cpu) {
+    if (!__builtin_expect(etm_trace_active, 0) ||
+        cpu->hart_id < 0 || cpu->hart_id > 1 ||
+        !etm_core_enabled(cpu->hart_id))
+        return rv_cpu_step_inner(cpu);
+    int hart = cpu->hart_id;
+    if (etm_should_stall(hart)) return 0; /* stalled: pc unchanged */
+    uint32_t pc0 = cpu->pc;
+    uint16_t lo16 = rv_read16(cpu, pc0);
+    int size = ((lo16 & 3) == 3) ? 4 : 2;
+    /* Branch kind for the ETM BB=0 profile (devtools.c):
+     * 0=other, 1=conditional, 2=direct unconditional, 3=indirect. */
+    int kind = 0;
+    if (size == 2) {
+        uint32_t f3c = (lo16 >> 13) & 7;
+        if ((lo16 & 3) == 1) {
+            if (f3c == 6 || f3c == 7)
+                kind = 1; /* C.BEQZ/C.BNEZ */
+            else if (f3c == 1 || f3c == 5)
+                kind = 2; /* C.JAL (RV32) / C.J */
+            else if (f3c == 4)
+                kind = 3; /* C.JR/C.JALR (register-indirect group) */
+        }
+    } else {
+        uint32_t ins = rv_read32(cpu, pc0);
+        uint32_t op = ins & 0x7Fu;
+        if (op == 0x63)
+            kind = 1; /* BEQ/BNE/... */
+        else if (op == 0x6F)
+            kind = 2; /* JAL */
+        else if (op == 0x67)
+            kind = 3; /* JALR */
+    }
+    uint32_t seq0 = etm_exc_seq;
+    uint64_t cyc0 = cpu->cycle_count;
+    int r = rv_cpu_step_inner(cpu);
+    if (r == 0 && etm_exc_seq == seq0 && !cpu->is_halted) {
+        uint32_t cyc = (uint32_t)(cpu->cycle_count - cyc0);
+        if (!cyc) cyc = 1;
+        etm_observe_rv_retire_ex(hart, pc0, cpu->pc, cyc, size, kind);
+    }
+    return r;
+}
+
 /* ========================================================================
  * Block runner + fused countdown (RV32 analogue of the ARM JIT's
  * fused counted-loop fast path). rv_run_block executes up to
@@ -1919,8 +2235,51 @@ illegal:
  * between blocks (CLINT check cadence already batched), so fusion
  * stays within interrupt latency of one block.
  * Returns instructions executed. */
+/* Fetch one instruction for the block fast paths: icache hit first,
+ * else direct SRAM read (RAM-resident code is never icached). */
+static inline int rv_fetch_insn_fast(rv_cpu_state_t *cpu, rv_icache_t *ic,
+                                     uint32_t pc, uint32_t *ins, uint8_t *sz) {
+    if (ic) {
+        const rv_icache_entry_t *e = &ic->entries[(pc >> 1) & RV_ICACHE_MASK];
+        if (e->tag == pc) { *ins = e->instr; *sz = e->size; return 1; }
+    }
+    if (cpu->bus && pc >= RV_SRAM_FAST_BASE &&
+        pc + 4 <= RV_SRAM_FAST_BASE + RV_SRAM_SIZE) {
+        rv_membus_state_t *bus = (rv_membus_state_t *)cpu->bus;
+        uint16_t lo16;
+        memcpy(&lo16, &bus->sram[pc - RV_SRAM_FAST_BASE], 2);
+        if ((lo16 & 3) == 3) {
+            memcpy(ins, &bus->sram[pc - RV_SRAM_FAST_BASE], 4);
+            *sz = 4;
+        } else {
+            *ins = lo16;
+            *sz = 2;
+        }
+        return 1;
+    }
+    return 0;
+}
+
 int rv_run_block(rv_cpu_state_t *cpu, int budget) {
     int n = 0;
+    /* ETM active on this hart: the fused/inline fast paths below
+     * retire many instructions per iteration and would bypass the
+     * per-instruction observer, so step through rv_cpu_step (which
+     * observes each retirement) with the same early-exit conditions
+     * as the block runner. */
+    if (__builtin_expect(etm_trace_active, 0) &&
+        cpu->hart_id >= 0 && cpu->hart_id <= 1 &&
+        etm_core_enabled(cpu->hart_id)) {
+        while (n < budget) {
+            if (cpu->is_halted || cpu->is_wfi) break;
+            if (rv_rom_is_stub_pc(cpu->pc)) break;
+            int was_in_trap = cpu->in_trap;
+            if (rv_cpu_step(cpu) != 0) break;
+            n++;
+            if (cpu->in_trap != was_in_trap) break; /* trap entered/exited */
+        }
+        return n;
+    }
     while (n < budget) {
         if (cpu->is_halted || cpu->is_wfi) break;
         uint32_t pc = cpu->pc;
@@ -1930,21 +2289,22 @@ int rv_run_block(rv_cpu_state_t *cpu, int budget) {
          * boots escaped to a ROM sled via the SDK rom_func_lookup
          * wrapper jr'ing to the lookup code 0x5253). */
         if (rv_rom_is_stub_pc(pc)) break;
-        /* Fused countdown peek (icache-resident code only, so fetch
-         * is a direct array read with no bus traffic). */
+        /* Fused countdown peek (icache or direct SRAM fetch). */
         rv_icache_t *ic = (rv_icache_t *)cpu->icache;
-        if (ic) {
+        int have_peek = 0; uint32_t peek_ins = 0; uint8_t peek_sz = 0;
+        {
             uint32_t i0, i1; uint8_t s0, s1;
-            const rv_icache_entry_t *e0 = &ic->entries[(pc >> 1) & RV_ICACHE_MASK];
-            int have0 = (e0->tag == pc);
-            if (have0) { i0 = e0->instr; s0 = e0->size; }
+            int have0 = rv_fetch_insn_fast(cpu, ic, pc, &i0, &s0);
+            if (have0) { have_peek = 1; peek_ins = i0; peek_sz = s0; }
             if (have0) {
+                int want1 = (s0 == 4 && (i0 & 0x7F) == 0x13 && RV_FUNCT3(i0) == 0) ||
+                            (s0 == 2 && (i0 & 3) == 1 && ((i0 >> 13) & 7) == 0);
+                int have1 = want1 && rv_fetch_insn_fast(cpu, ic, pc + s0, &i1, &s1);
                 /* 32-bit pair: ADDI rd,rs1,#imm ; Bcond rs1,rs2,pc.
                  * General fused loop: shadow steps by imm until the
                  * branch condition goes false (count-up or down). */
-                if (s0 == 4 && (i0 & 0x7F) == 0x13 && RV_FUNCT3(i0) == 0 &&
-                    ({ const rv_icache_entry_t *en = &ic->entries[((pc + 4) >> 1) & RV_ICACHE_MASK];
-                       int h = (en->tag == pc + 4); if (h) { i1 = en->instr; s1 = en->size; } h; }) && s1 == 4 &&
+                if (have1 && s0 == 4 && (i0 & 0x7F) == 0x13 && RV_FUNCT3(i0) == 0 &&
+                    s1 == 4 &&
                     (i1 & 0x7F) == 0x63 &&
                     (uint32_t)((int32_t)(pc + 4) + rv_imm_b(i1)) == pc) {
                     int rs1 = RV_RS1(i0), rd = RV_RD(i0);
@@ -1990,9 +2350,8 @@ int rv_run_block(rv_cpu_state_t *cpu, int budget) {
                 /* Compressed pair: C.ADDI rd',#imm6 ; C.BEQZ/BNEZ rd',top.
                  * C.ADDI rd!=rs1' form is handled naturally: shadow is
                  * rs1's value stepped by imm, written to rd at exit. */
-                if (s0 == 2 && (i0 & 3) == 1 && ((i0 >> 13) & 7) == 0 &&
-                    ({ const rv_icache_entry_t *en = &ic->entries[((pc + 2) >> 1) & RV_ICACHE_MASK];
-                       int h = (en->tag == pc + 2); if (h) { i1 = en->instr; s1 = en->size; } h; }) && s1 == 2 &&
+                if (have1 && s0 == 2 && (i0 & 3) == 1 && ((i0 >> 13) & 7) == 0 &&
+                    s1 == 2 &&
                     (i1 & 3) == 1 && (((i1 >> 13) & 7) == 6 || ((i1 >> 13) & 7) == 7)) {
                     int32_t cimm = (int32_t)(((i0 >> 2) & 0x1F) | (((i0 >> 12) & 1) ? ~0x1Fu : 0));
                     int rdp = 8 + ((i0 >> 7) & 7);
@@ -2033,11 +2392,12 @@ int rv_run_block(rv_cpu_state_t *cpu, int budget) {
         int fast_done = 0;
         int have_ins = 0;
         uint32_t ins = 0; uint8_t isz = 0;
-        if (ic) {
+        if (have_peek) { ins = peek_ins; isz = peek_sz; have_ins = 1; }
+        else if (ic) {
             const rv_icache_entry_t *e1 = &ic->entries[(pc >> 1) & RV_ICACHE_MASK];
             if (e1->tag == pc) { ins = e1->instr; isz = e1->size; have_ins = 1; }
         }
-        else if (cpu->bus && pc >= RV_SRAM_FAST_BASE &&
+        if (!have_ins && cpu->bus && pc >= RV_SRAM_FAST_BASE &&
                  pc + 4 <= RV_SRAM_FAST_BASE + RV_SRAM_SIZE) {
             rv_membus_state_t *bus = (rv_membus_state_t *)cpu->bus;
             uint16_t lo16;
@@ -2068,6 +2428,26 @@ int rv_run_block(rv_cpu_state_t *cpu, int budget) {
                         if (imm & 0x20) imm |= (int32_t)0xFFFFFFC0;
                         if (rd) cpu->x[rd] = (uint32_t)imm;
                         fast_done = 1; cpu->pc = pc + 2;
+                    } else if (quad == 1 && f3c == 3) { /* C.ADDI16SP / C.LUI */
+                        uint32_t rd = (ci >> 7) & 0x1F;
+                        if (rd == 2) {
+                            int32_t imm = (int32_t)(
+                                ((ci >> 3) & 0x200) | ((ci >> 2) & 0x10)
+                                | ((ci << 1) & 0x40) | ((ci << 4) & 0x180)
+                                | ((ci << 3) & 0x20));
+                            if (imm & 0x200) imm |= (int32_t)0xFFFFFC00;
+                            if (imm != 0) {
+                                cpu->x[2] += (uint32_t)imm;
+                                fast_done = 1; cpu->pc = pc + 2;
+                            }
+                        } else if (rd != 0) {
+                            int32_t imm = (int32_t)(((ci >> 7) & 0x20) | ((ci >> 2) & 0x1F));
+                            if (imm & 0x20) imm |= (int32_t)0xFFFFFFC0;
+                            if (imm != 0) {
+                                cpu->x[rd] = (uint32_t)(imm << 12);
+                                fast_done = 1; cpu->pc = pc + 2;
+                            }
+                        }
                     } else if (quad == 1 && f3c == 4) { /* C.SRLI/SRAI/ANDI/SUB/XOR/OR/AND */
                         uint32_t funct2 = (ci >> 10) & 3;
                         uint32_t rp = 8 + ((ci >> 7) & 7);
@@ -2091,6 +2471,19 @@ int rv_run_block(rv_cpu_state_t *cpu, int budget) {
                             else if (fb == 2) cpu->x[rp] |= cpu->x[rs2];
                             else cpu->x[rp] &= cpu->x[rs2];
                             fast_done = 1; cpu->pc = pc + 2;
+                        } else { /* Zcb: C.NOT/SEXT/ZEXT/MUL (mirror slow path) */
+                            uint32_t rs2 = 8 + ((ci >> 2) & 7);
+                            uint32_t op = (ci >> 2) & 0x7;
+                            uint32_t val = cpu->x[rp];
+                            switch (op) {
+                            case 0: cpu->x[rp] = ~val; fast_done = 1; cpu->pc = pc + 2; break;
+                            case 1: cpu->x[rp] = (uint32_t)(int32_t)(int8_t)val; fast_done = 1; cpu->pc = pc + 2; break;
+                            case 2: cpu->x[rp] = (uint32_t)(int32_t)(int16_t)val; fast_done = 1; cpu->pc = pc + 2; break;
+                            case 3: cpu->x[rp] = val & 0xFF; fast_done = 1; cpu->pc = pc + 2; break;
+                            case 4: cpu->x[rp] = val & 0xFFFF; fast_done = 1; cpu->pc = pc + 2; break;
+                            case 5: cpu->x[rp] = val * cpu->x[rs2]; fast_done = 1; cpu->pc = pc + 2; break;
+                            default: break;
+                            }
                         }
                     } else if (quad == 1 && (f3c == 6 || f3c == 7)) { /* C.BEQZ/BNEZ */
                         off = (int32_t)(((ci >> 4) & 0x100) | ((ci >> 7) & 0x18) |
@@ -2165,6 +2558,34 @@ int rv_run_block(rv_cpu_state_t *cpu, int budget) {
                         uint32_t rd = (ci >> 7) & 0x1F;
                         if (rd) cpu->x[rd] += cpu->x[(ci >> 2) & 0x1F];
                         fast_done = 1; cpu->pc = pc + 2;
+                    } else if (quad == 2 && f3c == 4 && ((ci >> 12) & 1) == 0 && ((ci >> 2) & 0x1F) == 0) { /* C.JR */
+                        uint32_t rd = (ci >> 7) & 0x1F;
+                        if (rd) { cpu->pc = cpu->x[rd] & ~1u; fast_done = 1; }
+                    } else if (quad == 2 && f3c == 4 && ((ci >> 12) & 1) == 1 && ((ci >> 2) & 0x1F) == 0) { /* C.JALR */
+                        uint32_t rd = (ci >> 7) & 0x1F;
+                        if (rd) {
+                            uint32_t tgt = cpu->x[rd] & ~1u;
+                            cpu->x[1] = pc + 2;
+                            cpu->pc = tgt;
+                            fast_done = 1;
+                        }
+                    } else if (quad == 1 && f3c == 5) { /* C.J */
+                        int32_t off = (int32_t)(
+                            ((ci >> 1) & 0x800) | ((ci >> 7) & 0x10) | ((ci >> 1) & 0x300)
+                            | ((ci << 2) & 0x400) | ((ci >> 1) & 0x40) | ((ci << 1) & 0x80)
+                            | ((ci >> 2) & 0xE) | ((ci << 3) & 0x20));
+                        if (off & 0x800) off |= (int32_t)0xFFFFF000;
+                        cpu->pc = pc + (uint32_t)off;
+                        fast_done = 1;
+                    } else if (quad == 1 && f3c == 1) { /* C.JAL */
+                        int32_t off = (int32_t)(
+                            ((ci >> 1) & 0x800) | ((ci >> 7) & 0x10) | ((ci >> 1) & 0x300)
+                            | ((ci << 2) & 0x400) | ((ci >> 1) & 0x40) | ((ci << 1) & 0x80)
+                            | ((ci >> 2) & 0xE) | ((ci << 3) & 0x20));
+                        if (off & 0x800) off |= (int32_t)0xFFFFF000;
+                        cpu->x[1] = pc + 2;
+                        cpu->pc = pc + (uint32_t)off;
+                        fast_done = 1;
                     }
                 } else if (isz == 4) {
                     uint32_t op = ins & 0x7F;
@@ -2189,10 +2610,39 @@ int rv_run_block(rv_cpu_state_t *cpu, int budget) {
                         case 4: res = src ^ (uint32_t)rv_imm_i(ins); break;
                         case 6: res = src | (uint32_t)rv_imm_i(ins); break;
                         case 7: res = src & (uint32_t)rv_imm_i(ins); break;
-                        case 1: ok = (f7 == 0); res = src << (rs2 & 0x1F); break;
-                        case 5: ok = (f7 == 0 || f7 == 0x20);
-                                res = (f7 == 0x20) ? (uint32_t)((int32_t)src >> (rs2 & 0x1F))
-                                                   : (src >> (rs2 & 0x1F)); break;
+                        case 1:
+                            if (f7 == 0) res = src << (rs2 & 0x1F);
+                            else if (f7 == 0x14) res = src | (1u << (rs2 & 0x1F));
+                            else if (f7 == 0x24) res = src & ~(1u << (rs2 & 0x1F));
+                            else if (f7 == 0x34) res = src ^ (1u << (rs2 & 0x1F));
+                            else if (f7 == 0x30) {
+                                switch (rs2) {
+                                case 0: res = src ? (uint32_t)__builtin_clz(src) : 32; break;
+                                case 1: res = src ? (uint32_t)__builtin_ctz(src) : 32; break;
+                                case 2: res = (uint32_t)__builtin_popcount(src); break;
+                                case 4: res = (uint32_t)(int32_t)(int8_t)src; break;
+                                case 5: res = (uint32_t)(int32_t)(int16_t)src; break;
+                                default: ok = 0; res = 0; break;
+                                }
+                            } else ok = 0, res = 0;
+                            break;
+                        case 5:
+                            if (f7 == 0) res = src >> (rs2 & 0x1F);
+                            else if (f7 == 0x20) res = (uint32_t)((int32_t)src >> (rs2 & 0x1F));
+                            else if (f7 == 0x24) res = (src >> (rs2 & 0x1F)) & 1;
+                            else if (f7 == 0x14 && rs2 == 7) {
+                                res = 0;
+                                if (src & 0x000000FFu) res |= 0x000000FFu;
+                                if (src & 0x0000FF00u) res |= 0x0000FF00u;
+                                if (src & 0x00FF0000u) res |= 0x00FF0000u;
+                                if (src & 0xFF000000u) res |= 0xFF000000u;
+                            } else if (f7 == 0x30) {
+                                uint32_t sh = rs2 & 0x1F;
+                                res = sh ? ((src >> sh) | (src << (32 - sh))) : src;
+                            } else if (f7 == 0x34 && rs2 == 0x18) {
+                                res = __builtin_bswap32(src);
+                            } else ok = 0, res = 0;
+                            break;
                         default: ok = 0; res = 0; break;
                         }
                         if (ok) { if (rd) cpu->x[rd] = res; fast_done = 1; cpu->pc = pc + 4; }
@@ -2211,6 +2661,55 @@ int rv_run_block(rv_cpu_state_t *cpu, int budget) {
                         }
                         if (rd) cpu->x[rd] = res;
                         fast_done = 1; cpu->pc = pc + 4;
+                    } else if (op == 0x33) { /* OP-EXT: Zba/Zbb/Zbs/M (mirrors step fast path) */
+                        uint32_t a = cpu->x[rs1], b = cpu->x[rs2], res;
+                        int ok = 1;
+                        if (f7 == 0x10) {
+                            if (f3 == 2) res = b + (a << 1);
+                            else if (f3 == 4) res = b + (a << 2);
+                            else if (f3 == 6) res = b + (a << 3);
+                            else ok = 0, res = 0;
+                        } else if (f7 == 0x05) {
+                            if (f3 == 4) res = ((int32_t)a < (int32_t)b) ? a : b;
+                            else if (f3 == 5) res = a < b ? a : b;
+                            else if (f3 == 6) res = ((int32_t)a > (int32_t)b) ? a : b;
+                            else if (f3 == 7) res = a > b ? a : b;
+                            else ok = 0, res = 0;
+                        } else if (f7 == 0x04) {
+                            if (f3 == 4) res = (a & 0xFFFFu) | ((b & 0xFFFFu) << 16);
+                            else if (f3 == 5 || f3 == 7) res = (a & 0xFFu) | ((b & 0xFFu) << 8);
+                            else ok = 0, res = 0;
+                        } else if (f7 == 0x24) {
+                            uint32_t sh = b & 0x1F;
+                            if (f3 == 1) res = a & ~(1u << sh);
+                            else if (f3 == 5) res = (a >> sh) & 1;
+                            else ok = 0, res = 0;
+                        } else if (f7 == 0x14) {
+                            if (f3 == 1) res = a | (1u << (b & 0x1F)); else ok = 0, res = 0;
+                        } else if (f7 == 0x34) {
+                            if (f3 == 1) res = a ^ (1u << (b & 0x1F)); else ok = 0, res = 0;
+                        } else if (f7 == 0x01) {
+                            switch (f3) {
+                            case 0: res = a * b; break;
+                            case 1: res = (uint32_t)(((int64_t)(int32_t)a * (int64_t)(int32_t)b) >> 32); break;
+                            case 2: res = (uint32_t)(((int64_t)(int32_t)a * (uint64_t)b) >> 32); break;
+                            case 3: res = (uint32_t)(((uint64_t)a * (uint64_t)b) >> 32); break;
+                            case 4:
+                                if (b == 0) res = 0xFFFFFFFF;
+                                else if ((int32_t)a == INT32_MIN && (int32_t)b == -1) res = a;
+                                else res = (uint32_t)((int32_t)a / (int32_t)b);
+                                break;
+                            case 5: res = (b == 0) ? 0xFFFFFFFF : a / b; break;
+                            case 6:
+                                if (b == 0) res = a;
+                                else if ((int32_t)a == INT32_MIN && (int32_t)b == -1) res = 0;
+                                else res = (uint32_t)((int32_t)a % (int32_t)b);
+                                break;
+                            case 7: res = (b == 0) ? a : a % b; break;
+                            default: ok = 0; res = 0; break;
+                            }
+                        } else ok = 0, res = 0;
+                        if (ok) { if (rd) cpu->x[rd] = res; fast_done = 1; cpu->pc = pc + 4; }
                     } else if (op == 0x63) { /* BRANCH */
                         uint32_t a = cpu->x[rs1], b = cpu->x[rs2];
                         int taken = 0; int ok = 1;
@@ -2259,6 +2758,32 @@ int rv_run_block(rv_cpu_state_t *cpu, int budget) {
                         if (rd) cpu->x[rd] = pc + 4;
                         cpu->pc = tgt;
                         fast_done = 1;
+                    } else if (op == 0x0F) { /* FENCE / FENCE.I: NOP here */
+                        fast_done = 1; cpu->pc = pc + 4;
+                    } else if (op == 0x73 && f3 != 0) { /* CSR ops (mirror step fast path) */
+                        uint16_t csr = (uint16_t)((ins >> 20) & 0xFFF);
+                        uint32_t src = (f3 >= 5) ? rs1 : cpu->x[rs1];
+                        if (csr >= CSR_MEIEA && csr <= CSR_MEIPRA)
+                            cpu->meiea_index = ((f3 == 1 || f3 == 5) || src != 0)
+                                               ? (src & (csr == CSR_MEIPRA ? 0x7F : 0x1F)) : 0;
+                        uint32_t old_val = rv_csr_read(cpu, csr);
+                        /* immediate forms: zimm is the rs1 field (bits 19:15) */
+                        uint32_t new_val;
+                        int do_write = 1;
+                        switch (f3) {
+                        case 1: new_val = src; break;
+                        case 2: new_val = old_val | src; break;
+                        case 3: new_val = old_val & ~src; break;
+                        case 5: new_val = src; break;
+                        case 6: new_val = old_val | src; break;
+                        case 7: new_val = old_val & ~src; break;
+                        default: do_write = 0; new_val = old_val; break;
+                        }
+                        if ((f3 == 2 || f3 == 3) && src == 0) do_write = 0;
+                        if (f3 >= 5 && rs1 == 0) do_write = (f3 == 5);
+                        if (do_write) rv_csr_write(cpu, csr, new_val);
+                        if (rd) cpu->x[rd] = old_val;
+                        fast_done = 1; cpu->pc = pc + 4;
                     }
                 }
         }

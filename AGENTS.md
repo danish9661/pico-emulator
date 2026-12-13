@@ -13,7 +13,7 @@ the speed of pure-JavaScript emulators (rp2040js, GhostRoboticsLab/rp2350js_emul
 
 ## Why Pico-emu
 
-- v1.0.4, 562 tests passing
+- v1.0.4, 757 tests passing
 - Complete RP2040 + RP2350 (ARM + RISC-V Hazard3)
 - ALL peripherals: UART, SPI, I2C, PWM, ADC, DMA, PIO, GPIO, USB, WiFi (CYW43),
   SD card, eMMC, networking (TAP/W5500/virtual Ethernet), sensors (BME280)
@@ -75,7 +75,7 @@ Pico-emu/
 │   └── rp2350_arm/
 │       └── m33_cpu.c       # Cortex-M33 core
 ├── include/                 # Header files
-├── tests/                   # Test suite (562 tests)
+├── tests/                   # Test suite (757 tests)
 ├── test-firmware/           # Test firmware binaries
 ├── docs/                    # Documentation
 ├── CMakeLists.txt           # Native build (CMake)
@@ -263,7 +263,7 @@ Key strategies to maximize WASM speed:
 
 ### Phase 6: Test & Validate
 
-1. Run 562 tests via Emscripten (compile test_suite.c to WASM)
+1. Run 757 tests via Emscripten (compile test_suite.c to WASM)
 2. Boot `hello_world.uf2` in browser, verify UART output
 3. Boot `littleos.uf2` in browser, verify OS boots
 4. Boot `micropython.uf2`, verify REPL works
@@ -329,3 +329,15 @@ to read UART output and update the display. Use direct memory access
 8. Add GPIO pin viewer
 9. Add firmware upload (drag-and-drop UF2)
 10. Benchmark and optimize
+
+## Agent workflow rules
+
+- **Small/short tasks do not wait in the heavy-slot queue** (user
+  direction, 2026-12-13): incremental native builds, running an
+  already-built test binary, and quick boot/proof cells run directly.
+  Reserve the heavy-slot helper for genuinely heavy/long jobs (full
+  WASM builds, long sweeps, parallel test floods). Queueing trivial
+  work delays the project.
+- No commits/pushes until the user explicitly says so.
+- Agent work happens in disjoint worktrees (`wt-pico-*`); the
+  coordinator merges via 3-way merge-files and re-verifies.

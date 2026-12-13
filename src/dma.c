@@ -22,6 +22,7 @@
 #include "emulator.h"
 #include "nvic.h"
 #include "pio.h"
+#include "spi.h"
 
 dma_state_t dma_state;
 
@@ -105,7 +106,7 @@ static int dma_spi_dr_bus(uint32_t addr) {
     return n;
 }
 
-int dma_spi_rx_feed(int spi_num, uint8_t byte) {
+static int dma_spi_rx_feed_one(int spi_num, uint8_t byte) {
     int ch = (spi_num >= 0 && spi_num < 2) ? dma_spi_rx_pending[spi_num] : -1;
     if (ch < 0) return 0;
     dma_channel_t *c = &dma_state.ch[ch];
@@ -147,11 +148,64 @@ int dma_spi_rx_feed(int spi_num, uint8_t byte) {
     return 1;
 }
 
-static void dma_do_transfer(int ch_idx) {
+/* Drain bytes already sitting in the SPI RX FIFO into the pending
+ * RX channel (transfers that executed before the channel registered
+ * landed in the FIFO; on hardware the channel would drain them). */
+static void dma_spi_rx_drain_fifo(int bus) {
+    spi_state_t *sp = &spi_state[bus];
+    int wide = ((sp->cr0 & 0xF) >= 8);
+    while (dma_spi_rx_pending[bus] >= 0 && sp->rx_count > 0) {
+        uint16_t v = sp->rx_fifo[sp->rx_tail];
+        sp->rx_tail = (sp->rx_tail + 1) % SPI_FIFO_SIZE;
+        sp->rx_count--;
+        if (wide) {
+            dma_spi_rx_feed_one(bus, (uint8_t)(v >> 8));
+            if (dma_spi_rx_pending[bus] >= 0)
+                dma_spi_rx_feed_one(bus, (uint8_t)(v & 0xFF));
+        } else {
+            dma_spi_rx_feed_one(bus, (uint8_t)(v & 0xFF));
+        }
+    }
+}
+
+/* Adopt an armed-but-never-triggered SPI RX channel. pico-sdk
+ * async_spi (CircuitPython MacroPad boot) arms the RX channel with
+ * EN=1 + TREQ_SEL=DREQ_SPI_RX and never writes a trigger register:
+ * hardware starts it on RX DREQ. Our synchronous model only
+ * registered channels on trigger-write, so RX bytes were pushed to
+ * the 8-deep FIFO and dropped and the completion IRQ never fired
+ * (MacroPad stage-0 hang at the async_spi done-flag poll). A channel
+ * with EN=1, trans_count>0 and READ_ADDR = this bus's DR can only be
+ * such an armed RX channel. */
+static int dma_spi_rx_adopt(int bus) {
+    int rp2350 = membus_rp2350_mode;
+    for (int i = 0; i < DMA_NUM_CHANNELS; i++) {
+        dma_channel_t *c = &dma_state.ch[i];
+        if (!(c->ctrl & DMA_CTRL_EN)) continue;
+        uint32_t cnt = rp2350 ? (c->trans_count & 0x0FFFFFFFu) : c->trans_count;
+        if (cnt == 0) continue;
+        if (dma_spi_dr_bus(c->read_addr) != bus) continue;
+        dma_spi_rx_pending[bus] = i;
+        dma_spi_rx_bus = bus;
+        dma_spi_rx_acc_len = 0;
+        dma_spi_rx_drain_fifo(bus);
+        return dma_spi_rx_pending[bus] >= 0;
+    }
+    return 0;
+}
+
+int dma_spi_rx_feed(int spi_num, uint8_t byte) {
+    if (spi_num < 0 || spi_num >= 2) return 0;
+    if (dma_spi_rx_pending[spi_num] < 0 && !dma_spi_rx_adopt(spi_num))
+        return 0;
+    return dma_spi_rx_feed_one(spi_num, byte);
+}
+
+static int dma_run_one(int ch_idx) {
     dma_channel_t *c = &dma_state.ch[ch_idx];
 
     if (!(c->ctrl & DMA_CTRL_EN))
-        return;
+        return -1;
 
     /* Streaming RX: source is an SPI DR register → defer to feed. */
     {
@@ -160,7 +214,8 @@ static void dma_do_transfer(int ch_idx) {
             dma_spi_rx_pending[bus] = ch_idx;
             dma_spi_rx_bus = bus;
             dma_spi_rx_acc_len = 0;
-            return;
+            dma_spi_rx_drain_fifo(bus);
+            return -1;
         }
     }
 
@@ -172,7 +227,7 @@ static void dma_do_transfer(int ch_idx) {
     if (rp2350)
         count &= 0x0FFFFFFFu;  /* TRANS_COUNT is 28-bit + MODE[31:28] on RP2350 */
     if (count == 0)
-        return;
+        return -1;
 
     int data_size = (c->ctrl & DMA_CTRL_DATA_SIZE_MASK) >> DMA_CTRL_DATA_SIZE_SHIFT;    int incr_read  = (c->ctrl & DMA_CTRL_INCR_READ)  ? 1 : 0;
     int incr_write = (c->ctrl & (rp2350 ? DMA_CTRL_RP2350_INCR_WRITE
@@ -265,8 +320,46 @@ static void dma_do_transfer(int ch_idx) {
                    (rp2350 ? DMA_CTRL_RP2350_CHAIN_TO_SHIFT
                            : DMA_CTRL_CHAIN_TO_SHIFT);
     if (chain_to != ch_idx && chain_to < DMA_NUM_CHANNELS) {
-        dma_do_transfer(chain_to);
+        return chain_to;
     }
+    return -1;
+}
+/* Top-level transfer entry: chase the CHAIN_TO graph iteratively
+ * with a per-trigger budget. Hardware paces chained peripheral
+ * transfers (e.g. PicoDVI scanout A<->B ping-pong) by DREQ; this
+ * synchronous model executes beats instantly, so an unbounded
+ * chain would recurse forever (host stack overflow, pico-smsplus
+ * SIGSEGV). Re-entrant triggers raised by register writes during
+ * beats (ping-pong via CTRL_TRIG destinations) are deferred into
+ * dma_pending_mask and processed by this outermost loop instead of
+ * recursing. The budget stops a perpetual burst at the top level;
+ * guest IRQ/DREQ retriggers resume pacing on later host steps. */
+static int dma_active_depth;
+static uint32_t dma_pending_mask;
+
+static void dma_do_transfer(int ch_idx) {
+    if (dma_active_depth > 0) {
+        if (ch_idx >= 0 && ch_idx < DMA_NUM_CHANNELS)
+            dma_pending_mask |= (1u << ch_idx);
+        return;
+    }
+    dma_active_depth++;
+    int budget = 100000;
+    int cur = ch_idx;
+    while (cur >= 0) {
+        int next = dma_run_one(cur);
+        if (dma_pending_mask) {
+            cur = __builtin_ctz(dma_pending_mask);
+            dma_pending_mask &= ~(1u << cur);
+        } else {
+            cur = next;
+        }
+        if (cur < 0 || --budget <= 0) {
+            dma_pending_mask = 0;
+            break;
+        }
+    }
+    dma_active_depth--;
 }
 
 /* ========================================================================
@@ -408,10 +501,15 @@ void dma_write32(uint32_t offset, uint32_t val) {
     case DMA_TIMER2: dma_state.timer[2] = val; break;
     case DMA_TIMER3: dma_state.timer[3] = val; break;
     case DMA_MULTI_CHAN_TRIGGER:
-        /* Trigger all channels indicated by set bits */
-        for (int i = 0; i < DMA_NUM_CHANNELS; i++) {
-            if (val & (1u << i)) {
-                dma_do_transfer(i);
+        /* Trigger all channels indicated by set bits. SPI-RX-source
+         * channels register first so TX beats in the same trigger
+         * feed them (hardware arms both before any beat flows). */
+        for (int pass = 0; pass < 2; pass++) {
+            for (int i = 0; i < DMA_NUM_CHANNELS; i++) {
+                if (!(val & (1u << i))) continue;
+                int is_rx = dma_spi_dr_bus(dma_state.ch[i].read_addr) >= 0;
+                if ((pass == 0) == is_rx)
+                    dma_do_transfer(i);
             }
         }
         break;

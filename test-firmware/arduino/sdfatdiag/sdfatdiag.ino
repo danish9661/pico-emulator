@@ -10,7 +10,8 @@ void setup() {
   Serial.begin(115200);
   delay(500);
   Serial.println("SDFATDIAG-START");
-  // Pico-emu SD card is on SPI1 (GP10-13) by default board wiring.
+  // SdFat's Arduino driver clocks SPI0 here (CS=GP10 below); attach the
+  // card image with picoemu -sdcard <img> -sdcard-spi 0.
   if (!sd.begin(SdSpiConfig(10, SHARED_SPI, SD_SCK_MHZ(4)))) {
     Serial.print("SDFATDIAG-MOUNT-FAIL err=");
     Serial.print(sd.sdErrorCode());

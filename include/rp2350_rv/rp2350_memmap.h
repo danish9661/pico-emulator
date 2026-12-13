@@ -116,7 +116,7 @@
 #define RP2350_DEFAULT_CLOCK_MHZ 150
 
 /* RISC-V interrupt controller (CLINT-style, mapped in SIO space) */
-#define RP2350_MTIME_BASE       0xD0000100  /* Machine timer (64-bit) */
+#define RP2350_MTIME_BASE       0xD00001B0  /* SIO MTIME (shared 64-bit machine timer; MTIMECMP core-local at +0x1B8) */
 #define RP2350_MTIMECMP_BASE    0xD0000108  /* Timer compare (per-hart) */
 
 /* Number of external interrupts */

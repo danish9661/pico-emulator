@@ -58,6 +58,9 @@ static uint32_t usb_compute_intr(void) {
 static void usb_fire_irq(void) {
     uint32_t intr = usb_compute_intr();
     uint32_t ints = (intr | usb_state.intf) & usb_state.inte;
+    { static int rtr = -1; if (rtr < 0) rtr = getenv("PICOEMU_USB_TRACE") ? 1 : 0;
+      static int rcnt = 0;
+      if (rtr && rcnt < 400) { rcnt++; fprintf(stderr, "[USB-FIRE] ints=%08x intr=%08x inte=%08x buff=%08x sie=%08x\n", ints, intr, usb_state.inte, usb_state.buff_status, usb_state.sie_status); } }
     if (ints) {
         nvic_signal_rp2350_irq(IRQ_USBCTRL_IRQ_ACPI);  /* USBCTRL_IRQ */
     }
@@ -291,6 +294,9 @@ static void usb_parse_config_desc(void) {
     uint8_t *buf = usb_state.in_accum;
     int total_len = usb_state.in_accum_len;
     if (total_len < 9) return;
+    { static int tr=-1; if(tr<0) tr=getenv("PICOEMU_USB_TRACE")?1:0;
+      if(tr){ fprintf(stderr,"[USB-CFG] len=%d:",total_len);
+        for(int i=0;i<total_len;i++) fprintf(stderr," %02x",buf[i]); fprintf(stderr,"\n"); } }
 
     int pos = 0;
     int in_cdc_data = 0;
@@ -691,6 +697,36 @@ static void usbhost_pump(void) {
         if (cls == 0x0A) continue; /* CDC data: stdio bridge owns it */
         uint32_t bc_off = USB_DPRAM_BUF_CTRL + epnum * 8 + (is_in ? 0 : 4);
         uint32_t bc = dpram_read32(bc_off);
+        if (cls == 0x08) {
+            /* MSC pump trace (PICOEMU_MSC_TRACE): log arming changes */
+            static int msc_tr = -1;
+            static uint32_t last_in_bc, last_out_bc;
+            if (msc_tr < 0) msc_tr = getenv("PICOEMU_MSC_TRACE") ? 1 : 0;
+            if (msc_tr) {
+                uint32_t *slot = is_in ? &last_in_bc : &last_out_bc;
+                if (bc != *slot) {
+                    *slot = bc;
+                    uint32_t ecraw = dpram_read32(USB_DPRAM_EP_CTRL +
+                        (epnum - 1) * 8 + (is_in ? 0 : 4));
+                    uint32_t ec = ecraw & 0xFFC0;
+                    fprintf(stderr, "[USB-MSC-PUMP] ep%d %s bc=%08x ecraw=%08x "
+                            "AVAIL=%d FULL=%d LEN=%d buf=%03x first8=%02x %02x %02x %02x %02x %02x %02x %02x\n",
+                            epnum, is_in ? "IN" : "OUT", bc, ecraw,
+                            (bc & USB_BUF_CTRL_AVAILABLE) != 0,
+                            (bc & USB_BUF_CTRL_FULL) != 0,
+                            (int)(bc & USB_BUF_CTRL_LEN_MASK), ec,
+                            ec < USBCTRL_DPRAM_SIZE ? usb_state.dpram[ec] : 0,
+                            ec + 1 < USBCTRL_DPRAM_SIZE ? usb_state.dpram[ec+1] : 0,
+                            ec + 2 < USBCTRL_DPRAM_SIZE ? usb_state.dpram[ec+2] : 0,
+                            ec + 3 < USBCTRL_DPRAM_SIZE ? usb_state.dpram[ec+3] : 0,
+                            ec + 4 < USBCTRL_DPRAM_SIZE ? usb_state.dpram[ec+4] : 0,
+                            ec + 5 < USBCTRL_DPRAM_SIZE ? usb_state.dpram[ec+5] : 0,
+                            ec + 6 < USBCTRL_DPRAM_SIZE ? usb_state.dpram[ec+6] : 0,
+                            ec + 7 < USBCTRL_DPRAM_SIZE ? usb_state.dpram[ec+7] : 0);
+                    fflush(stderr);
+                }
+            }
+        }
         if (is_in) {
             if (!(bc & USB_BUF_CTRL_AVAILABLE)) continue;
             uint32_t ec_off = USB_DPRAM_EP_CTRL + (epnum - 1) * 8;
@@ -701,11 +737,90 @@ static void usbhost_pump(void) {
             if (cap <= 0) cap = 64;
             if (buf_addr + (uint32_t)cap > USBCTRL_DPRAM_SIZE)
                 cap = (int)(USBCTRL_DPRAM_SIZE - buf_addr);
+            if (cls == 0x08 && usbhost_msc_devhost_active()) {
+                /* Guest-as-device MSC: the DEVICE put this packet in
+                 * DPRAM (TinyUSB TX arms AVAIL=1 FULL=1 LEN=packet);
+                 * harvest it (data chunk or CSW), then complete like
+                 * HW for TX: clear AVAIL|FULL, preserve LEN so the
+                 * guest ISR counts this packet. Require FULL: an
+                 * AVAIL-only IN arming carries no device data. */
+                if (!(bc & USB_BUF_CTRL_FULL)) continue;
+                int n = usbhost_msc_devhost_in_pickup(epnum,
+                                &usb_state.dpram[buf_addr], cap);
+                if (n < 0) continue;
+                /* Double-buffered IN: TinyUSB RP2040 DCD arms BUFFER0
+                 * and BUFFER1 together (both halves FULL+AVAIL, LEN
+                 * in each half) and its ISR sync sums both LENs. The
+                 * emulator must harvest both packets (buf1 = buf0+64,
+                 * the DCD allocation stride) and complete both halves,
+                 * or the guest counts every packet twice and ends the
+                 * transfer at half the bytes (observed: CP MSC READ
+                 * CSW after 256 of 512 bytes, residue 0). */
+                bc &= ~(USB_BUF_CTRL_AVAILABLE | USB_BUF_CTRL_FULL);
+                if ((bc >> 16) & USB_BUF_CTRL_FULL) {
+                    int len1 = (int)((bc >> 16) & USB_BUF_CTRL_LEN_MASK);
+                    uint32_t b1 = buf_addr + 64;
+                    if (b1 < USBCTRL_DPRAM_SIZE &&
+                        b1 + (uint32_t)len1 <= USBCTRL_DPRAM_SIZE)
+                        (void)usbhost_msc_devhost_in_pickup(epnum,
+                                        &usb_state.dpram[b1], len1);
+                    bc &= ~(((USB_BUF_CTRL_AVAILABLE | USB_BUF_CTRL_FULL)) << 16);
+                }
+                dpram_write32(bc_off, bc);
+                usb_state.buff_status |= (1u << (epnum * 2));
+                usb_fire_irq();
+                continue;
+            }
+            if ((bc & USB_BUF_CTRL_FULL) && cls != 0x08) {
+                /* Guest-as-device TX: TinyUSB arms an IN endpoint with
+                 * AVAIL=1 FULL=1 LEN=packet (bufctrl_prepare16 with
+                 * is_rx=false copies the packet into DPRAM). We are the
+                 * host: ACK-consume it (HW TX completion clears AVAIL|
+                 * FULL, preserves LEN) instead of overwriting it with
+                 * backend data or NAK-ing forever — the latter hung
+                 * ducky/CircuitPython HID devices at their first
+                 * tud_hid_send_report. FULL=1 on an IN buffer can only
+                 * be this TX arming (a guest host arms RX AVAIL-only),
+                 * so the -usb-keys fill below is unaffected. MSC is
+                 * excluded: its devhost mode harvests above, and the
+                 * guest-as-host personality must keep the ep_in path. */
+                int pkt_len = (int)(bc & USB_BUF_CTRL_LEN_MASK);
+                {
+                    static int tx_tr = -1;
+                    if (tx_tr < 0) tx_tr = getenv("PICOEMU_USB_TRACE") ? 1 : 0;
+                    if (tx_tr)
+                        fprintf(stderr, "[USB-TX] ep%d cls=%02x len=%d first8=%02x %02x %02x %02x %02x %02x %02x %02x\n",
+                                epnum, cls, pkt_len,
+                                usb_state.dpram[buf_addr],
+                                buf_addr + 1 < USBCTRL_DPRAM_SIZE ? usb_state.dpram[buf_addr + 1] : 0,
+                                buf_addr + 2 < USBCTRL_DPRAM_SIZE ? usb_state.dpram[buf_addr + 2] : 0,
+                                buf_addr + 3 < USBCTRL_DPRAM_SIZE ? usb_state.dpram[buf_addr + 3] : 0,
+                                buf_addr + 4 < USBCTRL_DPRAM_SIZE ? usb_state.dpram[buf_addr + 4] : 0,
+                                buf_addr + 5 < USBCTRL_DPRAM_SIZE ? usb_state.dpram[buf_addr + 5] : 0,
+                                buf_addr + 6 < USBCTRL_DPRAM_SIZE ? usb_state.dpram[buf_addr + 6] : 0,
+                                buf_addr + 7 < USBCTRL_DPRAM_SIZE ? usb_state.dpram[buf_addr + 7] : 0);
+                }
+                (void)pkt_len;
+                bc &= ~(USB_BUF_CTRL_AVAILABLE | USB_BUF_CTRL_FULL);
+                if ((bc >> 16) & USB_BUF_CTRL_FULL) {
+                    /* Double-buffered sibling packet: complete it too
+                     * (same stride logic as the MSC devhost pickup). */
+                    bc &= ~(((USB_BUF_CTRL_AVAILABLE | USB_BUF_CTRL_FULL)) << 16);
+                }
+                dpram_write32(bc_off, bc);
+                usb_state.buff_status |= (1u << (epnum * 2));
+                usb_fire_irq();
+                continue;
+            }
             int n = usbhost_ep_in(epnum, cls, &usb_state.dpram[buf_addr], cap);
             if (n > 0) {
-                /* Complete like HW: clear AVAIL/FULL, LEN = xferred */
-                bc = (bc & ~(USB_BUF_CTRL_AVAILABLE | USB_BUF_CTRL_FULL |
+                /* RX completion (guest host reads our device data):
+                 * HW clears AVAIL, sets FULL, LEN = xferred — TinyUSB
+                 * bufctrl_sync16 asserts FULL for is_rx. (TX completions
+                 * above clear FULL instead; sync asserts !FULL there.) */
+                bc = (bc & ~(USB_BUF_CTRL_AVAILABLE |
                              USB_BUF_CTRL_LEN_MASK)) |
+                     USB_BUF_CTRL_FULL |
                      ((uint32_t)n & USB_BUF_CTRL_LEN_MASK);
                 dpram_write32(bc_off, bc);
                 usb_state.buff_status |= (1u << (epnum * 2));
@@ -714,6 +829,10 @@ static void usbhost_pump(void) {
             /* n==0: leave armed (NAK); backend may produce data later */
         } else {
             if (!(bc & USB_BUF_CTRL_AVAILABLE) || (bc & USB_BUF_CTRL_FULL)) continue;
+            /* Host NAK: no host-originated data for this endpoint.
+             * Completing phantom OUT transfers livelocks device
+             * drivers that re-arm in their xfer_cb (CP HID EP4). */
+            if (!usbhost_ep_out_pending(epnum, cls)) continue;
             uint32_t ec_off = USB_DPRAM_EP_CTRL + (epnum - 1) * 8 + 4;
             uint32_t buf_addr = dpram_read32(ec_off) & 0xFFC0;
             if (!buf_addr || buf_addr >= USBCTRL_DPRAM_SIZE) continue;
@@ -721,7 +840,45 @@ static void usbhost_pump(void) {
             if (len <= 0) len = 64;
             if (buf_addr + (uint32_t)len > USBCTRL_DPRAM_SIZE)
                 len = (int)(USBCTRL_DPRAM_SIZE - buf_addr);
+            if (cls == 0x08 && usbhost_msc_devhost_active()) {
+                /* Guest-as-device MSC: WE are the host -- fill the
+                 * armed OUT buffer with the next CBW / WRITE-data
+                 * packet from the devhost BOT client. n<0 = NAK
+                 * (nothing to send yet; leave armed, no spin). */
+                int n = usbhost_msc_devhost_out_fill(epnum,
+                                &usb_state.dpram[buf_addr], len);
+                if (n < 0) continue;
+                bc = (bc & ~(USB_BUF_CTRL_AVAILABLE | USB_BUF_CTRL_LEN_MASK)) |
+                     USB_BUF_CTRL_FULL | ((uint32_t)n & USB_BUF_CTRL_LEN_MASK);
+                /* Double-buffered OUT sibling (see IN above): if the
+                 * guest armed BUFFER1 too (AVAIL=1 FULL=0 in the high
+                 * half), fill it with the next packet and complete
+                 * both halves so the guest sync copies both. */
+                if (((bc >> 16) & USB_BUF_CTRL_AVAILABLE) &&
+                    !((bc >> 16) & USB_BUF_CTRL_FULL)) {
+                    int len1 = (int)((bc >> 16) & USB_BUF_CTRL_LEN_MASK);
+                    uint32_t b1 = buf_addr + 64;
+                    int n1 = -1;
+                    if (b1 < USBCTRL_DPRAM_SIZE &&
+                        b1 + (uint32_t)len1 <= USBCTRL_DPRAM_SIZE)
+                        n1 = usbhost_msc_devhost_out_fill(epnum,
+                                        &usb_state.dpram[b1], len1);
+                    bc &= ~(((USB_BUF_CTRL_AVAILABLE |
+                               USB_BUF_CTRL_LEN_MASK)) << 16);
+                    bc |= ((uint32_t)USB_BUF_CTRL_FULL << 16) |
+                          (((uint32_t)(n1 > 0 ? n1 : 0)) << 16);
+                }
+                dpram_write32(bc_off, bc);
+                usb_state.buff_status |= (1u << (epnum * 2 + 1));
+                usb_fire_irq();
+                continue;
+            }
             int n = usbhost_ep_out(epnum, cls, &usb_state.dpram[buf_addr], len);
+            /* MSC guest-as-host: a 0 return means "no CBW / not in a
+             * WRITE phase" -- NAK by leaving the buffer armed rather
+             * than phantom-completing DPRAM residue (guest-as-device
+             * firmware would spin re-arming on each completion). */
+            if (cls == 0x08 && n == 0) continue;
             bc = (bc & ~(USB_BUF_CTRL_AVAILABLE | USB_BUF_CTRL_LEN_MASK)) |
                  USB_BUF_CTRL_FULL | ((uint32_t)n & USB_BUF_CTRL_LEN_MASK);
             dpram_write32(bc_off, bc);
@@ -815,6 +972,9 @@ uint32_t usb_read32(uint32_t addr) {
     case USB_INT_EP_CTRL:
         return usb_state.int_ep_ctrl;
     case USB_BUFF_STATUS:
+        { static int rtr = -1; if (rtr < 0) rtr = getenv("PICOEMU_USB_TRACE") ? 1 : 0;
+          static int rcnt = 0;
+          if (rtr && rcnt < 400) { rcnt++; fprintf(stderr, "[USB-REGR] BUFF_STATUS <= %08x (enum=%d ctrl=%d)\n", usb_state.buff_status, (int)usb_state.enum_state, (int)usb_state.ctrl_state); } }
         return usb_state.buff_status;
     case USB_BUFF_CPU_SHOULD_HANDLE:
         /* RP2040 Table 406/407: single-buffered EPs always use buffer 0,
@@ -843,7 +1003,11 @@ uint32_t usb_read32(uint32_t addr) {
     case USB_INTF:
         return usb_state.intf;
     case USB_INTS:
-        return (usb_compute_intr() | usb_state.intf) & usb_state.inte;
+        { static int rtr = -1; if (rtr < 0) rtr = getenv("PICOEMU_USB_TRACE") ? 1 : 0;
+          static int rcnt = 0;
+          uint32_t v = (usb_compute_intr() | usb_state.intf) & usb_state.inte;
+          if (rtr && rcnt < 400) { rcnt++; fprintf(stderr, "[USB-REGR] INTS <= %08x (raw=%08x inte=%08x enum=%d ctrl=%d)\n", v, usb_compute_intr() | usb_state.intf, usb_state.inte, (int)usb_state.enum_state, (int)usb_state.ctrl_state); }
+          return v; }
     case USB_NAK_POLL:
         return 0;
     default:

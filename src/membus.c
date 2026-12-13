@@ -1,7 +1,9 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 #include "emulator.h"
+#include "qspidev.h"
 #include "gpio.h"
 #include "timer.h"
 #include "nvic.h"
@@ -18,6 +20,7 @@
 #include "rtc.h"
 #include "gdb.h"
 #include "devtools.h"
+#include "qspidev.h"
 
 /* ========================================================================
  * XIP Cache Control State (0x14000000)
@@ -36,6 +39,7 @@
 #define XIP_STREAM_FIFO    0x1C  /* Stream FIFO (read-only) */
 
 static uint32_t xip_ctrl_reg = 0x00000003;  /* EN=1, ERR_BADWRITE=1 (RP2040 default) */
+
 static uint32_t xip_ctr_hit = 0;
 static uint32_t xip_ctr_acc = 0;
 static uint32_t xip_stream_addr = 0;
@@ -72,6 +76,24 @@ static void mem_raise_busfault(uint32_t addr, int is_write) {
  * Set by main.c when -arch m33 or -arch rv32. */
 int membus_rp2350_mode = 0;
 
+/* TrustZone gate for guest data accesses (M33/RP2350 mode only).
+ * Returns 1 when the access is suppressed (fault already raised).
+ * Inert unless the executing core is Non-secure (Secure accesses are
+ * never gated), and bypassed during exception entry/return stacking
+ * (tz_bypass_depth) — so default Secure firmware paths are unchanged.
+ * Order: SAU attribution first, then ACCESSCTRL endpoint permission;
+ * both present as a SecureFault with SFSR.AUVIOL + SFAR (see the
+ * assumption note in devtools.c for the ACCESSCTRL flavour). */
+static int tz_gate(uint32_t addr) {
+    if (!membus_rp2350_mode || tz_bypass_depth > 0) return 0;
+    if (!tz_core_is_nonsecure()) return 0;
+    if (tz_data_blocked(addr) || accessctrl_blocked(addr)) {
+        tz_raise_secure_fault(addr, SFSR_AUVIOL);
+        return 1;
+    }
+    return 0;
+}
+
 /* RP2350 peripheral state pointer (set by main.c for M33 mode) */
 #include "rp2350_rv/rp2350_periph.h"
 #include "rp2350_rv/rp2350_memmap.h"
@@ -91,21 +113,45 @@ static inline rp2350_periph_state_t *get_rp2350_periph(void) {
 
 #define SYSINFO_BASE        0x40000000
 #define SYSINFO_CHIP_ID     0x00
-#define SYSINFO_PLATFORM    0x04
+#define SYSINFO_PACKAGE_SEL 0x04  /* RP2350: 0=QFN80, 1=QFN60 (RP2040: PLATFORM) */
+#define SYSINFO_PLATFORM    0x08  /* RP2350 platform (RP2040: at 0x04, see below) */
 #define SYSINFO_GITREF      0x40  /* ROM version git hash */
 
-/* RP2040-B2: REVISION=2, PART=0x0002, MANUFACTURER=Raspberry Pi (0x927) */
-#define RP2040_CHIP_ID      ((2u << 28) | (0x0002u << 12) | (0x927u << 1) | 1u)
+/* RP2040-B2: REVISION=2, PART=0x0002, MANUFACTURER field=0x493
+ * (JEDEC code 0x927 >> 1; silicon reads 0x20002927). */
+#define RP2040_CHIP_ID      ((2u << 28) | (0x0002u << 12) | (0x493u << 1) | 1u)
 #define RP2040_PLATFORM     0x00000002  /* ASIC=1, FPGA=0 */
 
-/* RP2350 SYSINFO values */
-#define RP2350_CHIP_ID_VAL  ((1u << 28) | (0x0002u << 12) | (0x927u << 1) | 1u)
+/* RP2350: REVISION=2 (A2 silicon readback 0x20004927), PART=0x0004.
+ * Package variant lives in PACKAGE_SEL, not CHIP_ID. */
+#define RP2350_CHIP_ID_VAL  ((2u << 28) | (0x0004u << 12) | (0x493u << 1) | 1u)
+
+int pico_chip_variant = CHIP_RP2350B;
+void pico_chip_set(int variant) {
+    if (variant >= CHIP_RP2040 && variant <= CHIP_RP2354B)
+        pico_chip_variant = variant;
+}
+int pico_chip_get(void) { return pico_chip_variant; }
+int pico_chip_is_a(void) {
+    return pico_chip_variant == CHIP_RP2350A || pico_chip_variant == CHIP_RP2354A;
+}
+int pico_chip_has_flash(void) {
+    return pico_chip_variant == CHIP_RP2354A || pico_chip_variant == CHIP_RP2354B;
+}
+int pico_chip_gpio_count(void) {
+    if (!membus_rp2350_mode) return NUM_GPIO_PINS_RP2040;
+    return pico_chip_is_a() ? 38 : NUM_GPIO_PINS;
+}
 
 static uint32_t sysinfo_read(uint32_t offset) {
     switch (offset) {
     case SYSINFO_CHIP_ID:
         return membus_rp2350_mode ? RP2350_CHIP_ID_VAL : RP2040_CHIP_ID;
-    case SYSINFO_PLATFORM: return RP2040_PLATFORM;
+    case SYSINFO_PACKAGE_SEL:
+        /* RP2350: package select. RP2040: PLATFORM at this offset. */
+        return membus_rp2350_mode ? (pico_chip_is_a() ? 1u : 0u) : RP2040_PLATFORM;
+    case SYSINFO_PLATFORM:
+        return 0; /* production ASIC, non-SIM (both chips) */
     case SYSINFO_GITREF:   return 0x00000001;
     default:               return 0;
     }
@@ -323,7 +369,10 @@ static int gpio_bus_match(uint32_t addr) {
             (addr >= iobase + REG_ALIAS_SET_BITS && addr < iobase + REG_ALIAS_SET_BITS + iosize) ||
             (addr >= iobase + REG_ALIAS_CLR_BITS && addr < iobase + REG_ALIAS_CLR_BITS + iosize) ||
             pads_hit ||
-            (addr >= SIO_BASE_GPIO && addr < SIO_BASE_GPIO + 0x100));
+            /* SIO GPIO incl. atomic-alias window (gpio_* canonicalize) */
+            (addr >= SIO_BASE_GPIO && addr < SIO_BASE_GPIO + 0x4000u &&
+             ((addr - SIO_BASE_GPIO) & 0xFFFu) >= 0x04u &&
+             ((addr - SIO_BASE_GPIO) & 0xFFFu) <= 0x4Cu));
 }
 
 uint32_t pads_qspi_read(uint32_t offset) {
@@ -440,6 +489,10 @@ static uint8_t xip_ssi_expected_writes(uint8_t command) {
     case FLASH_CMD_READ_STATUS1:
     case FLASH_CMD_READ_STATUS2:
         return 2;
+    case 0x9F: /* JEDEC ID: cmd + dummy clocks + ID stream */
+        return 8;
+    case 0x5A: /* SFDP: cmd + 3 addr + dummy + table stream */
+        return 64;
     case FLASH_CMD_WRITE_ENABLE:
         return 1;
     case FLASH_CMD_WRITE_STATUS:
@@ -454,6 +507,8 @@ static uint8_t xip_ssi_expected_writes(uint8_t command) {
 }
 
 static uint32_t xip_ssi_exchange_byte(uint8_t tx) {
+    { static int st = -1; if (st < 0) st = getenv("PICOEMU_QDEV_TRACE") ? 1 : 0;
+      if (st) fprintf(stderr, "[SSI] ser=%u tx=%02x phase=%u active=%d\n", xip_ssi.ser, tx, xip_ssi.phase, xip_ssi.transaction_active); }
     uint8_t command;
     uint8_t phase;
     uint32_t rx = 0;
@@ -494,6 +549,25 @@ static uint32_t xip_ssi_exchange_byte(uint8_t tx) {
         break;
     case FLASH_CMD_FAST_READ_QUAD_IO:
         rx = 0;
+        break;
+    case 0x9F: /* JEDEC ID: 0xEF, 0x40, capacity (log2 bytes) */
+        if (phase >= 1 && phase <= 3) {
+            static const uint8_t jedec_hdr[2] = { 0xEF, 0x40 };
+            rx = (phase <= 2) ? jedec_hdr[phase - 1]
+                              : (uint8_t)(31 - __builtin_clz(qdev_flash_size()));
+        }
+        break;
+    case 0x5A: /* SFDP: header + density; phases 0=cmd,1-3=addr,4=dummy */
+        if (phase >= 5) {
+            uint32_t off = phase - 5;
+            if (off < 8) {
+                static const uint8_t sfdp_hdr[8] = { 'S', 'F', 'D', 'P', 0x00, 0x01, 0x00, 0xFF };
+                rx = sfdp_hdr[off];
+            } else if (off < 12) {
+                uint32_t density = qdev_flash_size() * 8u;
+                rx = (uint8_t)(density >> ((off - 8) * 8));
+            }
+        }
         break;
     default:
         rx = 0;
@@ -785,14 +859,24 @@ static int is_adc_addr(uint32_t addr) {
 #define SIO_DIV_CSR_DIRTY              (1u << 1)
 #define SIO_DIV_CSR_READY              (1u << 0)
 
+/* UDIVIDEND/SDIVIDEND (and UDIVISOR/SDIVISOR) are aliases of the same
+ * internal operand registers — the alias written selects signed vs
+ * unsigned for the calculation that write starts (datasheet). */
 typedef struct {
-    uint32_t udividend;
-    uint32_t udivisor;
-    uint32_t sdividend;
-    uint32_t sdivisor;
+    uint32_t dividend;
+    uint32_t divisor;
     uint32_t quotient;
     uint32_t remainder;
     uint32_t csr;
+    /* 8-cycle compute model (RP2040 datasheet §2.3.1.5): an operand
+     * write starts a calculation whose result lands in QUOTIENT/
+     * REMAINDER 8 cycles later; CSR_READY reads 0 until then and
+     * result reads before that return the previous (stale) results
+     * (contents are datasheet-undefined while READY is low). */
+    uint32_t pend_q;
+    uint32_t pend_r;
+    uint64_t deadline;  /* sio_cycles[core] value when result is ready */
+    int busy;
 } sio_divider_state_t;
 
 static sio_divider_state_t sio_dividers[NUM_CORES] = {
@@ -808,8 +892,10 @@ static sio_divider_state_t sio_dividers[NUM_CORES] = {
  *   - 3 base values (BASE0, BASE1, BASE2)
  *   - 2 control registers (CTRL_LANE0, CTRL_LANE1)
  *
- * Lane result = (ACCUM >> shift) & mask
- * PEEK/POP operations read lane results; POP also adds BASE to ACCUM.
+ * Lane datapath (see interp_compute below): CROSS_INPUT mux, shift
+ * (RP2040) / rotate (RP2350), mask, sign extension, ADD_RAW bypass,
+ * BASE add (or BLEND/CLAMP units), FORCE_MSB on presentation only.
+ * POP writes both lane results back to the accumulators.
  * ======================================================================== */
 
 /* Forward declaration (defined below in SIO section) */
@@ -827,49 +913,138 @@ typedef struct {
 
 static interp_state_t sio_interp[NUM_CORES][2];
 
-/* Compute lane result: shift and mask the accumulator */
-static uint32_t interp_lane_result(interp_state_t *interp, int lane) {
+/* Interpolator lane datapath (datasheet §2.3.1.6 / RP2350 §3.1.10):
+ *   input = CROSS_INPUT ? other lane's ACCUM : own ACCUM
+ *   sm    = shift/rotate(input) masked to [MASK_LSB..MASK_MSB],
+ *           sign-extended from MASK_MSB if SIGNED
+ *   lane  = BASE[lane] + (ADD_RAW ? input : sm)          (normal mode)
+ *   FULL  = BASE2 + sm0 + sm1   (ADD_RAW/CLAMP/FORCE_MSB don't affect it)
+ * FORCE_MSB is ORed into bits 29:28 of the presented lane result only
+ * (no effect on the internal datapath / POP writeback). */
+typedef struct {
+    uint32_t input;  /* post-CROSS_INPUT accumulator value */
+    uint32_t sm;     /* shift/rotate + mask (+ sign extension) result */
+    int overf;       /* any bit above MASK_MSB set in the shifted value */
+} interp_lane_calc_t;
+
+typedef struct {
+    interp_lane_calc_t calc[2];
+    uint32_t internal[2];   /* lane results before FORCE_MSB (POP feedback) */
+    uint32_t presented[2];  /* lane results as read by the processor */
+    uint32_t full;          /* FULL result */
+} interp_results_t;
+
+static void interp_calc_lane(interp_state_t *interp, int lane,
+                             interp_lane_calc_t *out) {
     uint32_t ctrl = lane ? interp->ctrl1 : interp->ctrl0;
-    uint32_t accum = lane ? interp->accum1 : interp->accum0;
+    uint32_t shift = ctrl & 0x1F;            /* bits [4:0]   SHIFT */
+    uint32_t mask_lsb = (ctrl >> 5) & 0x1F;  /* bits [9:5]   MASK_LSB */
+    uint32_t mask_msb = (ctrl >> 10) & 0x1F; /* bits [14:10] MASK_MSB */
+    int sign_ext = (ctrl >> 15) & 1;         /* bit 15: SIGNED */
+    int cross_input = (ctrl >> 16) & 1;      /* bit 16: CROSS_INPUT */
 
-    uint32_t shift = ctrl & 0x1F;        /* bits [4:0] */
-    uint32_t mask_lsb = (ctrl >> 5) & 0x1F;  /* bits [9:5] */
-    uint32_t mask_msb = (ctrl >> 10) & 0x1F; /* bits [14:10] */
-    int sign_ext = (ctrl >> 15) & 1;     /* bit 15: SIGNED */
+    out->input = cross_input ? (lane ? interp->accum0 : interp->accum1)
+                             : (lane ? interp->accum1 : interp->accum0);
 
-    uint32_t val = accum >> shift;
+    /* RP2040 SHIFT is a logical right shift; RP2350 SHIFT is a right
+     * rotate (RP2350 datasheet CTRL_LANE0_SHIFT description). */
+    uint32_t shifted;
+    if (membus_rp2350_mode)
+        shifted = shift ? ((out->input >> shift) |
+                           (out->input << (32u - shift))) : out->input;
+    else
+        shifted = out->input >> shift;
 
-    /* Apply mask: bits from mask_lsb to mask_msb are kept */
-    if (mask_msb >= mask_lsb) {        uint32_t width = mask_msb - mask_lsb + 1;
-        uint32_t mask;
-        if (width >= 32) {
-            mask = 0xFFFFFFFF;
-        } else {
-            mask = ((1u << width) - 1) << mask_lsb;
-        }
-        val &= mask;
-
-        /* Sign extension from mask_msb (C3: avoid 1u<<32 UB) */
-        if (sign_ext && (val & (mask_msb >= 32 ? 0u : (1u << mask_msb)))) {
-            if (mask_msb >= 31) {
-                /* bit31 set + sign-extend = no change (all upper bits already) */
-            } else {
-                val |= ~((1u << (mask_msb + 1)) - 1);
-            }
-        }
-    } else {
-        /* M8: empty mask window (msb < lsb) yields 0, like hardware */
-        val = 0;
+    /* Mask window [MASK_LSB..MASK_MSB]; empty window (msb < lsb) = 0. */
+    uint32_t window = 0;
+    if (mask_msb >= mask_lsb) {
+        uint64_t w = ((1ULL << (mask_msb + 1)) - 1) & ~((1ULL << mask_lsb) - 1);
+        window = (uint32_t)w;
     }
+    uint32_t val = shifted & window;
 
-    return val;
+    /* OVERF: any masked-off MSB (bits above MASK_MSB) set. */
+    uint32_t lowbits = (uint32_t)(((1ULL << (mask_msb + 1)) - 1) &
+                                  0xFFFFFFFFULL);
+    out->overf = (shifted & ~lowbits) != 0;
+
+    /* Sign extension from MASK_MSB (bit31: nothing above to fill). */
+    if (sign_ext && ((shifted >> mask_msb) & 1u) && mask_msb < 31)
+        val |= ~0u << (mask_msb + 1);
+
+    out->sm = val;
 }
 
-/* Compute FULL result: LANE0 + LANE1 + BASE2 (or LANE0 + BASE2 etc depending on CTRL) */
-static uint32_t interp_full_result(interp_state_t *interp) {
-    uint32_t lane0 = interp_lane_result(interp, 0);
-    uint32_t lane1 = interp_lane_result(interp, 1);
-    return interp->base2 + lane0 + lane1;
+static void interp_compute(interp_state_t *interp, int interp_idx,
+                           interp_results_t *r) {
+    uint32_t ctrl0 = interp->ctrl0;
+    uint32_t ctrl1 = interp->ctrl1;
+    /* BLEND only on INTERP0 lane0, CLAMP only on INTERP1 lane0. */
+    int blend = (interp_idx == 0) && ((ctrl0 >> 21) & 1u);
+    int clamp = (interp_idx == 1) && ((ctrl0 >> 22) & 1u);
+
+    interp_calc_lane(interp, 0, &r->calc[0]);
+    interp_calc_lane(interp, 1, &r->calc[1]);
+    uint32_t sm0 = r->calc[0].sm;
+    uint32_t sm1 = r->calc[1].sm;
+    uint32_t alpha = sm1 & 0xFFu;  /* 8 LSBs of lane1 shift+mask value */
+
+    uint32_t lane0, lane1;
+    if (blend) {
+        /* LANE0 = alpha (no BASE0 add). LANE1 = linear interpolation
+         * BASE0 + alpha/256 * (BASE1-BASE0); signedness (incl. the
+         * shift direction) from LANE1 SIGNED. 64-bit product. */
+        lane0 = alpha;
+        if ((ctrl1 >> 15) & 1u) {
+            int64_t diff = (int64_t)(int32_t)interp->base1 -
+                           (int64_t)(int32_t)interp->base0;
+            lane1 = interp->base0 + (uint32_t)(((int64_t)alpha * diff) >> 8);
+        } else {
+            uint64_t diff = (uint64_t)interp->base1 -
+                            (uint64_t)interp->base0;
+            lane1 = interp->base0 +
+                    (uint32_t)(((uint64_t)alpha * diff) >> 8);
+        }
+    } else if (clamp) {
+        lane1 = interp->base1 +
+                (((ctrl1 >> 18) & 1u) ? r->calc[1].input : sm1);
+        if ((ctrl0 >> 15) & 1u) {
+            int32_t v = (int32_t)sm0;
+            int32_t lo = (int32_t)interp->base0;
+            int32_t hi = (int32_t)interp->base1;
+            lane0 = (uint32_t)(v < lo ? lo : (v > hi ? hi : v));
+        } else {
+            lane0 = sm0 < interp->base0 ? interp->base0
+                      : (sm0 > interp->base1 ? interp->base1 : sm0);
+        }
+    } else {
+        lane0 = interp->base0 +
+                (((ctrl0 >> 18) & 1u) ? r->calc[0].input : sm0);
+        lane1 = interp->base1 +
+                (((ctrl1 >> 18) & 1u) ? r->calc[1].input : sm1);
+    }
+
+    r->internal[0] = lane0;
+    r->internal[1] = lane1;
+    r->full = interp->base2 + sm0 + (blend ? 0u : sm1);
+    /* FORCE_MSB applies to presented lane results (blend lane0 = alpha
+     * is presented unforced: bits 31:24 read as zero in blend mode). */
+    r->presented[0] = blend ? alpha
+                            : lane0 | (((ctrl0 >> 19) & 3u) << 28);
+    r->presented[1] = lane1 | (((ctrl1 >> 19) & 3u) << 28);
+}
+
+/* POP: write lane results back to both accumulators (CROSS_RESULT
+ * per lane selects the opposite lane's result). Feedback uses the
+ * internal (unforced) results. */
+static void interp_pop_writeback(interp_state_t *interp,
+                                 const interp_results_t *r) {
+    uint32_t new0 = ((interp->ctrl0 >> 17) & 1u) ? r->internal[1]
+                                                  : r->internal[0];
+    uint32_t new1 = ((interp->ctrl1 >> 17) & 1u) ? r->internal[0]
+                                                  : r->internal[1];
+    interp->accum0 = new0;
+    interp->accum1 = new1;
 }
 
 static uint32_t sio_interp_read(int interp_idx, uint32_t reg_offset) {
@@ -882,33 +1057,50 @@ static uint32_t sio_interp_read(int interp_idx, uint32_t reg_offset) {
     case 0x08: return interp->base0;
     case 0x0C: return interp->base1;
     case 0x10: return interp->base2;
-    case 0x14: /* POP_LANE0: read result then add base0 to accum0 */
+    case 0x14: /* POP_LANE0: presented lane0 result + writeback both accums */
     {
-        uint32_t r = interp_lane_result(interp, 0);
-        interp->accum0 += interp->base0;
-        return r;
+        interp_results_t r;
+        interp_compute(interp, interp_idx, &r);
+        interp_pop_writeback(interp, &r);
+        return r.presented[0];
     }
     case 0x18: /* POP_LANE1 */
     {
-        uint32_t r = interp_lane_result(interp, 1);
-        interp->accum1 += interp->base1;
-        return r;
+        interp_results_t r;
+        interp_compute(interp, interp_idx, &r);
+        interp_pop_writeback(interp, &r);
+        return r.presented[1];
     }
     case 0x1C: /* POP_FULL */
     {
-        uint32_t r = interp_full_result(interp);
-        interp->accum0 += interp->base0;
-        interp->accum1 += interp->base1;
-        return r;
+        interp_results_t r;
+        interp_compute(interp, interp_idx, &r);
+        interp_pop_writeback(interp, &r);
+        return r.full;
     }
-    case 0x20: return interp_lane_result(interp, 0);  /* PEEK_LANE0 */
-    case 0x24: return interp_lane_result(interp, 1);  /* PEEK_LANE1 */
-    case 0x28: return interp_full_result(interp);      /* PEEK_FULL */
-    case 0x2C: return interp->ctrl0;
+    case 0x20: { interp_results_t r; interp_compute(interp, interp_idx, &r); return r.presented[0]; }
+    case 0x24: { interp_results_t r; interp_compute(interp, interp_idx, &r); return r.presented[1]; }
+    case 0x28: { interp_results_t r; interp_compute(interp, interp_idx, &r); return r.full; }
+    case 0x2C: { /* CTRL_LANE0: RO OVERF bits computed live */
+        interp_lane_calc_t c0, c1;
+        interp_calc_lane(interp, 0, &c0);
+        interp_calc_lane(interp, 1, &c1);
+        uint32_t v = interp->ctrl0;
+        if (c0.overf) v |= (1u << 23);
+        if (c1.overf) v |= (1u << 24);
+        if (c0.overf || c1.overf) v |= (1u << 25);
+        return v;
+    }
     case 0x30: return interp->ctrl1;
-    case 0x34: return interp->accum0;  /* ACCUM0_ADD read = raw accum0 */
-    case 0x38: return interp->accum1;  /* ACCUM1_ADD read = raw accum1 */
-    case 0x3C: return ((interp->base1 & 0xFFFF) << 16) | (interp->base0 & 0xFFFF);  /* M9: BASE_1AND0 = BASE1:BASE0 */
+    /* ACCUMx_ADD read = raw shift/mask value (BASE not added) */
+    case 0x34: { interp_lane_calc_t c; interp_calc_lane(interp, 0, &c); return c.sm; }
+    case 0x38: { interp_lane_calc_t c; interp_calc_lane(interp, 1, &c); return c.sm; }
+    /* BASE_1AND0 is write-only on silicon (datasheet register type WO
+     * on both RP2040 and RP2350; the SDK struct field is io_wo_32).
+     * Decision: reads return 0 (not a composed BASE1:BASE0 readback) —
+     * no SDK or guest code can legitimately read it, and a fabricated
+     * readback would only mask guest bugs vs. hardware observability. */
+    case 0x3C: return 0;
     default: return 0;
     }
 }
@@ -923,19 +1115,152 @@ static void sio_interp_write(int interp_idx, uint32_t reg_offset, uint32_t val) 
     case 0x08: interp->base0 = val; break;
     case 0x0C: interp->base1 = val; break;
     case 0x10: interp->base2 = val; break;
-    case 0x2C: interp->ctrl0 = val; break;
-    case 0x30: interp->ctrl1 = val; break;
-    case 0x34: interp->accum0 += val; break;  /* ACCUM0_ADD */
-    case 0x38: interp->accum1 += val; break;  /* ACCUM1_ADD */
-    case 0x3C:  /* BASE_1AND0: write BASE0 (lower 16) and BASE1 (upper 16) */
-        interp->base0 = val & 0xFFFF;
-        interp->base1 = val >> 16;
+    /* CTRL masks: BLEND (bit21) only INTERP0 lane0, CLAMP (bit22) only
+     * INTERP1 lane0; OVERF bits are RO (computed on read). */
+    case 0x2C: interp->ctrl0 = val & (interp_idx == 0 ? 0x003FFFFFu
+                                                      : 0x005FFFFFu); break;
+    case 0x30: interp->ctrl1 = val & 0x001FFFFFu; break;
+    /* ACCUMx_ADD write: 24-bit field atomically added to the accumulator. */
+    case 0x34: interp->accum0 += val & 0x00FFFFFFu; break;
+    case 0x38: interp->accum1 += val & 0x00FFFFFFu; break;
+    case 0x3C: { /* BASE_1AND0: halves sign-extended per lane SIGNED;
+                  * in blend mode BASE0 extension follows LANE1 SIGNED. */
+        uint32_t lo = val & 0xFFFFu;
+        uint32_t hi = (val >> 16) & 0xFFFFu;
+        int blend = (interp_idx == 0) && ((interp->ctrl0 >> 21) & 1u);
+        int sign0 = blend ? (int)((interp->ctrl1 >> 15) & 1u)
+                          : (int)((interp->ctrl0 >> 15) & 1u);
+        int sign1 = (int)((interp->ctrl1 >> 15) & 1u);
+        interp->base0 = (sign0 && (lo & 0x8000u)) ? (lo | 0xFFFF0000u) : lo;
+        interp->base1 = (sign1 && (hi & 0x8000u)) ? (hi | 0xFFFF0000u) : hi;
         break;
+    }
     default: break;
     }
 }
 
 static uint32_t sio_fifo_sticky[NUM_CORES] = {0};
+
+/* RP2350 doorbells: 8 flags per direction, core-local interrupt
+ * (SIO_IRQ_BELL, IRQ 26) on the receiving core. */
+static uint8_t sio_doorbell_in[NUM_CORES] = {0};
+/* PERI_NONSEC (0x190) storage per core; detach effects not modelled
+ * (the emulator runs a single Secure world with no NS SIO bank). */
+static uint32_t sio_peri_nonsec[NUM_CORES] = {0};
+
+uint32_t sio_doorbell_state(int core) {
+    if (core < 0 || core >= NUM_CORES) return 0;
+    return sio_doorbell_in[core];
+}
+
+static void sio_signal_bell_irq(int core) {
+    if (membus_rp2350_mode)
+        nvic_signal_irq_core(core, RP2350_IRQ_SIO_IRQ_BELL);
+}
+
+/* Level re-pend: the SIO FIFO IRQ is the OR of this core's FIFO_ST
+ * VLD/WOF/ROE and the bell IRQ is the OR of asserted doorbell bits —
+ * both are level lines. If software clears the NVIC pending bit
+ * (exception entry, ICPR write, tail-chain clear) without clearing
+ * the source condition, hardware re-asserts immediately. Called
+ * from those clear points in nvic.c. */
+void sio_repend_level_irqs(int core) {
+    if (core < 0 || core >= NUM_CORES) return;
+    if (!fifo_is_empty(core) ||
+        (sio_fifo_sticky[core] & (SIO_FIFO_ST_WOF | SIO_FIFO_ST_ROE)))
+        sio_signal_fifo_irq(core);
+    if (membus_rp2350_mode && sio_doorbell_in[core])
+        sio_signal_bell_irq(core);
+}
+
+/* RP2350 TMDS encoder (SIO 0x1C0..0x1E4), ARM path.
+ * Register fields per RP2350 datasheet §3.1 (Tables 84-93) / Pico SDK
+ * hardware/regs/sio.h (SIO_TMDS_CTRL_*): CLEAR_BALANCE bit28 (SC),
+ * PIX2_NOSHIFT bit27, PIX_SHIFT bits26:24, INTERLEAVE bit23,
+ * L2/L1/L0_NBITS bits20:18/17:15/14:12, L2/L1/L0_ROT bits11:8/7:4/3:0.
+ * Lane byte extraction: right-rotate the low 16 bits of the colour
+ * accumulator by L*_ROT, keep the top L*_NBITS+1 bits (LSBs masked 0).
+ * 8b/10b encode per DVI 1.0 §3.2 Fig.3-5 (XOR/XNOR transition
+ * minimisation + running-disparity inversion, disparity updated by
+ * the emitted symbol's ones-minus-zeros). PEEK aliases do NOT shift
+ * the colour register but DO advance running disparity (datasheet
+ * Tables 86,88,90,92 verbatim) — that is what makes pixel-doubling
+ * PEEKs emit distinct second symbols; POP aliases additionally shift
+ * the colour register by PIX_SHIFT (x2 for POP_DOUBLE without
+ * PIX2_NOSHIFT, truncated to 5 bits so 32 means no shift).
+ * PIX_SHIFT codes 6/7 are unenumerated in the datasheet (0..5 listed);
+ * modelled as shift-by-32 (i.e. none after truncation), flagged.
+ * RP2350 only; RP2040 reads 0. Erratum E2 aliasing not emulated (as
+ * before). The RV bus intercepts 0x1C0 for its hart-launch mailbox
+ * before this ARM model, so that compat layout is unaffected. */
+static uint32_t sio_tmds_ctrl[NUM_CORES] = {0};
+static uint32_t sio_tmds_wdata[NUM_CORES] = {0};
+static int32_t sio_tmds_disp[NUM_CORES][3] = {{0, 0, 0}, {0, 0, 0}};
+#define SIO_TMDS_CTRL_MASK        0x1F9FFFFFu
+#define SIO_TMDS_CLEAR_BALANCE    (1u << 28)
+
+static uint32_t tmds_pix_shift_amount(uint32_t ctrl) {
+    static const uint8_t amt[8] = {0, 1, 2, 4, 8, 16, 32, 32};
+    return amt[(ctrl >> 24) & 7u] & 31u;
+}
+
+static uint8_t tmds_lane_byte(uint32_t acc, uint32_t ctrl, int lane) {
+    uint32_t rot = (ctrl >> (4 * lane)) & 0xFu;
+    uint32_t nbits = ((ctrl >> (12 + 3 * lane)) & 7u) + 1u; /* 1..8 */
+    uint16_t low = (uint16_t)(acc & 0xFFFFu);
+    uint16_t r = rot ? (uint16_t)((low >> rot) | (low << (16u - rot)))
+                     : low;
+    return (uint8_t)(r & (0xFFu << (8u - nbits)));
+}
+
+static uint16_t tmds_encode8(int32_t *disp, uint8_t d) {
+    int n1 = __builtin_popcount(d);
+    int use_xor = !(n1 > 4 || (n1 == 4 && !(d & 1u)));
+    uint8_t q_m = (uint8_t)(d & 1u);
+    uint8_t prev = q_m;
+    for (int i = 1; i < 8; i++) {
+        uint8_t bit = (uint8_t)((d >> i) & 1u);
+        prev = use_xor ? (uint8_t)(prev ^ bit) : (uint8_t)(~(prev ^ bit) & 1u);
+        q_m |= (uint8_t)(prev << i);
+    }
+    int balance = 2 * __builtin_popcount((unsigned)q_m) - 8;
+    int inv;
+    if (*disp == 0 || balance == 0)
+        inv = !use_xor;
+    else
+        inv = ((*disp > 0 && balance > 0) || (*disp < 0 && balance < 0));
+    uint16_t sym = (uint16_t)((inv << 9) | (use_xor << 8) |
+                              (inv ? (uint8_t)~q_m : q_m));
+    *disp += 2 * __builtin_popcount((unsigned)sym) - 10;
+    return sym;
+}
+
+static uint32_t tmds_encode_single(int core_id, uint32_t acc) {
+    uint32_t ctrl = sio_tmds_ctrl[core_id];
+    uint16_t sym[3];
+    for (int lane = 0; lane < 3; lane++)
+        sym[lane] = tmds_encode8(&sio_tmds_disp[core_id][lane],
+                                 tmds_lane_byte(acc, ctrl, lane));
+    if (ctrl & (1u << 23)) { /* INTERLEAVE: 5 chunks of 3 lanes x 2 bits */
+        uint32_t out = 0;
+        for (int k = 0; k < 5; k++)
+            for (int lane = 0; lane < 3; lane++)
+                out |= (uint32_t)((sym[lane] >> (2 * k)) & 3u) << (6 * k + 2 * lane);
+        return out;
+    }
+    return sym[0] | ((uint32_t)sym[1] << 10) | ((uint32_t)sym[2] << 20);
+}
+
+static uint32_t tmds_encode_double(int core_id, uint32_t acc, int lane) {
+    uint32_t ctrl = sio_tmds_ctrl[core_id];
+    uint32_t amt = tmds_pix_shift_amount(ctrl);
+    uint32_t acc1 = (ctrl & (1u << 27)) ? acc : (amt ? (acc >> amt) : acc);
+    uint16_t s0 = tmds_encode8(&sio_tmds_disp[core_id][lane],
+                               tmds_lane_byte(acc, ctrl, lane));
+    uint16_t s1 = tmds_encode8(&sio_tmds_disp[core_id][lane],
+                               tmds_lane_byte(acc1, ctrl, lane));
+    return s0 | ((uint32_t)s1 << 10);
+}
 
 static inline int sio_current_core(void) {
     int core_id = get_active_core();
@@ -949,68 +1274,100 @@ static inline sio_divider_state_t *sio_active_divider(void) {
     return &sio_dividers[sio_current_core()];
 }
 
-static void sio_divider_finish(sio_divider_state_t *div, uint32_t quotient, uint32_t remainder) {
-    div->quotient = quotient;
-    div->remainder = remainder;
-    div->csr = SIO_DIV_CSR_READY | SIO_DIV_CSR_DIRTY;
+/* Per-core cycle counters for the divider compute window, advanced
+ * from the CPU timing path (cpu.c timing_tick -> sio_advance_cycles). */
+static uint64_t sio_cycles[NUM_CORES] = {0, 0};
+
+void sio_advance_cycles(int core, uint32_t cycles) {
+    if (core >= 0 && core < NUM_CORES)
+        sio_cycles[core] += cycles;
 }
 
-static void sio_divider_run_unsigned(sio_divider_state_t *div) {
-    if (div->udivisor == 0) {
-        sio_divider_finish(div, 0xFFFFFFFFu, div->udividend);
+/* Commit a pending result whose 8-cycle window has elapsed. */
+static void sio_divider_poll(sio_divider_state_t *div) {
+    if (!div->busy) return;
+    if (sio_cycles[sio_current_core()] < div->deadline) return;
+    div->quotient = div->pend_q;
+    div->remainder = div->pend_r;
+    div->busy = 0;
+    div->csr |= SIO_DIV_CSR_READY;  /* DIRTY stays set until QUOTIENT read */
+}
+
+/* Compute into the pending result regs and start the 8-cycle window:
+ * CSR_READY=0, CSR_DIRTY=1 (any register write sets DIRTY). Writing
+ * an operand while busy restarts the calculation (datasheet). */
+static void sio_divider_start(sio_divider_state_t *div, uint32_t quotient,
+                              uint32_t remainder) {
+    div->pend_q = quotient;
+    div->pend_r = remainder;
+    div->busy = 1;
+    div->deadline = sio_cycles[sio_current_core()] + 8;
+    div->csr = SIO_DIV_CSR_DIRTY;
+}
+
+static void sio_divider_run(sio_divider_state_t *div, int is_signed) {
+    if (!is_signed) {
+        if (div->divisor == 0) {
+            sio_divider_start(div, 0xFFFFFFFFu, div->dividend);
+            return;
+        }
+        sio_divider_start(div,
+                          div->dividend / div->divisor,
+                          div->dividend % div->divisor);
         return;
     }
 
-    sio_divider_finish(div,
-                       div->udividend / div->udivisor,
-                       div->udividend % div->udivisor);
-}
-
-static void sio_divider_run_signed(sio_divider_state_t *div) {
-    int32_t dividend = (int32_t)div->sdividend;
-    int32_t divisor = (int32_t)div->sdivisor;
+    int32_t dividend = (int32_t)div->dividend;
+    int32_t divisor = (int32_t)div->divisor;
 
     if (divisor == 0) {
-        sio_divider_finish(div, 0xFFFFFFFFu, (uint32_t)dividend);
+        sio_divider_start(div, 0xFFFFFFFFu, (uint32_t)dividend);
         return;
     }
 
     /* INT32_MIN / -1 is undefined in C but wraps on RP2040 hardware */
     if (dividend == INT32_MIN && divisor == -1) {
-        sio_divider_finish(div, 0x80000000u, 0);
+        sio_divider_start(div, 0x80000000u, 0);
         return;
     }
 
-    sio_divider_finish(div,
-                       (uint32_t)(dividend / divisor),
-                       (uint32_t)(dividend % divisor));
+    sio_divider_start(div,
+                      (uint32_t)(dividend / divisor),
+                      (uint32_t)(dividend % divisor));
 }
 
 static void sio_write_divider(uint32_t offset, uint32_t val) {
+    /* No SIO divider on RP2350 (registers 0x60-0x78 reserved there;
+     * both cores have divide instructions instead). */
+    if (membus_rp2350_mode) return;
     sio_divider_state_t *div = sio_active_divider();
 
     switch (offset) {
     case SIO_DIV_UDIVIDEND_OFFSET:
-        div->udividend = val;
-        sio_divider_run_unsigned(div);
+        div->dividend = val;
+        sio_divider_run(div, 0);
         break;
     case SIO_DIV_UDIVISOR_OFFSET:
-        div->udivisor = val;
-        sio_divider_run_unsigned(div);
+        div->divisor = val;
+        sio_divider_run(div, 0);
         break;
     case SIO_DIV_SDIVIDEND_OFFSET:
-        div->sdividend = val;
-        sio_divider_run_signed(div);
+        div->dividend = val;
+        sio_divider_run(div, 1);
         break;
     case SIO_DIV_SDIVISOR_OFFSET:
-        div->sdivisor = val;
-        sio_divider_run_signed(div);
+        div->divisor = val;
+        sio_divider_run(div, 1);
         break;
     case SIO_DIV_QUOTIENT_OFFSET:
+        /* Writing a result reg halts any in-progress calculation and
+         * sets READY+DIRTY (datasheet). */
+        div->busy = 0;
         div->quotient = val;
         div->csr = SIO_DIV_CSR_READY | SIO_DIV_CSR_DIRTY;
         break;
     case SIO_DIV_REMAINDER_OFFSET:
+        div->busy = 0;
         div->remainder = val;
         div->csr = SIO_DIV_CSR_READY | SIO_DIV_CSR_DIRTY;
         break;
@@ -1020,23 +1377,25 @@ static void sio_write_divider(uint32_t offset, uint32_t val) {
 }
 
 static uint32_t sio_read_divider(uint32_t offset) {
+    if (membus_rp2350_mode) return 0;  /* reserved on RP2350 */
     sio_divider_state_t *div = sio_active_divider();
 
     switch (offset) {
     case SIO_DIV_UDIVIDEND_OFFSET:
-        return div->udividend;
-    case SIO_DIV_UDIVISOR_OFFSET:
-        return div->udivisor;
     case SIO_DIV_SDIVIDEND_OFFSET:
-        return div->sdividend;
+        return div->dividend;
+    case SIO_DIV_UDIVISOR_OFFSET:
     case SIO_DIV_SDIVISOR_OFFSET:
-        return div->sdivisor;
+        return div->divisor;
     case SIO_DIV_QUOTIENT_OFFSET:
+        sio_divider_poll(div);
         div->csr &= ~SIO_DIV_CSR_DIRTY;
         return div->quotient;
     case SIO_DIV_REMAINDER_OFFSET:
+        sio_divider_poll(div);
         return div->remainder;
     case SIO_DIV_CSR_OFFSET:
+        sio_divider_poll(div);
         return div->csr;
     default:
         return 0;
@@ -1055,11 +1414,16 @@ static uint32_t sio_spinlock_state_bitmap(void) {
 
 static uint32_t sio_fifo_status(int core_id) {
     uint32_t status = sio_fifo_sticky[core_id];
+    int other_core = (core_id == CORE0) ? CORE1 : CORE0;
 
+    /* VLD: this core's RX FIFO (fifo[core_id]) is not empty.
+     * RDY: this core's TX FIFO (fifo[other_core]) is not full.
+     * (Previously RDY tested the RX queue — a guest spinning on RDY
+     * before FIFO_WR could overrun a full TX FIFO and lose words.) */
     if (!fifo_is_empty(core_id)) {
         status |= SIO_FIFO_ST_VLD;
     }
-    if (!fifo_is_full(core_id)) {
+    if (!fifo_is_full(other_core)) {
         status |= SIO_FIFO_ST_RDY;
     }
 
@@ -1097,8 +1461,51 @@ static void sio_write32(uint32_t offset, uint32_t val) {
             break;
         }
         if (!fifo_try_push(other_core, val)) {
+            /* TX full: write dropped, sticky WOF on the WRITER + its IRQ
+             * (writer's FIFO IRQ is the OR of its VLD/WOF/ROE). */
             sio_fifo_sticky[core_id] |= SIO_FIFO_ST_WOF;
+            sio_signal_fifo_irq(core_id);
         }
+        break;
+    /* RP2350 doorbells (0x180-0x18C) + PERI_NONSEC storage (0x190) are
+     * handled in the extended SIO window in mem_write32/mem_read32 via
+     * the cases below in sio_write32/sio_read32 switches. */
+    case 0x180: /* DOORBELL_OUT_SET */
+        if (membus_rp2350_mode) {
+            sio_doorbell_in[other_core] |= (uint8_t)(val & 0xFFu);
+            sio_signal_bell_irq(other_core);
+        }
+        break;
+    case 0x184: /* DOORBELL_OUT_CLR */
+        if (membus_rp2350_mode)
+            sio_doorbell_in[other_core] &= (uint8_t)~(val & 0xFFu);
+        break;
+    case 0x188: /* DOORBELL_IN_SET */
+        if (membus_rp2350_mode) {
+            sio_doorbell_in[core_id] |= (uint8_t)(val & 0xFFu);
+            sio_signal_bell_irq(core_id);
+        }
+        break;
+    case 0x18C: /* DOORBELL_IN_CLR */
+        if (membus_rp2350_mode)
+            sio_doorbell_in[core_id] &= (uint8_t)~(val & 0xFFu);
+        break;
+    case 0x190: /* PERI_NONSEC: storage only (single Secure world model) */
+        if (membus_rp2350_mode)
+            sio_peri_nonsec[core_id] = val & 0x23u;
+        break;
+    case 0x1C0: /* TMDS_CTRL (RP2350 only) */
+        if (membus_rp2350_mode) {
+            if (val & SIO_TMDS_CLEAR_BALANCE)
+                sio_tmds_disp[core_id][0] = sio_tmds_disp[core_id][1] =
+                    sio_tmds_disp[core_id][2] = 0;
+            sio_tmds_ctrl[core_id] = val & SIO_TMDS_CTRL_MASK &
+                                     ~SIO_TMDS_CLEAR_BALANCE;
+        }
+        break;
+    case 0x1C4: /* TMDS_WDATA: colour data latch */
+        if (membus_rp2350_mode)
+            sio_tmds_wdata[core_id] = val;
         break;
     case SIO_DIV_UDIVIDEND_OFFSET:
     case SIO_DIV_UDIVISOR_OFFSET:
@@ -1128,11 +1535,9 @@ static uint32_t sio_read32(uint32_t offset) {
     if ((offset >= SIO_GPIO_IN_OFFSET && offset <= 0x2C) ||
         (offset >= 0x30 && offset <= 0x4C)) {
         /* 0x04-0x2C = GPIO bank 0, 0x30-0x4C = GPIO_HI (QSPI) */
-        if (offset == SIO_GPIO_HI_IN_OFFSET) {
-            /* QSPI GPIO input: 6 pins (SCLK=0, SS=1, SD0-3=2-5) */
-            /* Default: CS(SS) high, data lines high (pulled up) */
-            return 0x3E;
-        }
+        /* GPIO_HI_IN delegates to gpio.c (RP2040: static 0x3E QSPI
+         * idle; RP2350: live QSPI pads at bits 31:26 + GPIO32-47 —
+         * CP10 boot2 polls HI_IN[27] QSPI_CSN). */
         return gpio_read32(SIO_BASE + offset);
     }
 
@@ -1144,10 +1549,54 @@ static uint32_t sio_read32(uint32_t offset) {
         return sio_fifo_status(core_id);
     case SIO_FIFO_RD_OFFSET:
         if (!fifo_try_pop(core_id, &val)) {
+            /* RX empty: read ignored, sticky ROE + this core's FIFO IRQ */
             sio_fifo_sticky[core_id] |= SIO_FIFO_ST_ROE;
+            sio_signal_fifo_irq(core_id);
             return 0;
         }
         return val;
+    /* RP2350 doorbells: OUT_* read the opposite core's DOORBELL_IN,
+     * IN_* read this core's. PERI_NONSEC reads back stored bits. */
+    case 0x180:
+    case 0x184:
+        return membus_rp2350_mode
+                   ? sio_doorbell_in[(core_id == CORE0) ? CORE1 : CORE0]
+                   : 0;
+    case 0x188:
+    case 0x18C:
+        return membus_rp2350_mode ? sio_doorbell_in[core_id] : 0;
+    case 0x190:
+        return membus_rp2350_mode ? sio_peri_nonsec[core_id] : 0;
+    case 0x1C0: /* TMDS_CTRL */
+        return membus_rp2350_mode ? sio_tmds_ctrl[core_id] : 0;
+    case 0x1C4: /* TMDS_WDATA is WO */
+        return 0;
+    case 0x1C8: /* TMDS_PEEK_SINGLE: advance disparity, no colour shift */
+        return membus_rp2350_mode
+                   ? tmds_encode_single(core_id, sio_tmds_wdata[core_id])
+                   : 0;
+    case 0x1CC: { /* TMDS_POP_SINGLE: also shift colour register */
+        if (!membus_rp2350_mode) return 0;
+        uint32_t r = tmds_encode_single(core_id, sio_tmds_wdata[core_id]);
+        uint32_t amt = tmds_pix_shift_amount(sio_tmds_ctrl[core_id]);
+        if (amt) sio_tmds_wdata[core_id] >>= amt;
+        return r;
+    }
+    case 0x1D0: case 0x1D8: case 0x1E0: { /* TMDS_PEEK_DOUBLE_L0/L1/L2 */
+        if (!membus_rp2350_mode) return 0;
+        int lane = (offset - 0x1D0) / 8;
+        return tmds_encode_double(core_id, sio_tmds_wdata[core_id], lane);
+    }
+    case 0x1D4: case 0x1DC: case 0x1E4: { /* TMDS_POP_DOUBLE_L0/L1/L2 */
+        if (!membus_rp2350_mode) return 0;
+        int lane = (offset - 0x1D4) / 8;
+        uint32_t ctrl = sio_tmds_ctrl[core_id];
+        uint32_t r = tmds_encode_double(core_id, sio_tmds_wdata[core_id], lane);
+        uint32_t amt = tmds_pix_shift_amount(ctrl);
+        if (!(ctrl & (1u << 27))) amt = (amt * 2u) & 31u;
+        if (amt) sio_tmds_wdata[core_id] >>= amt;
+        return r;
+    }
     case SIO_SPINLOCK_ST_OFFSET:
         return sio_spinlock_state_bitmap();
     case SIO_DIV_UDIVIDEND_OFFSET:
@@ -1177,6 +1626,27 @@ void mem_write32(uint32_t addr, uint32_t val) {
     /* SRAM alias translation (0x21xxxxxx -> 0x20xxxxxx) */
     addr = sram_alias_translate(addr);
 
+    /* ACCESSCTRL window (RP2350): routed before the TZ gate — the
+     * registers are readable by any code and writes are policed by
+     * the model itself (Secure-Privileged programming rules). */
+    if (membus_rp2350_mode && accessctrl_match(addr)) {
+        uint32_t alias = addr & 0x3000u;
+        uint32_t off = (addr & ~0x3000u) - ACCESSCTRL_BASE_AC;
+        if (alias == 0x2000u) accessctrl_write32(off, accessctrl_read32(off) | val);
+        else if (alias == 0x3000u) accessctrl_write32(off, accessctrl_read32(off) & ~val);
+        else if (alias == 0x1000u) accessctrl_write32(off, accessctrl_read32(off) ^ val);
+        else accessctrl_write32(off, val);
+        return;
+    }
+    /* CPACR_NS alias (0xE002ED88): explicit NS-bank access, routed
+     * before the gate (the E002 PPB-alias window is otherwise
+     * unmodeled; reach the nvic switch with the alias address). */
+    if (membus_rp2350_mode && addr == SCB_CPACR_NS) {
+        nvic_write_register(addr, val);
+        return;
+    }
+    if (tz_gate(addr)) return;
+
     /* Fast path: RAM writes are the most common case */
     if (addr >= active_ram_base && addr < active_ram_base + active_ram_size) {
         uint32_t offset = addr - active_ram_base;
@@ -1188,13 +1658,55 @@ void mem_write32(uint32_t addr, uint32_t val) {
         return;
     }
 
-    /* Writes to XIP flash (and uncached aliases) are ignored */
-    if (addr >= FLASH_BASE && addr < FLASH_BASE + FLASH_SIZE) {
+    /* PSRAM XIP window (RP2350 QMI CS1, 0x11000000+): writes gated by
+     * XIP_CTRL.WRITABLE_M1 (SDK psram init sets it); reads beyond the
+     * configured PSRAM size return dropped/zero. */
+    if (qdev_psram_size() &&
+        ((addr >= QDEV_PSRAM_XIP_BASE && addr < QDEV_PSRAM_XIP_BASE + QDEV_PSRAM_XIP_MAX) ||
+         (addr >= QDEV_PSRAM_XIP_BASE2 && addr < QDEV_PSRAM_XIP_BASE2 + QDEV_PSRAM_XIP_MAX))) {
+        if (qdev_writable_m1() && qdev_psram_contains(addr)) {
+            uint32_t off = addr - (addr >= QDEV_PSRAM_XIP_BASE2 ? QDEV_PSRAM_XIP_BASE2 : QDEV_PSRAM_XIP_BASE);
+            uint32_t n = 4;
+            if (off + n > qdev_psram_size()) n = qdev_psram_size() - off;
+            memcpy(qdev_psram_data() + off, &val, n);
+        }
         return;
     }
-    if (addr >= XIP_NOALLOC_BASE && addr < XIP_NOALLOC_BASE + FLASH_SIZE) return;
-    if (addr >= XIP_NOCACHE_BASE && addr < XIP_NOCACHE_BASE + FLASH_SIZE) return;
-    if (addr >= XIP_NOCACHE_NOALLOC && addr < XIP_NOCACHE_NOALLOC + FLASH_SIZE) return;
+
+    /* Writes to XIP flash (and uncached aliases) are ignored */
+    if (addr >= FLASH_BASE && addr < FLASH_BASE + qdev_flash_window_size()) {
+        return;
+    }
+    if (addr >= XIP_NOALLOC_BASE && addr < XIP_NOALLOC_BASE + qdev_flash_window_size()) return;
+    if (addr >= XIP_NOCACHE_BASE && addr < XIP_NOCACHE_BASE + qdev_flash_window_size()) return;
+    if (addr >= XIP_NOCACHE_NOALLOC && addr < XIP_NOCACHE_NOALLOC + qdev_flash_window_size()) return;
+    /* RP2350: 0x14000000 is the nocache-noalloc XIP alias window
+     * (flash), NOT XIP_CTRL (moved to APB 0x400C8000). Writes ignored. */
+    if (membus_rp2350_mode && addr >= 0x14000000 && addr < 0x14000000 + qdev_flash_window_size()) return;
+
+    /* RP2350 XIP_CTRL (0x400C8000): WRITABLE_M1 gates PSRAM writes */
+    if (membus_rp2350_mode && addr >= 0x400C8000u && addr < 0x400C8020u) {
+        qdev_xip_ctrl_write32(addr & 0xFFFu, val);
+        return;
+    }
+
+    /* RP2350 QMI (0x400D0000): direct-mode flash/PSRAM + M0/M1 regs */
+    if (membus_rp2350_mode && addr >= 0x400D0000u && addr < 0x400D1000u) {
+        qdev_qmi_write32(addr - 0x400D0000u, val);
+        return;
+    }
+
+    /* RP2350 XIP_CTRL (0x400C8000): WRITABLE_M1 gates PSRAM writes */
+    if (membus_rp2350_mode && addr >= 0x400C8000u && addr < 0x400C8020u) {
+        qdev_xip_ctrl_write32(addr & 0xFFFu, val);
+        return;
+    }
+
+    /* RP2350 QMI (0x400D0000): direct-mode flash/PSRAM + M0/M1 regs */
+    if (membus_rp2350_mode && addr >= 0x400D0000u && addr < 0x400D1000u) {
+        qdev_qmi_write32(addr - 0x400D0000u, val);
+        return;
+    }
 
     /* XIP cache control registers */
     if (addr >= XIP_CTRL_BASE && addr < XIP_CTRL_BASE + 0x20) {
@@ -1315,6 +1827,20 @@ void mem_write32(uint32_t addr, uint32_t val) {
     if (addr >= SPINLOCK_BASE && addr < SPINLOCK_BASE + SPINLOCK_SIZE * 4) {
         uint32_t lock_num = (addr - SPINLOCK_BASE) / 4;
         spinlock_release(lock_num);
+        return;
+    }
+
+    /* RP2350 SIO doorbells (0x180-0x18C) + PERI_NONSEC (0x190) */
+    if (membus_rp2350_mode && addr >= SIO_BASE + 0x180 &&
+        addr < SIO_BASE + 0x194) {
+        sio_write32(addr - SIO_BASE, val);
+        return;
+    }
+
+    /* RP2350 TMDS encoder regs (0x1C0-0x1E4), ARM path storage only */
+    if (membus_rp2350_mode && addr >= SIO_BASE + 0x1C0 &&
+        addr < SIO_BASE + 0x1E8) {
+        sio_write32(addr - SIO_BASE, val);
         return;
     }
 
@@ -1543,6 +2069,7 @@ void mem_write32(uint32_t addr, uint32_t val) {
     }
     if (trng_match(addr)) { trng_write(addr & 0xFFF, val); return; }
     if (otp_match(addr)) { otp_write(addr & 0xFFF, val); return; }
+    if (etm_match(addr)) { etm_write(addr, val); return; }
     if (stubwin_match(addr)) { stubwin_write(addr, val); return; }
     if (ticks_match(addr)) { ticks_write(addr & 0xFFF, val); return; }
 
@@ -1584,8 +2111,9 @@ void mem_write16(uint32_t addr, uint16_t val) {
         gdb_check_watchpoint_write(addr, 2);
     arm_excl_observe_store(get_active_core(), addr);
     addr = sram_alias_translate(addr);
+    if (tz_gate(addr)) return;
 
-    if (addr >= FLASH_BASE && addr < FLASH_BASE + FLASH_SIZE) {
+    if (addr >= FLASH_BASE && addr < FLASH_BASE + qdev_flash_window_size()) {
         return;
     }
 
@@ -1629,6 +2157,8 @@ void mem_write16(uint32_t addr, uint16_t val) {
     /* GPIO (H7: read-modify-write for subword, don't clobber) */
     if (gpio_bus_match(addr)) {
         uint32_t a32 = addr & ~0x3u;
+        if (a32 >= SIO_BASE_GPIO && a32 < SIO_BASE_GPIO + 0x4000u)
+            a32 = SIO_BASE_GPIO + ((a32 - SIO_BASE_GPIO) & 0xFFFu); /* canonicalize SIO alias: RMW already merged */
         uint32_t cur = gpio_read32(a32);
         uint32_t bo = addr & 0x2u;  /* 0 or 2 */
         uint32_t mask = 0xFFFFu << (bo * 8u);
@@ -1704,9 +2234,18 @@ void mem_write16(uint32_t addr, uint16_t val) {
         }
     }
 
+    /* SIO: read-modify-write via the 32-bit path (dual-path parity). */
+    if (addr >= SIO_BASE && addr < SIO_BASE + 0x1000) {
+        uint32_t a32 = addr & ~3u;
+        uint32_t cur = mem_read32(a32);
+        uint32_t bo = addr & 2u;
+        uint32_t mask = 0xFFFFu << (bo * 8u);
+        mem_write32(a32, (cur & ~mask) | ((uint32_t)val << (bo * 8u)));
+        return;
+    }
+
     /* Stub out peripheral writes for now. */
     if (addr >= 0x40000000 && addr < 0x50000000) return;   /* APB/AHB peripherals */
-    if (addr >= SIO_BASE     && addr < SIO_BASE + 0x1000) return;
 }
 
 void mem_write8(uint32_t addr, uint8_t val) {
@@ -1714,8 +2253,9 @@ void mem_write8(uint32_t addr, uint8_t val) {
         gdb_check_watchpoint_write(addr, 1);
     arm_excl_observe_store(get_active_core(), addr);
     addr = sram_alias_translate(addr);
+    if (tz_gate(addr)) return;
 
-    if (addr >= FLASH_BASE && addr < FLASH_BASE + FLASH_SIZE) {
+    if (addr >= FLASH_BASE && addr < FLASH_BASE + qdev_flash_window_size()) {
         return;  /* Flash writes ignored */
     }
 
@@ -1757,6 +2297,8 @@ void mem_write8(uint32_t addr, uint8_t val) {
     /* GPIO (H7: read-modify-write for byte) */
     if (gpio_bus_match(addr)) {
         uint32_t a32 = addr & ~0x3u;
+        if (a32 >= SIO_BASE_GPIO && a32 < SIO_BASE_GPIO + 0x4000u)
+            a32 = SIO_BASE_GPIO + ((a32 - SIO_BASE_GPIO) & 0xFFFu); /* canonicalize SIO alias: RMW already merged */
         uint32_t cur = gpio_read32(a32);
         uint32_t bo = addr & 0x3u;
         uint32_t mask8 = 0xFFu << (bo * 8u);
@@ -1820,16 +2362,34 @@ void mem_write8(uint32_t addr, uint8_t val) {
         }
     }
 
+    /* SIO: read-modify-write via the 32-bit path (dual-path parity). */
+    if (addr >= SIO_BASE && addr < SIO_BASE + 0x1000) {
+        uint32_t a32 = addr & ~3u;
+        uint32_t cur = mem_read32(a32);
+        uint32_t bo = addr & 3u;
+        uint32_t mask = 0xFFu << (bo * 8u);
+        mem_write32(a32, (cur & ~mask) | ((uint32_t)val << (bo * 8u)));
+        return;
+    }
+
     /* Stub out peripheral writes for now. */
     if (addr >= 0x40000000 && addr < 0x50000000) return;   /* APB/AHB peripherals */
-    if (addr >= SIO_BASE     && addr < SIO_BASE + 0x1000) return;
 }
 
 uint32_t mem_read32(uint32_t addr) {
+
     if (__builtin_expect(gdb.active, 0))
         gdb_check_watchpoint_read(addr, 4);
     /* SRAM alias translation */
     addr = sram_alias_translate(addr);
+
+    /* ACCESSCTRL window (RP2350): before the TZ gate, see write path. */
+    if (membus_rp2350_mode && accessctrl_match(addr))
+        return accessctrl_read32((addr & ~0x3000u) - ACCESSCTRL_BASE_AC);
+    /* CPACR_NS alias: see write path */
+    if (membus_rp2350_mode && addr == SCB_CPACR_NS)
+        return nvic_read_register(addr);
+    if (tz_gate(addr)) return 0;
 
     /* Fast path: RAM reads are extremely common */
     if (addr >= active_ram_base && addr < active_ram_base + active_ram_size) {
@@ -1851,28 +2411,58 @@ uint32_t mem_read32(uint32_t addr) {
         return rom_read32(addr - 0x08000000);
     }
 
+    /* PSRAM XIP window (see write path) */
+    if (qdev_psram_size() &&
+        ((addr >= QDEV_PSRAM_XIP_BASE && addr < QDEV_PSRAM_XIP_BASE + QDEV_PSRAM_XIP_MAX) ||
+         (addr >= QDEV_PSRAM_XIP_BASE2 && addr < QDEV_PSRAM_XIP_BASE2 + QDEV_PSRAM_XIP_MAX))) {
+        uint32_t val = 0;
+        if (qdev_psram_contains(addr))
+            memcpy(&val, qdev_psram_data() + (addr - (addr >= QDEV_PSRAM_XIP_BASE2 ? QDEV_PSRAM_XIP_BASE2 : QDEV_PSRAM_XIP_BASE)), 4);
+        return val;
+    }
+
     /* XIP flash (and uncached aliases read from same backing store) */
-    if (addr >= FLASH_BASE && addr < FLASH_BASE + FLASH_SIZE) {
-        uint32_t offset = addr - FLASH_BASE;
+    if (addr >= FLASH_BASE && addr < FLASH_BASE + 0x1000000u) {
+        uint32_t offset = (addr - FLASH_BASE) & (qdev_flash_window_size() - 1);
         uint32_t val;
         memcpy(&val, &cpu.flash[offset], 4);
         timing_advance_cycles(2); /* XIP cache-miss class latency */
         return val;
     }
-    if (addr >= XIP_NOALLOC_BASE && addr < XIP_NOALLOC_BASE + FLASH_SIZE) {
-        uint32_t offset = addr - XIP_NOALLOC_BASE;
+    if (addr >= XIP_NOALLOC_BASE && addr < XIP_NOALLOC_BASE + 0x1000000u) {
+        uint32_t offset = (addr - XIP_NOALLOC_BASE) & (qdev_flash_window_size() - 1);
         uint32_t val;
         memcpy(&val, &cpu.flash[offset], 4);
         return val;
     }
-    if (addr >= XIP_NOCACHE_BASE && addr < XIP_NOCACHE_BASE + FLASH_SIZE) {
-        uint32_t offset = addr - XIP_NOCACHE_BASE;
+    if (addr >= XIP_NOCACHE_BASE && addr < XIP_NOCACHE_BASE + 0x1000000u) {
+        uint32_t offset = (addr - XIP_NOCACHE_BASE) & (qdev_flash_window_size() - 1);
         uint32_t val;
         memcpy(&val, &cpu.flash[offset], 4);
         return val;
     }
-    if (addr >= XIP_NOCACHE_NOALLOC && addr < XIP_NOCACHE_NOALLOC + FLASH_SIZE) {
-        uint32_t offset = addr - XIP_NOCACHE_NOALLOC;
+    if (addr >= XIP_NOCACHE_NOALLOC && addr < XIP_NOCACHE_NOALLOC + 0x1000000u) {
+        uint32_t offset = (addr - XIP_NOCACHE_NOALLOC) & (qdev_flash_window_size() - 1);
+        uint32_t val;
+        memcpy(&val, &cpu.flash[offset], 4);
+        return val;
+    }
+
+    /* RP2350 XIP_CTRL (0x400C8000) */
+    if (membus_rp2350_mode && addr >= 0x400C8000u && addr < 0x400C8020u) {
+        return qdev_xip_ctrl_read32(addr & 0xFFFu);
+    }
+
+    /* RP2350 QMI (0x400D0000) */
+    if (membus_rp2350_mode && addr >= 0x400D0000u && addr < 0x400D1000u) {
+        return qdev_qmi_read32(addr - 0x400D0000u);
+    }
+
+    /* RP2350 nocache-noalloc flash alias at 0x14000000 (see write path).
+     * CircuitPython Pico2 reads its flash-resident tables through this
+     * window; returning 0/HardFault-adjacent garbage wedged boot. */
+    if (membus_rp2350_mode && addr >= 0x14000000 && addr < 0x18000000) {
+        uint32_t offset = (addr - 0x14000000) & (qdev_flash_window_size() - 1);
         uint32_t val;
         memcpy(&val, &cpu.flash[offset], 4);
         return val;
@@ -1953,6 +2543,18 @@ uint32_t mem_read32(uint32_t addr) {
     if (addr >= SPINLOCK_BASE && addr < SPINLOCK_BASE + SPINLOCK_SIZE * 4) {
         uint32_t lock_num = (addr - SPINLOCK_BASE) / 4;
         return spinlock_acquire(lock_num);
+    }
+
+    /* RP2350 SIO doorbells (0x180-0x18C) + PERI_NONSEC (0x190) */
+    if (membus_rp2350_mode && addr >= SIO_BASE + 0x180 &&
+        addr < SIO_BASE + 0x194) {
+        return sio_read32(addr - SIO_BASE);
+    }
+
+    /* RP2350 TMDS encoder regs (0x1C0-0x1E4), ARM path storage only */
+    if (membus_rp2350_mode && addr >= SIO_BASE + 0x1C0 &&
+        addr < SIO_BASE + 0x1E8) {
+        return sio_read32(addr - SIO_BASE);
     }
 
     /* Clock-domain peripherals (Resets, Clocks, XOSC, PLLs, Watchdog) */
@@ -2061,6 +2663,7 @@ uint32_t mem_read32(uint32_t addr) {
     if (trng_match(addr)) return trng_read(addr & 0xFFF);
     if (sha256_match(addr)) return sha256_read(addr & 0xFFF);
     if (otp_match(addr)) return otp_read(addr & 0xFFF);
+    if (etm_match(addr)) return etm_read(addr);
     if (stubwin_match(addr)) return stubwin_read(addr);
     if (hstx_match(addr)) {
         uint32_t base = addr & ~0x3000u;
@@ -2093,6 +2696,7 @@ uint16_t mem_read16(uint32_t addr) {
     if (__builtin_expect(gdb.active, 0))
         gdb_check_watchpoint_read(addr, 2);
     addr = sram_alias_translate(addr);
+    if (tz_gate(addr)) return 0;
 
     /* ROM */
     if (addr < ROM_SIZE) {
@@ -2102,10 +2706,15 @@ uint16_t mem_read16(uint32_t addr) {
         return rom_read16(addr - 0x08000000);
     }
 
-    if (addr >= FLASH_BASE && addr < FLASH_BASE + FLASH_SIZE) {
-        uint32_t offset = addr - FLASH_BASE;
+    if (addr >= FLASH_BASE && addr < FLASH_BASE + 0x1000000u) {
+        uint32_t offset = (addr - FLASH_BASE) & (qdev_flash_window_size() - 1);
         uint16_t val;
         memcpy(&val, &cpu.flash[offset], 2);
+        return val;
+    }
+    if (membus_rp2350_mode && addr >= 0x14000000 && addr < 0x18000000) {
+        uint16_t val;
+        memcpy(&val, &cpu.flash[(addr - 0x14000000) & (qdev_flash_window_size() - 1)], 2);
         return val;
     }
 
@@ -2176,6 +2785,13 @@ uint16_t mem_read16(uint32_t addr) {
         }
     }
 
+    /* SIO: compose via the 32-bit path (same rule as the dual-core
+     * halfword path; previously SIO halfword reads returned 0). */
+    if (addr >= SIO_BASE && addr < SIO_BASE + 0x1000) {
+        uint32_t w = mem_read32(addr & ~3u);
+        return (uint16_t)((w >> ((addr & 2u) * 8u)) & 0xFFFFu);
+    }
+
     /* No 16-bit peripheral emulation yet. */
     return 0;
 }
@@ -2184,6 +2800,7 @@ uint8_t mem_read8(uint32_t addr) {
     if (__builtin_expect(gdb.active, 0))
         gdb_check_watchpoint_read(addr, 1);
     addr = sram_alias_translate(addr);
+    if (tz_gate(addr)) return 0;
 
     /* ROM */
     if (addr < ROM_SIZE) {
@@ -2193,8 +2810,11 @@ uint8_t mem_read8(uint32_t addr) {
         return rom_read8(addr - 0x08000000);
     }
 
-    if (addr >= FLASH_BASE && addr < FLASH_BASE + FLASH_SIZE) {
-        return cpu.flash[addr - FLASH_BASE];
+    if (addr >= FLASH_BASE && addr < FLASH_BASE + 0x1000000u) {
+        return cpu.flash[(addr - FLASH_BASE) & (qdev_flash_window_size() - 1)];
+    }
+    if (membus_rp2350_mode && addr >= 0x14000000 && addr < 0x18000000) {
+        return cpu.flash[(addr - 0x14000000) & (qdev_flash_window_size() - 1)];
     }
 
     /* XIP SRAM */
@@ -2255,6 +2875,12 @@ uint8_t mem_read8(uint32_t addr) {
         }
     }
 
+    /* SIO: compose via the 32-bit path (dual-path parity). */
+    if (addr >= SIO_BASE && addr < SIO_BASE + 0x1000) {
+        uint32_t w = mem_read32(addr & ~3u);
+        return (uint8_t)((w >> ((addr & 3u) * 8u)) & 0xFFu);
+    }
+
     return 0xFF;  /* Unmapped reads return 0xFF */
 }
 
@@ -2265,8 +2891,9 @@ uint8_t mem_read8(uint32_t addr) {
 void mem_write32_dual(int core_id, uint32_t addr, uint32_t val) {
     (void)core_id;
     addr = sram_alias_translate(addr);
+    if (tz_gate(addr)) return;
 
-    if (addr >= FLASH_BASE && addr < FLASH_BASE + FLASH_SIZE) {
+    if (addr >= FLASH_BASE && addr < FLASH_BASE + qdev_flash_window_size()) {
         return;  /* Flash writes ignored */
     }
 
@@ -2333,6 +2960,7 @@ void mem_write8_dual(int core_id, uint32_t addr, uint8_t val) {
 uint32_t mem_read32_dual(int core_id, uint32_t addr) {
     (void)core_id;
     addr = sram_alias_translate(addr);
+    if (tz_gate(addr)) return 0;
 
     /* ROM */
     if (addr < ROM_SIZE) {
@@ -2340,8 +2968,8 @@ uint32_t mem_read32_dual(int core_id, uint32_t addr) {
     }
 
     /* Flash is shared across all cores (stored in cpu.flash) */
-    if (addr >= FLASH_BASE && addr < FLASH_BASE + FLASH_SIZE) {
-        uint32_t offset = addr - FLASH_BASE;
+    if (addr >= FLASH_BASE && addr < FLASH_BASE + 0x1000000u) {
+        uint32_t offset = (addr - FLASH_BASE) & (qdev_flash_window_size() - 1);
         uint32_t val = 0;
         memcpy(&val, &cpu.flash[offset], 4);
         return val;

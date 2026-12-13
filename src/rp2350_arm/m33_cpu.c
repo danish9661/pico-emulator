@@ -16,6 +16,7 @@
 #include "rp2350_arm/m33_cpu.h"
 #include "emulator.h"
 #include "nvic.h"
+#include "devtools.h"
 
 /* BASEPRI register (per M33 spec, affects interrupt delivery) */
 uint32_t m33_basepri = 0;
@@ -23,6 +24,10 @@ uint32_t m33_basepri = 0;
 /* M33 overlay: call after cpu_init() to configure M33-specific state */
 void m33_init_overlay(void) {
     m33_basepri = 0;
+    /* TrustZone reset state: Secure world, ACCESSCTRL defaults loaded
+     * (SAU/MPU state itself is cleared by nvic_reset()). */
+    cpu.is_nonsecure = 0;
+    accessctrl_reset();
     nvic_cpuid_value = M33_CPUID;
     fprintf(stderr, "[M33] Cortex-M33 overlay initialized (BASEPRI=0, CPUID=0x%08X)\n",
             M33_CPUID);

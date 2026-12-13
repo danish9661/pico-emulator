@@ -58,9 +58,18 @@ typedef struct {
     uint32_t gpio_hi_out;     /* GPIO pins 32-47 output */
     uint32_t gpio_hi_oe;      /* GPIO pins 32-47 output enable */
     uint32_t gpio_hi_in;      /* GPIO pins 32-47 input */
+    uint32_t mtime_ctrl;      /* SIO MTIME_CTRL (reset 0xD) */
 
     /* Architecture mode flag (for SIO CPUID) */
     int is_riscv;
+
+    /* Hart whose access is currently being serviced (set by the RV
+     * cpu wrappers from cpu->hart_id). The shared SIO model keys
+     * per-core state (FIFO ends, interpolators, divider, CPUID) off
+     * the ARM active-core global; rv_mem_* translates this field to
+     * that global around shared-bus SIO accesses. Direct rv_mem_*
+     * callers (tests/DMA) may set it explicitly. */
+    int current_hart;
 } rv_membus_state_t;
 
 /* Initialize RP2350 memory bus */
@@ -73,6 +82,10 @@ uint16_t rv_mem_read16(rv_membus_state_t *bus, uint32_t addr);
 void rv_mem_write16(rv_membus_state_t *bus, uint32_t addr, uint16_t val);
 uint8_t rv_mem_read8(rv_membus_state_t *bus, uint32_t addr);
 void rv_mem_write8(rv_membus_state_t *bus, uint32_t addr, uint8_t val);
+
+/* USB IRQ bridge: mirror usb INTS level onto CLINT ext pending bit
+ * RP2350_IRQ_USBCTRL_IRQ (14). RV loops call after usb_step(). */
+void rv_usb_irq_bridge(rv_membus_state_t *bus);
 
 /* Check if hart 1 launch was requested (called from main loop) */
 int rv_membus_check_hart1_launch(rv_membus_state_t *bus, uint32_t *entry, uint32_t *sp, uint32_t *arg);

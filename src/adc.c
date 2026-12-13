@@ -107,12 +107,26 @@ static void adc_rrobin_advance(void) {
     }
 }
 
+/* Channel exists on this chip variant? RP2040/RP2350A: ADC0-3 +
+ * temp(4). RP2350B: ADC0-7 (GP40-43 extras) + temp(8). Keyed on the
+ * selected variant only (default B), not the bus mode flag. */
+static int adc_channel_present(uint32_t ch) {
+    switch (pico_chip_get()) {
+    case CHIP_RP2040:
+    case CHIP_RP2350A:
+    case CHIP_RP2354A:
+        return ch <= ADC_TEMP_CHANNEL;
+    default:
+        return ch < ADC_NUM_CHANNELS;
+    }
+}
+
 /* Perform one ADC conversion */
 void adc_do_conversion(void) {
     uint32_t ainsel = (adc_state.cs & ADC_CS_AINSEL_MASK) >> ADC_CS_AINSEL_SHIFT;
     uint16_t result = 0;
 
-    if (ainsel < ADC_NUM_CHANNELS) {
+    if (adc_channel_present(ainsel)) {
         result = adc_state.channel_values[ainsel] & 0x0FFF;
     }
 
@@ -156,7 +170,7 @@ uint32_t adc_read32(uint32_t addr) {
         case 0x04: { /* RESULT */
             uint32_t ainsel = (adc_state.cs & ADC_CS_AINSEL_MASK)
                                >> ADC_CS_AINSEL_SHIFT;
-            if (ainsel < ADC_NUM_CHANNELS) {
+            if (adc_channel_present(ainsel)) {
                 return adc_state.channel_values[ainsel];
             }
             return 0;

@@ -437,6 +437,11 @@ void instr_bx(uint16_t instr) {
     uint8_t rm = (instr >> 3) & 0x0F;
     uint32_t target = cpu.r[rm];
 
+    /* BXNS (ARMv8-M, bit 2 set): branch-and-transition to Non-secure.
+     * Encodings verified with clang -mcpu=cortex-m33: bxns r0 = 0x4704,
+     * bxns lr = 0x4774. Previously bit 2 was ignored (plain BX). */
+    int is_bxns = (instr & 0x4u) != 0;
+
     if (cpu.debug_asm) {
         printf("[BX] R%d: target=0x%08X (magic check: 0x%08X)\n",
                rm, target, target & 0xFFFFFFF0);
@@ -452,6 +457,8 @@ void instr_bx(uint16_t instr) {
         return;
     }
 
+    if (is_bxns && membus_rp2350_mode)
+        cpu.is_nonsecure = 1;
     cpu.r[15] = target & ~1u;
     pc_updated = 1;
 }
@@ -461,6 +468,9 @@ void instr_blx(uint16_t instr) {
     uint8_t rm = (instr >> 3) & 0x0F;
     uint32_t target = cpu.r[rm];
 
+    /* BLXNS (bit 2 set, verified: blxns r0 = 0x4784): like BXNS plus LR. */
+    if ((instr & 0x4u) && membus_rp2350_mode)
+        cpu.is_nonsecure = 1;
     cpu.r[14] = (cpu.r[15] + 2) | 1;
     cpu.r[15] = target & ~1;
     pc_updated = 1;

@@ -442,6 +442,12 @@ uint8_t sdcard_spi_xfer(void *ctx, uint8_t mosi) {
 
     /* Receiving write data */
     if (sd->state == SD_STATE_RECEIVING || sd->state == SD_STATE_RECV_MULTI) {
+        /* Real cards ignore 0xFF fill bytes while waiting for the data
+         * token (hosts clock dummies after R1 / between blocks); the
+         * token is the first non-FF byte. PicoNES/SdFat sends one FF
+         * before 0xFE — requiring the token at wr_buf[0] rejected
+         * every write (mkdir /SAVES failed, image unchanged). */
+        if (sd->wr_pos == 0 && mosi == 0xFF) return 0xFF;
         sd->wr_buf[sd->wr_pos++] = mosi;
 
         if (sd->wr_pos >= sd->wr_expected) {
@@ -462,6 +468,8 @@ uint8_t sdcard_spi_xfer(void *ctx, uint8_t mosi) {
                 }
             }
 
+            { static int sdt = -1; if (sdt < 0) sdt = getenv("PICOEMU_SD_TRACE") ? 1 : 0;
+              if (sdt) fprintf(stderr, "[SD-WR] state=%d token=0x%02x first=%02x %02x %02x %02x addr=%u\n", sd->state, token, sd->wr_buf[0], sd->wr_buf[1], sd->wr_buf[2], sd->wr_buf[3], sd->wr_addr); }
             if (valid && sd->wr_addr + SD_BLOCK_SIZE <= sd->size) {
                 /* Write data to card (skip token byte, ignore CRC) */
                 memcpy(&sd->data[sd->wr_addr], &sd->wr_buf[1], SD_BLOCK_SIZE);

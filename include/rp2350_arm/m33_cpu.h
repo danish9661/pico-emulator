@@ -20,7 +20,13 @@
  *   - VTOR at any 128-byte boundary (vs 256-byte on M0+)
  *   - FPU (VFPv5-SP-D16 in thumb32.c, F64 DP also executed; FPSCR
  *     DN/FZ/RMode + cumulative exception flags modeled)
- *   - TrustZone (not implemented — all code runs in secure world)
+ *   - TrustZone: SAU attribution + IDAU SG window, SecureFault
+ *     (SFSR/SFAR, SHCSR.SECUREFAULTENA, AIRCR.BFHFNMINS escalation),
+ *     SG/BXNS/BLXNS world transitions, and ACCESSCTRL peripheral
+ *     gating on the membus path. Enforcement bites only Non-secure
+ *     accesses; the reset (Secure) world is unchanged. See nvic.c
+ *     tz_* helpers and devtools.c ACCESSCTRL model for the exact
+ *     subset and documented simplifications.
  *   - DSP instructions (saturating arithmetic — partially stubbed)
  *
  * The M33 mode is selected via `-arch m33` and uses the RP2350 peripheral

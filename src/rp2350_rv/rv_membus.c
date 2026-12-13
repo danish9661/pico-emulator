@@ -8,6 +8,7 @@
 #include <string.h>
 #include <stdio.h>
 #include "rp2350_rv/rv_membus.h"
+#include "qspidev.h"
 #include "rp2350_rv/rp2350_memmap.h"
 #include "clocks.h"
 #include "emulator.h"
@@ -17,6 +18,8 @@
 #include "spi.h"
 #include "timer.h"
 #include "uart.h"
+#include "usb.h"
+#include "nvic.h"   /* RP2350_IRQ_USBCTRL_IRQ */
 
 /* pico-eth CSn lives on the PL022 device callback model (w5500.c owns
  * the SPI frame state machine): RV32 SIO writes must reach BOTH the
@@ -101,14 +104,17 @@ void rv_membus_init(rv_membus_state_t *bus, uint8_t *flash, uint32_t flash_size,
     bus->flash_size = flash_size;
     bus->rom_size = 32 * 1024;
     bus->is_riscv = 1;
+    bus->current_hart = 0;
     bus->hart1_launch_pending = 0;
     bus->gpio_hi_in = 0x3E;  /* CS high + data pulled up (same as RP2040 QSPI) */
+    bus->mtime_ctrl = 0xD;   /* SIO MTIME_CTRL reset (DBGPAUSE both cores + EN) */
     /* Point the shared bus at RV32 SRAM so shared models (DMA engine,
      * CYW43 backplane buffers, etc.) read/write the RV32 address space
      * instead of stale ARM RAM. Without this, RV32 DMA pushes zeros. */
     mem_set_ram_ptr(bus->sram, RP2350_SRAM_BASE, RV_SRAM_SIZE);
     rv_clint_init(&bus->clint, cycles_per_us);
     rp2350_periph_init(&bus->periph, 0);
+    rp2350_powman_register_clint(&bus->clint); /* POWMAN IRQ44/45 -> MEIP */
 }
 
 /* ========================================================================
@@ -125,6 +131,20 @@ int rv_membus_check_hart1_launch(rv_membus_state_t *bus, uint32_t *entry,
     return 1;
 }
 
+/* USB IRQ bridge: usb.c signals only the ARM NVIC
+ * (nvic_signal_rp2350_irq), which an RV32 hart never observes. Mirror
+ * the level (INTS = (INTR|INTF) & INTE, computed by usb_read32) onto
+ * the CLINT external-pending bit for RP2350 IRQ 14 (USBCTRL_IRQ);
+ * delivery then follows the guest's MEIE CSR enable exactly like
+ * other ext sources. Called from the RV main/WASM loops after
+ * usb_step(), and after RV-side USB register writes. */
+void rv_usb_irq_bridge(rv_membus_state_t *bus) {
+    if (usb_read32(USBCTRL_REGS_BASE + USB_INTS))
+        rv_clint_set_ext_pending(&bus->clint, RP2350_IRQ_USBCTRL_IRQ);
+    else
+        rv_clint_clear_ext_pending(&bus->clint, RP2350_IRQ_USBCTRL_IRQ);
+}
+
 /* ========================================================================
  * RP2350 SIO Handler (0xD0000000)
  * Different from RP2040 SIO: CPUID returns RP2350, hart launch mailbox,
@@ -132,10 +152,26 @@ int rv_membus_check_hart1_launch(rv_membus_state_t *bus, uint32_t *entry,
  * ======================================================================== */
 
 static uint32_t rv_sio_read(rv_membus_state_t *bus, uint32_t offset) {
+    /* RP2350 interleaved GPIO map: silicon 0x14=HI_OUT, 0x34=HI_OE
+     * (shadow-filtered readbacks, synced from gpio_state on every
+     * HI write), and 0x30/38/40/48 are the low OE family (delegate
+     * to gpio_read32, which translates to the engine map). The
+     * RP2040-offset cases below (0x30/38/40 = HI_*) apply only in
+     * non-RP2350 mode. */
+    if (membus_rp2350_mode) {
+        switch (offset) {
+        case 0x14: return bus->gpio_hi_out & 0xFFFFu;
+        case 0x34: return bus->gpio_hi_oe & 0xFFFFu;
+        case 0x30: case 0x38: case 0x40: case 0x48:
+            return gpio_read32(SIO_BASE + offset);
+        default: break;
+        }
+    }
     switch (offset) {
     case RV_SIO_CPUID:
-        /* RP2350 CPUID: differs from RP2040 */
-        return 0x00000002;  /* RP2350 identifier */
+        /* CPUID is the executing hart number (0/1) on both chips —
+         * this previously returned the chip id 2 for every hart. */
+        return (uint32_t)(bus->current_hart & 1);
 
     /* GPIO low (pins 0-31) — fall through to RP2040 */
     case 0x04: /* GPIO_IN */
@@ -154,6 +190,24 @@ static uint32_t rv_sio_read(rv_membus_state_t *bus, uint32_t offset) {
     case RV_SIO_HART1_BOOT_SP:     return bus->hart1_sp;
     case RV_SIO_HART1_BOOT_ARG:    return bus->hart1_arg;
     case RV_SIO_HART1_BOOT_LAUNCH: return 0;
+
+    /* SIO machine timer (datasheet SIO_MTIME*): MTIME shared between
+     * harts (backed by clint.mtime, ticked by rv_clint_tick),
+     * MTIMECMP core-local (banked by executing hart). */
+    case 0x1A4: return bus->mtime_ctrl;
+    case 0x1B0: return (uint32_t)bus->clint.mtime;
+    case 0x1B4: return (uint32_t)(bus->clint.mtime >> 32);
+    case 0x1B8: return (uint32_t)bus->clint.mtimecmp[bus->current_hart & 1];
+    case 0x1BC: return (uint32_t)(bus->clint.mtimecmp[bus->current_hart & 1] >> 32);
+
+    /* RISCV_SOFTIRQ (0x1A0): SET bits 0/1 and CLR bits 8/9 both read
+     * back the corresponding hart's MSIP flag. */
+    case 0x1A0: {
+        uint32_t v = 0;
+        if (bus->clint.msip[0] & 1u) v |= (1u << 0) | (1u << 8);
+        if (bus->clint.msip[1] & 1u) v |= (1u << 1) | (1u << 9);
+        return v;
+    }
 
     default: break;
     }
@@ -178,10 +232,21 @@ static int rv_sio_write(rv_membus_state_t *bus, uint32_t offset, uint32_t val) {
         case 0x38: gpio_write32(SIO_BASE + 0x38, val); return 1; /* OE_SET   */
         case 0x40: gpio_write32(SIO_BASE + 0x40, val); return 1; /* OE_CLR   */
         case 0x48: gpio_write32(SIO_BASE + 0x48, val); return 1; /* OE_XOR   */
-        case 0x34: bus->gpio_hi_oe = val & 0xFFFF; return 1;     /* HI_OE    */
-        case 0x3C: bus->gpio_hi_oe |= (val & 0xFFFF); return 1;  /* HI_OE_SET*/
-        case 0x44: bus->gpio_hi_oe &= ~(val & 0xFFFF); return 1; /* HI_OE_CLR*/
-        case 0x4C: bus->gpio_hi_oe ^= (val & 0xFFFF); return 1;  /* HI_OE_XOR*/
+        /* HI_OE (0x34/3C/44/4C) routes through gpio_write32 like the
+         * low OE aliases above: the engine's HI path records edges
+         * in the hi ring (incl. the kind=1 OE-release restore edge
+         * DHT/1-Wire timing consumes on GP32-47) and latches IRQ
+         * bits. Previously this wrote only the RV-local shadow, so
+         * an RV32 guest's GP40 OE release produced no edge at all.
+         * The shadow is re-synced from gpio_state for readback. */
+        case 0x34: gpio_write32(SIO_BASE + 0x34, val);
+                   bus->gpio_hi_oe = gpio_state.gpio_oe_hi & 0xFFFFu; return 1;
+        case 0x3C: gpio_write32(SIO_BASE + 0x3C, val);
+                   bus->gpio_hi_oe = gpio_state.gpio_oe_hi & 0xFFFFu; return 1;
+        case 0x44: gpio_write32(SIO_BASE + 0x44, val);
+                   bus->gpio_hi_oe = gpio_state.gpio_oe_hi & 0xFFFFu; return 1;
+        case 0x4C: gpio_write32(SIO_BASE + 0x4C, val);
+                   bus->gpio_hi_oe = gpio_state.gpio_oe_hi & 0xFFFFu; return 1;
         default: break;
         }
     }
@@ -209,6 +274,32 @@ static int rv_sio_write(rv_membus_state_t *bus, uint32_t offset, uint32_t val) {
         }
         return 1;
 
+    /* SIO machine timer registers (see rv_sio_read). */
+    case 0x1A4: bus->mtime_ctrl = val & 0xFu; return 1;
+    case 0x1B0:
+        bus->clint.mtime = (bus->clint.mtime & 0xFFFFFFFF00000000ULL) | val;
+        return 1;
+    case 0x1B4:
+        bus->clint.mtime = (bus->clint.mtime & 0xFFFFFFFFULL) | ((uint64_t)val << 32);
+        return 1;
+    case 0x1B8:
+        bus->clint.mtimecmp[bus->current_hart & 1] =
+            (bus->clint.mtimecmp[bus->current_hart & 1] & 0xFFFFFFFF00000000ULL) | val;
+        return 1;
+    case 0x1BC:
+        bus->clint.mtimecmp[bus->current_hart & 1] =
+            (bus->clint.mtimecmp[bus->current_hart & 1] & 0xFFFFFFFFULL) | ((uint64_t)val << 32);
+        return 1;
+
+    /* RISCV_SOFTIRQ (0x1A0): write 1 to SET bits to assert a hart's
+     * MSIP, CLR bits to deassert; set wins if both in one write. */
+    case 0x1A0:
+        if (val & (1u << 8)) bus->clint.msip[0] = 0;
+        if (val & (1u << 9)) bus->clint.msip[1] = 0;
+        if (val & (1u << 0)) bus->clint.msip[0] = 1;
+        if (val & (1u << 1)) bus->clint.msip[1] = 1;
+        return 1;
+
     default: break;
     }
     return 0;  /* Not handled — fall through to RP2040 SIO */
@@ -231,8 +322,62 @@ static int rv_xip_offset(rv_membus_state_t *bus, uint32_t addr, uint32_t *off) {
     return 1;
 }
 
+/* Shared-bus SIO accesses key per-core state (FIFO ends, CPUID,
+ * interpolators, divider) off the ARM active-core global. Translate
+ * the RV current hart around those accesses; RV harts previously all
+ * aliased core 0 there (hart1 FIFO reads popped core0's queue, hart1
+ * FIFO writes landed in core1's queue, hart1 interp state was core0's). */
+static uint32_t rv_sio_shared_read32(rv_membus_state_t *bus, uint32_t addr) {
+    int saved = get_active_core();
+    set_active_core(bus->current_hart & 1);
+    uint32_t v = mem_read32(addr);
+    set_active_core(saved);
+    return v;
+}
+
+static void rv_sio_shared_write32(rv_membus_state_t *bus, uint32_t addr,
+                                  uint32_t val) {
+    int saved = get_active_core();
+    set_active_core(bus->current_hart & 1);
+    mem_write32(addr, val);
+    set_active_core(saved);
+}
+
+/* Bridge core-local SIO IRQs to this hart's CLINT external lines:
+ * 25 (SIO_IRQ_FIFO) while the hart's RX FIFO is non-empty, 26
+ * (SIO_IRQ_BELL) while any doorbell bit is asserted on this hart.
+ * Polling guests observe the same state via FIFO_ST/DOORBELL_IN;
+ * this only drives interrupt delivery (level-style re-assertion on
+ * every SIO access by this hart). */
+static void rv_sio_sync_irqs(rv_membus_state_t *bus) {
+    int h = bus->current_hart & 1;
+    if (fifo_is_empty(h))
+        rv_clint_clear_ext_pending(&bus->clint, 25);
+    else
+        rv_clint_set_ext_pending(&bus->clint, 25);
+    if (sio_doorbell_state(h))
+        rv_clint_set_ext_pending(&bus->clint, 26);
+    else
+        rv_clint_clear_ext_pending(&bus->clint, 26);
+}
+
+/* ACCESSCTRL gate for RV harts (see rp2350_periph_accessctrl_blocked
+ * in rp2350_periph.c): suppress accesses to endpoints whose NSP bit
+ * is clear in this bus's accessctrl_regs. Defaults are open (0xFF),
+ * so unprogrammed RV firmware/tests are unchanged. Checked before
+ * every fast path (SRAM/ROM/flash/peripherals) on all widths; the
+ * ACCESSCTRL window itself has no endpoint and stays programmable.
+ * Instruction fetch shares these helpers, so fetch from a denied
+ * endpoint reads back 0 (documented simplification — no load-fault
+ * injection on the RV bus). */
+static int rv_ac_blocked(rv_membus_state_t *bus, uint32_t addr) {
+    return rp2350_periph_accessctrl_blocked(&bus->periph, addr);
+}
+
 uint32_t rv_mem_read32(rv_membus_state_t *bus, uint32_t addr) {
     uint32_t val;
+
+    if (rv_ac_blocked(bus, addr)) return 0;
 
     /* SRAM: 0x20000000 - 0x20082000 (520KB) */
     if (addr >= RP2350_SRAM_BASE && addr < RP2350_SRAM_END) {
@@ -250,6 +395,15 @@ uint32_t rv_mem_read32(rv_membus_state_t *bus, uint32_t addr) {
     if (addr < bus->rom_size) {
         memcpy(&val, &bus->rom[addr], 4);
         return val;
+    }
+
+    /* PSRAM XIP window (0x11000000+, QMI CS1) when configured */
+    if (qdev_psram_size() && addr >= QDEV_PSRAM_XIP_BASE &&
+        addr < QDEV_PSRAM_XIP_BASE + QDEV_PSRAM_XIP_MAX) {
+        uint32_t v = 0;
+        if (qdev_psram_contains(addr))
+            memcpy(&v, qdev_psram_data() + (addr - QDEV_PSRAM_XIP_BASE), 4);
+        return v;
     }
 
     /* Flash: 0x10000000+ (all XIP aliases, M7) */
@@ -306,6 +460,17 @@ uint32_t rv_mem_read32(rv_membus_state_t *bus, uint32_t addr) {
     if ((addr & ~0x3FFFu) == RP2350_WATCHDOG_BASE)
         return watchdog_read(RV_SHARED_RP2040_WATCHDOG_BASE | (addr & 0xFFFu));
 
+    /* USB controller (DPRAM 0x50100000 + REGS 0x50110000): route
+     * explicitly to the shared model, mirroring the ARM membus
+     * dispatch (membus.c usb_match/usb_read32). The generic
+     * fallthrough below also reached it (rv_translate_shared_addr is
+     * identity here), but that made RV USB host enumeration depend
+     * on ARM dispatch order and gave no place to bridge IRQs.
+     * All USB buffers live in usb_state.dpram[] (emulator-owned);
+     * there is no guest-memory DMA in usb.c/usbdev.c to translate. */
+    if (usb_match(addr))
+        return usb_read32(addr);
+
     /* RP2350-specific peripherals */
     if (rp2350_periph_match(addr))
         return rp2350_periph_read32(&bus->periph, addr);
@@ -345,11 +510,18 @@ uint32_t rv_mem_read32(rv_membus_state_t *bus, uint32_t addr) {
         uint32_t offset = addr - RP2350_SIO_BASE;
         uint32_t sio_val = rv_sio_read(bus, offset);
         /* If CPUID or GPIO_HI or hart launch, return directly */
-        if (offset == RV_SIO_CPUID || offset == 0x30 || offset == 0x38 ||
-            offset == 0x40 ||
+        if (offset == RV_SIO_CPUID || (offset >= 0x1A0 && offset <= 0x1BC) || offset == 0x30 ||
+            offset == 0x38 || offset == 0x40 ||
+            (membus_rp2350_mode && (offset == 0x14 || offset == 0x34 || offset == 0x48)) ||
             (offset >= RV_SIO_HART1_BOOT_ENTRY && offset <= RV_SIO_HART1_BOOT_LAUNCH))
             return sio_val;
-        /* Otherwise fall through to RP2040 SIO */
+        /* Standard SIO (FIFO/interp/spinlock/doorbell) lives in the
+         * shared model; run it as the current hart. (The synthetic
+         * CLINT window moved to SIO+0x1000, so spinlocks 0-31 are
+         * reachable here; real timers are the MTIME regs above.) */
+        { uint32_t v = rv_sio_shared_read32(bus, addr);
+          rv_sio_sync_irqs(bus);
+          return v; }
     }
 
     /* Fall through to shared RP2040 peripheral bus */
@@ -357,6 +529,7 @@ uint32_t rv_mem_read32(rv_membus_state_t *bus, uint32_t addr) {
 }
 
 void rv_mem_write32(rv_membus_state_t *bus, uint32_t addr, uint32_t val) {
+    if (rv_ac_blocked(bus, addr)) return;
     /* SRAM */
     if (addr >= RP2350_SRAM_BASE && addr < RP2350_SRAM_END) {
         memcpy(&bus->sram[addr - RP2350_SRAM_BASE], &val, 4);
@@ -364,6 +537,18 @@ void rv_mem_write32(rv_membus_state_t *bus, uint32_t addr, uint32_t val) {
     }
     if (addr >= RP2350_SRAM_ALIAS_BASE && addr < RP2350_SRAM_ALIAS_BASE + RV_SRAM_SIZE) {
         memcpy(&bus->sram[addr - RP2350_SRAM_ALIAS_BASE], &val, 4);
+        return;
+    }
+
+    /* PSRAM XIP window: writes gated by XIP_CTRL.WRITABLE_M1 */
+    if (qdev_psram_size() && addr >= QDEV_PSRAM_XIP_BASE &&
+        addr < QDEV_PSRAM_XIP_BASE + QDEV_PSRAM_XIP_MAX) {
+        if (qdev_writable_m1() && qdev_psram_contains(addr)) {
+            uint32_t off = addr - QDEV_PSRAM_XIP_BASE;
+            uint32_t n = 4;
+            if (off + n > qdev_psram_size()) n = qdev_psram_size() - off;
+            memcpy(qdev_psram_data() + off, &val, n);
+        }
         return;
     }
 
@@ -442,6 +627,15 @@ void rv_mem_write32(rv_membus_state_t *bus, uint32_t addr, uint32_t val) {
     if ((addr & ~0x3FFFu) == RP2350_WATCHDOG_BASE) {
         watchdog_write(RV_SHARED_RP2040_WATCHDOG_BASE | (addr & 0xFFFu),
                        val, (addr >> 12) & 3);
+        return;
+    }
+
+    /* USB controller (see read path): explicit route + IRQ bridge so
+     * INTE writes take effect at the CLINT immediately; usb_step()
+     * in the RV loops re-bridges every iteration regardless. */
+    if (usb_match(addr)) {
+        usb_write32(addr, val);
+        rv_usb_irq_bridge(bus);
         return;
     }
 
@@ -528,7 +722,15 @@ void rv_mem_write32(rv_membus_state_t *bus, uint32_t addr, uint32_t val) {
      * SIO aliases to the RP2040 SIO base 1:1 (same 0xD0000000 map). */
     if (addr >= RP2350_SIO_BASE && addr < RP2350_SIO_BASE + 0x200) {
         uint32_t offset = addr - RP2350_SIO_BASE;
-        mem_write32(addr, val);
+        rv_sio_shared_write32(bus, addr, val);
+        rv_sio_sync_irqs(bus);
+        /* HI_OUT writes reach gpio_write32 via the shared path;
+         * keep the RV-local shadow (HI_OUT/HI_OE readbacks) in
+         * sync with the engine state. */
+        if (membus_rp2350_mode) {
+            bus->gpio_hi_out = gpio_state.gpio_out_hi & 0xFFFFu;
+            bus->gpio_hi_oe = gpio_state.gpio_oe_hi & 0xFFFFu;
+        }
         /* Same CSn/RSTn watch for the shared-path SIO writes. */
         /* RP2350 SIO map: OUT_SET=0x18, OUT_CLR=0x20, OE_SET=0x38. */
         if ((offset == 0x18 || offset == 0x20 || offset == 0x38) &&
@@ -557,6 +759,7 @@ void rv_mem_write32(rv_membus_state_t *bus, uint32_t addr, uint32_t val) {
 
 uint16_t rv_mem_read16(rv_membus_state_t *bus, uint32_t addr) {
     uint16_t val;
+    if (rv_ac_blocked(bus, addr)) return 0;
     if (addr >= RP2350_SRAM_BASE && addr < RP2350_SRAM_END) {
         memcpy(&val, &bus->sram[addr - RP2350_SRAM_BASE], 2);
         return val;
@@ -583,10 +786,17 @@ uint16_t rv_mem_read16(rv_membus_state_t *bus, uint32_t addr) {
         uint32_t w = rv_mem_read32(bus, addr & ~3u);
         return (uint16_t)((w >> ((addr & 2) * 8)) & 0xFFFF);
     }
+    /* USB DPRAM/register halfwords (TinyUSB buf_ctrl is 16-bit):
+     * compose via the 32-bit USB model, mirroring ARM mem_read16. */
+    if (usb_match(addr)) {
+        uint32_t w = usb_read32(addr & ~3u);
+        return (uint16_t)((w >> ((addr & 2) * 8)) & 0xFFFF);
+    }
     return mem_read16(rv_translate_shared_addr(addr));
 }
 
 void rv_mem_write16(rv_membus_state_t *bus, uint32_t addr, uint16_t val) {
+    if (rv_ac_blocked(bus, addr)) return;
     if (addr >= RP2350_SRAM_BASE && addr < RP2350_SRAM_END) {
         memcpy(&bus->sram[addr - RP2350_SRAM_BASE], &val, 2);
         return;
@@ -608,6 +818,18 @@ void rv_mem_write16(rv_membus_state_t *bus, uint32_t addr, uint16_t val) {
         rv_mem_write32(bus, base, w);
         return;
     }
+    /* USB halfword write: RMW compose via usb_read32/usb_write32,
+     * mirroring ARM mem_write16 (W1C regs keep ARM-path semantics:
+     * usb_write32 clears sie/buff status by the composed value). */
+    if (usb_match(addr)) {
+        uint32_t base = addr & ~3u;
+        uint32_t shift = (addr & 2) * 8;
+        uint32_t w = usb_read32(base);
+        w = (w & ~(0xFFFFu << shift)) | ((uint32_t)val << shift);
+        usb_write32(base, w);
+        rv_usb_irq_bridge(bus);
+        return;
+    }
     mem_write16(rv_translate_shared_addr(addr), val);
 }
 
@@ -616,6 +838,7 @@ void rv_mem_write16(rv_membus_state_t *bus, uint32_t addr, uint16_t val) {
  * ======================================================================== */
 
 uint8_t rv_mem_read8(rv_membus_state_t *bus, uint32_t addr) {
+    if (rv_ac_blocked(bus, addr)) return 0;
     if (addr >= RP2350_SRAM_BASE && addr < RP2350_SRAM_END)
         return bus->sram[addr - RP2350_SRAM_BASE];
     if (addr >= RP2350_SRAM_ALIAS_BASE && addr < RP2350_SRAM_ALIAS_BASE + RV_SRAM_SIZE)
@@ -636,10 +859,15 @@ uint8_t rv_mem_read8(rv_membus_state_t *bus, uint32_t addr) {
         uint32_t w = rv_mem_read32(bus, addr & ~3u);
         return (uint8_t)((w >> ((addr & 3) * 8)) & 0xFF);
     }
+    if (usb_match(addr)) {
+        uint32_t w = usb_read32(addr & ~3u);
+        return (uint8_t)((w >> ((addr & 3) * 8)) & 0xFF);
+    }
     return mem_read8(rv_translate_shared_addr(addr));
 }
 
 void rv_mem_write8(rv_membus_state_t *bus, uint32_t addr, uint8_t val) {
+    if (rv_ac_blocked(bus, addr)) return;
     if (addr >= RP2350_SRAM_BASE && addr < RP2350_SRAM_END) {
         bus->sram[addr - RP2350_SRAM_BASE] = val;
         return;
@@ -663,6 +891,15 @@ void rv_mem_write8(rv_membus_state_t *bus, uint32_t addr, uint8_t val) {
         uint32_t w = rv_mem_read32(bus, base);
         w = (w & ~(0xFFu << shift)) | ((uint32_t)val << shift);
         rv_mem_write32(bus, base, w);
+        return;
+    }
+    if (usb_match(addr)) {
+        uint32_t base = addr & ~3u;
+        uint32_t shift = (addr & 3) * 8;
+        uint32_t w = usb_read32(base);
+        w = (w & ~(0xFFu << shift)) | ((uint32_t)val << shift);
+        usb_write32(base, w);
+        rv_usb_irq_bridge(bus);
         return;
     }
     mem_write8(rv_translate_shared_addr(addr), val);

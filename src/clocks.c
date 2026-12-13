@@ -1,5 +1,6 @@
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 #include "clocks.h"
 #include "emulator.h"
 
@@ -162,10 +163,15 @@ static uint32_t clocks_domain_read(uint32_t addr) {
         case 0x90: /* FC0_INTERVAL */
         case 0x94: /* FC0_SRC */
             return 0;
-        case 0x98: /* FC0_STATUS */
-            return (1u << 4); /* DONE=1 */
-        case 0x9C: { /* FC0_RESULT */
-            /*
+        case 0x98: /* FC0_STATUS (RP2040); FC0_DELAY on RP2350 */
+            return membus_rp2350_mode ? 0 : (1u << 4); /* DONE=1 */
+        case 0xA4: /* FC0_STATUS (RP2350) */
+            return membus_rp2350_mode ? (1u << 4) : 0; /* DONE=1 */
+        case 0x9C: /* FC0_RESULT (RP2040); FC0_INTERVAL on RP2350 */
+        case 0xA8: /* FC0_RESULT (RP2350) */
+            if ((offset == 0x9C) == (membus_rp2350_mode != 0))
+                return 0;
+        { /*
              * Compute system frequency from PLL_SYS config:
              * freq_khz = (XOSC_KHZ * FBDIV) / (REFDIV * POSTDIV1 * POSTDIV2)
              * XOSC = 12MHz, REFDIV = CS[5:0], FBDIV = FBDIV_INT,
@@ -336,6 +342,14 @@ static void watchdog_fire(uint32_t reason_bit) {
     clocks_state.wdog_ctrl |= WATCHDOG_CTRL_TRIGGER;
     clocks_state.wdog_reason |= reason_bit;
     watchdog_reboot_pending = 1;
+    /* POWMAN WDSEL coupling (datasheet §3.5): POWMAN only observes
+     * watchdog resets when PSM_WDSEL selects CLOCKS (bit5) or an
+     * earlier stage (bits 0..5); latch HAD_WATCHDOG_* in the active
+     * POWMAN instance per its WDSEL bits. */
+    if (membus_rp2350_mode && (clocks_state.psm_wdsel & 0x3Fu)) {
+        extern void rp2350_powman_note_watchdog_reset(void);
+        rp2350_powman_note_watchdog_reset();
+    }
 }
 
 void watchdog_write(uint32_t addr, uint32_t val, uint32_t alias) {
@@ -400,7 +414,20 @@ void watchdog_tick(uint32_t us) {
      * silicon decrement twice per tick (the SDK doubles LOAD to
      * compensate); RP2350 decrements once. */
     uint64_t dec = (uint64_t)us * (membus_rp2350_mode ? 1u : 2u);
-    if (dec >= clocks_state.wdog_time) {
+    if (clocks_state.wdog_time == 0) {
+        /* Enabled at TIME=0 (reset value): firmware that sets
+         * CTRL.ENABLE before writing TIMELOAD (TinyOS), or loads 0,
+         * must not fire on the first tick. Silicon's down-counter
+         * fires on decrement *to* zero from a non-zero value and
+         * wraps through zero; only a full 24-bit cycle reaches zero
+         * again. */
+        if (dec >= 0x1000000ULL) {
+            watchdog_fire(WATCHDOG_REASON_TIMER);
+        } else {
+            clocks_state.wdog_time =
+                (uint32_t)((0x1000000ULL - dec) & WATCHDOG_CTRL_TIME_MASK);
+        }
+    } else if (dec >= clocks_state.wdog_time) {
         clocks_state.wdog_time = 0;
         watchdog_fire(WATCHDOG_REASON_TIMER);
     } else {
@@ -446,7 +473,12 @@ uint32_t psm_read(uint32_t addr) {
         case PSM_WDSEL_OFFSET:
             return clocks_state.psm_wdsel;
         case PSM_DONE_OFFSET:
-            return (~clocks_state.psm_frce_off) & mask;
+            /* DONE = subsystem out of reset: force-off wins unless
+             * force-on overrides it (reset asserted iff
+             * FRCE_OFF & ~FRCE_ON). With FRCE_ON=0 (the usual case)
+             * this is the previous ~FRCE_OFF readback. */
+            return (clocks_state.psm_frce_on |
+                    ~clocks_state.psm_frce_off) & mask;
         default:
             return 0;
     }
@@ -456,7 +488,12 @@ void psm_write(uint32_t addr, uint32_t val, uint32_t alias) {
     uint32_t offset = addr & 0xFFF;
     uint32_t mask = psm_all_mask();
     uint32_t proc1_mask = psm_proc1_mask();
-    uint32_t prev_proc1 = clocks_state.psm_frce_off & proc1_mask;
+    /* Core1 reset assertion under the DONE truth table
+     * (FRCE_OFF & ~FRCE_ON); drive SIO only on a change so unrelated
+     * PSM writes cannot fight the RESETS-driven reset state. */
+    int prev_core1_reset =
+        ((clocks_state.psm_frce_off & proc1_mask) != 0) &&
+        ((clocks_state.psm_frce_on & proc1_mask) == 0);
 
     switch (offset) {
         case PSM_FRCE_ON_OFFSET:
@@ -466,9 +503,6 @@ void psm_write(uint32_t addr, uint32_t val, uint32_t alias) {
         case PSM_FRCE_OFF_OFFSET:
             clocks_state.psm_frce_off = apply_alias_write(
                 clocks_state.psm_frce_off, val, alias) & mask;
-            if ((clocks_state.psm_frce_off & proc1_mask) != prev_proc1) {
-                sio_set_core1_reset((clocks_state.psm_frce_off & proc1_mask) != 0);
-            }
             break;
         case PSM_WDSEL_OFFSET:
             clocks_state.psm_wdsel = apply_alias_write(
@@ -476,6 +510,14 @@ void psm_write(uint32_t addr, uint32_t val, uint32_t alias) {
             break;
         default:
             break;
+    }
+
+    if (offset == PSM_FRCE_ON_OFFSET || offset == PSM_FRCE_OFF_OFFSET) {
+        int core1_reset =
+            ((clocks_state.psm_frce_off & proc1_mask) != 0) &&
+            ((clocks_state.psm_frce_on & proc1_mask) == 0);
+        if (core1_reset != prev_core1_reset)
+            sio_set_core1_reset(core1_reset);
     }
 }
 

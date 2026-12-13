@@ -20,6 +20,7 @@
 #include "nvic.h"
 #include "thumb32.h"
 #include "devtools.h"
+#include "gpio.h"
 
 /* External globals from cpu.c */
 extern int pc_updated;
@@ -530,44 +531,66 @@ static int t32_misc(uint32_t pc, uint16_t upper, uint16_t lower) {
      *   QASX FAA1/F012 QSAX FAE1/F012 UQADD16 FA91/F052
      *   SHADD16 FA91/F022 SHADD8 FA81/F022 SHSUB16 FAD1/F022 SHSUB8 FAC1/F022
      * Q variants saturate + set Q flag (xPSR bit 27); SH/UH halve.
-     * low3 = lower[7:5]: 010=16-bit, 001=8-bit, 100=ASX/SAX class. */
-    if ((upper & 0xFF80) == 0xFA80 && (lower & 0xF0F0) == 0xF010) {
-        int opA = (upper >> 4) & 0xF;  /* 8/9=ADD class, C/D=SUB class, A=ASX, E=SAX */
-        int opB = (upper >> 8) & 0xF;  /* 1/8/C=8-bit, 9/D/A/E=16-bit class */
+     * lower[7:4] selects the flavour: 1=Q 2=SH 5=UQ 6=UH (SEL uses 8).
+     * The old mask required lower[7:4]==1, so every UQ/SH/UH form
+     * (TinyOS uses UQSUB16) fell through to the BL decode and faulted. */
+    int p_op = (lower >> 4) & 0xF;
+    if ((upper & 0xFF80) == 0xFA80 && (lower & 0xF000) == 0xF000 &&
+        (p_op == 1 || p_op == 2 || p_op == 5 || p_op == 6)) {
+        int opA = (upper >> 4) & 0xF;  /* 8=ADD8 9=ADD16 A=ASX C=SUB8 D=SUB16 E=SAX */
         int Rn = upper & 0xF;
         int Rd = (lower >> 8) & 0xF;
         int Rm = lower & 0xF;
-        int low3 = (lower >> 5) & 7;
         uint32_t a = cpu.r[Rn], b = cpu.r[Rm];
         uint32_t res = 0;
         int q = 0;
-        int is_u = (opA == 0x9 && opB == 0x9); /* UQADD16 (FA91/F052) */
-        int is_h = (low3 == 0x1);             /* halving (SHxxx low3=001) */
-        int is_q = !is_h;                     /* Q flag only for saturating */
+        int is_u = (p_op == 5 || p_op == 6);
+        int is_h = (p_op == 2 || p_op == 6);
+        int is_q = (p_op == 1 || p_op == 5); /* Q flag only for saturating */
         int is_sub = (opA == 0xC || opA == 0xD || opA == 0xE);
         int is_ex = (opA == 0xA || opA == 0xE);
         int lanes, bits;
-        if (is_ex || low3 == 0x0 || low3 == 0x2 || opB == 0x9 || opB == 0xD) {
-            lanes = 2; bits = 16; /* 16-bit ops + QASX/QSAX */
+        if (is_ex || !(opA == 0x8 || opA == 0xC)) {
+            lanes = 2; bits = 16; /* 16-bit ops + ASX/SAX */
         } else {
             lanes = 4; bits = 8;  /* 8-bit ops */
         }
         if (is_ex) {
-            int16_t a0 = (int16_t)(a & 0xFFFF), a1 = (int16_t)(a >> 16);
-            int16_t b0 = (int16_t)(b & 0xFFFF), b1 = (int16_t)(b >> 16);
             int32_t s0, s1;
-            if (opA == 0xA) { s0 = (int32_t)a0 - b1; s1 = (int32_t)a1 + b0; }
-            else { s0 = (int32_t)a0 + b1; s1 = (int32_t)a1 - b0; }
-            if (s0 < -32768) { s0 = -32768; q = 1; } else if (s0 > 32767) { s0 = 32767; q = 1; }
-            if (s1 < -32768) { s1 = -32768; q = 1; } else if (s1 > 32767) { s1 = 32767; q = 1; }
+            if (is_u) {
+                uint32_t a0 = a & 0xFFFF, a1 = (a >> 16) & 0xFFFF;
+                uint32_t b0 = b & 0xFFFF, b1 = (b >> 16) & 0xFFFF;
+                if (opA == 0xA) { s0 = (int32_t)a0 - (int32_t)b1; s1 = (int32_t)a1 + (int32_t)b0; }
+                else { s0 = (int32_t)a0 + (int32_t)b1; s1 = (int32_t)a1 - (int32_t)b0; }
+                if (is_h) { s0 >>= 1; s1 >>= 1; }
+                else {
+                    if (s0 < 0) { s0 = 0; q = 1; } else if (s0 > 0xFFFF) { s0 = 0xFFFF; q = 1; }
+                    if (s1 < 0) { s1 = 0; q = 1; } else if (s1 > 0xFFFF) { s1 = 0xFFFF; q = 1; }
+                }
+            } else {
+                int16_t a0 = (int16_t)(a & 0xFFFF), a1 = (int16_t)(a >> 16);
+                int16_t b0 = (int16_t)(b & 0xFFFF), b1 = (int16_t)(b >> 16);
+                if (opA == 0xA) { s0 = (int32_t)a0 - b1; s1 = (int32_t)a1 + b0; }
+                else { s0 = (int32_t)a0 + b1; s1 = (int32_t)a1 - b0; }
+                if (s0 < -32768) { s0 = -32768; q = 1; } else if (s0 > 32767) { s0 = 32767; q = 1; }
+                if (s1 < -32768) { s1 = -32768; q = 1; } else if (s1 > 32767) { s1 = 32767; q = 1; }
+            }
             res = ((uint32_t)(s0 & 0xFFFF)) | (((uint32_t)(s1 & 0xFFFF)) << 16);
         } else for (int l = 0; l < lanes; l++) {
             if (is_u) {
-                uint32_t av = (a >> (l*16)) & 0xFFFF, bv = (b >> (l*16)) & 0xFFFF;
-                uint32_t s = is_sub ? av - bv : av + bv;
-                if (!is_sub && s > 0xFFFF) { s = 0xFFFF; q = 1; }
-                if (is_sub && av < bv) { s = 0; q = 1; }
-                res |= (s & 0xFFFF) << (l*16);
+                uint32_t m = (bits == 16) ? 0xFFFFu : 0xFFu;
+                uint32_t av = (a >> (l * bits)) & m, bv = (b >> (l * bits)) & m;
+                if (is_h) {
+                    int32_t s = is_sub ? (int32_t)av - (int32_t)bv
+                                       : (int32_t)av + (int32_t)bv;
+                    s >>= 1;
+                    res |= ((uint32_t)s & m) << (l * bits);
+                } else {
+                    uint32_t s = is_sub ? av - bv : av + bv;
+                    if (!is_sub && s > m) { s = m; q = 1; }
+                    if (is_sub && av < bv) { s = 0; q = 1; }
+                    res |= (s & m) << (l * bits);
+                }
             } else {
                 int32_t av = (bits == 16) ? (int32_t)(int16_t)(a >> (l*16))
                                           : (int32_t)(int8_t)(a >> (l*8));
@@ -1456,11 +1479,12 @@ static uint32_t vfp_expand_imm(uint8_t imm8) {
  * FPSCR model: NZCV (31:28), QC (27, MVE), DN (25), FZ (24), RMode
  * (23:22: 00 RN-even, 01 RP, 10 RM, 11 RZ) and the cumulative exception
  * flags IDC (9), IXC (4), UFC (3), OFC (2), DZC (1), IOC (0).
- * Arithmetic is computed in host double (exact for F32 +,-,* and FMA
- * products; div/sqrt/FMA-sum have a negligible double-rounding edge)
- * and rounded to F32 per RMode. VMSR-writable bits are exactly the
- * modeled ones. F64 rounding-mode adjustment is not done (host RN);
- * F64 flags cover invalid/div0/overflow/flush cases.
+ * F32 add/sub/mul/div/sqrt/FMA are computed EXACTLY with integers
+ * (soft-float block below) and rounded once per RMode — no
+ * double-rounding edge in any mode. F64 directed rounding uses the
+ * long-double residual natively and the software residual-sign path
+ * on every platform. VMSR-writable bits are exactly
+ * the modeled ones. F64 flags cover invalid/div0/overflow/flush.
  * ======================================================================== */
 #define VFP_EXC_IOC (1u << 0)
 #define VFP_EXC_DZC (1u << 1)
@@ -1555,12 +1579,10 @@ static float vfp_finish32(double d, uint32_t nan_bits, int div0) {
 }
 /* F64 result: NaN propagation + FZ flush (+ OFC when finite inputs
  * overflowed; caller clears src_finite for div-by-zero lanes).
- * Rounding modes: the F64 ops are computed in host double (RN).
- * When an exact residual is available (long double wider than
- * double — native x86_64/aarch64), directed modes adjust by one
- * ulp via nextafter toward the exact value; where long double ==
- * double (WASM), directed adjustment is a no-op (RN preserved,
- * documented limitation). Inexact directed roundings set IXC. */
+ * Rounding modes: ops compute the host double RN result, then a
+ * residual adjustment (vfp_finish64_rm_sw) applies directed modes
+ * from an exact residual sign on every platform.
+ * Inexact directed roundings set IXC. */
 static double vfp_finish64(double d, uint64_t nan_bits, int div0, int src_finite) {
     if (isnan(d)) {
         if (nan_bits) { if (vfp_snan64(nan_bits & ~0x0008000000000000ULL)) vfp_exc(VFP_EXC_IOC); }
@@ -1577,32 +1599,392 @@ static double vfp_finish64(double d, uint64_t nan_bits, int div0, int src_finite
     return d;
 }
 
-/* Directed-rounding adjustment for F64 ops whose exact result is
- * supplied as long double (native only; no-op when long double is
- * no wider than double, e.g. WASM). `exact` is the true result;
- * `rn` is the host double RN result. Returns adjusted double and
- * sets IXC when inexact under a directed mode. */
-static double vfp_finish64_rm(double rn, long double exact) {
-#if defined(__SIZEOF_LONG_DOUBLE__) && (__SIZEOF_LONG_DOUBLE__ > 8)
-    if (!isfinite((double)exact) || isnan((double)exact)) return rn;
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wpedantic" /* __int128 soft-float below */
+/* ========================================================================
+ * Exact F32 arithmetic (integer soft-float) + F64 directed-rounding
+ * residuals. WHY: rounding a binary64 (or binary80) intermediate to
+ * binary32 per RMode double-rounds. For RN the Figueroa bound
+ * (intermediate >= 2p+2) makes it innocuous, but for the DIRECTED
+ * modes the intermediate RN rounding silently discards a tiny
+ * residual that must flip the result by 1 ulp — verified
+ * counterexamples (exact oracle): F32 add RP, a=0x167cc2e5
+ * b=0xde773bff: exact a+b > b, but binary64 a+b == b exactly, so the
+ * old path returned b instead of the next float toward +inf. FMA
+ * directed modes fail the same way in both binary64 and binary80.
+ * So every finite F32 add/sub/mul/div/sqrt/FMA below is computed
+ * EXACTLY with integers and rounded once. Platform-independent:
+ * native and WASM (where long double == double) agree bit-for-bit.
+ * Non-finite operand lanes keep the legacy double path (correct
+ * Inf/NaN classification and flags).
+ * ======================================================================== */
+static int vfp_bitlen128(unsigned __int128 v) {
+    int n = 0;
+    if (!v) return 0;
+    if (v >> 64) { n += 64; v >>= 64; }
+    if (v >> 32) { n += 32; v >>= 32; }
+    if (v >> 16) { n += 16; v >>= 16; }
+    if (v >> 8)  { n += 8;  v >>= 8; }
+    if (v >> 4)  { n += 4;  v >>= 4; }
+    if (v >> 2)  { n += 2;  v >>= 2; }
+    if (v >> 1)  { n += 1; }
+    return n + 1;
+}
+
+/* Compare D*2^Xd (+ mag_sticky*eps, 0<eps<2^Xd; invariant: eps is
+ * below half a grid ulp whenever D==0, true at every call site below)
+ * against 2^h. Returns -1,0,1. */
+static int vfp_cmp_dropped_half(unsigned __int128 D, int Xd, int mag_sticky, int h) {
+    if (D == 0) return mag_sticky == 0 ? 0 : -1;
+    int c = Xd + vfp_bitlen128(D) - 1; /* exponent of the top bit */
+    if (c > h) return 1;
+    if (c < h) return -1;
+    /* c == h: D*2^Xd >= 2^h, with equality iff D is a power of two */
+    if ((D & (D - 1)) != 0) return 1; /* >= 2^h + 2^Xd > 2^h + eps */
+    return mag_sticky > 0 ? 1 : mag_sticky < 0 ? -1 : 0;
+}
+
+/* vfp_round_mag32: round the magnitude N*2^X (+ mag_sticky*eps,
+ * mag_sticky in {-1,0,1}) to binary32 per FPSCR RMode, applying FZ
+ * flush and setting IXC/UFC/OFC. sign: 0 positive, 1 negative.
+ * exact_nonzero: the exact result is nonzero (for UFC). */
+static uint32_t vfp_round_mag32(int sign, unsigned __int128 N, int X,
+                                int mag_sticky, int exact_nonzero) {
+    int mode = vfp_rmode();
+    uint32_t sbit = sign ? 0x80000000u : 0;
+    if (N == 0 && mag_sticky == 0) return sbit; /* exact zero (sign from caller) */
+    int bl = vfp_bitlen128(N);
+    int te = X + bl - 1; /* value in [2^te, 2^(te+1)) before sticky */
+    int subnormal = te < -126;
+    int u; /* grid ulp exponent */
+    int sr; /* N >> sr gives the truncated grid significand T */
+    if (!subnormal) {
+        if (bl < 24) { N <<= (24 - bl); X -= (24 - bl); bl = 24; } /* sticky==0 here by construction */
+        sr = bl - 24;
+        u = te - 23;
+    } else {
+        u = -149;
+        sr = u - X; /* any sign: value may span many subnormal ulps */
+    }
+    unsigned __int128 T, D;
+    int Xd = X; /* dropped bits sit at exponent X (value = T*2^u + D*2^X) */
+    if (sr >= 128) { T = 0; D = N; }
+    else if (sr > 0) { T = N >> sr; D = N & ((((unsigned __int128)1 << sr) - 1)); }
+    else if (sr < 0) { T = N << (-sr); D = 0; } /* sr<0 only when te<-126: T stays < 2^23 */
+    else { T = N; D = 0; }
+    int inexact = (D != 0) || (mag_sticky != 0);
+    /* Rebase to the magnitude FLOOR grid point T (value >= T*2^u):
+     * with mag_sticky<0 and D==0 the true value is T*2^u - eps, so
+     * the floor is T-1 and the excess over it is (2^u - eps) > half
+     * (eps < half ulp at every call site). Afterwards rel >= 0. */
+    int rel, cmp_half;
+    if (mag_sticky < 0 && D == 0) {
+        T -= 1;
+        rel = 1;
+        cmp_half = 1;
+    } else {
+        rel = (D != 0) ? 1 : mag_sticky;
+        cmp_half = vfp_cmp_dropped_half(D, Xd, mag_sticky, u - 1);
+    }
+    int inc = 0;
+    switch (mode) {
+    case 0: inc = (cmp_half > 0) || (cmp_half == 0 && D != 0 && (T & 1)); break; /* RN even (D!=0: true tie, not exact) */
+    case 1: inc = !sign && rel > 0; break;                               /* RP */
+    case 2: inc = sign && rel > 0; break;                                /* RM */
+    default: break;                                                      /* RZ: floor */
+    }
+    if (inc) {
+        T += 1;
+        if (!subnormal && (T >> 24)) { T >>= 1; te++; }
+    }
+    /* overflow: exponent above 127 after rounding */
+    if (!subnormal && te > 127) {
+        vfp_exc(VFP_EXC_OFC | VFP_EXC_IXC);
+        int to_inf;
+        switch (mode) {
+        case 1: to_inf = !sign; break;
+        case 2: to_inf = sign != 0; break;
+        case 3: to_inf = 0; break;
+        default: to_inf = 1; break;
+        }
+        return sbit | (to_inf ? 0x7F800000u : 0x7F7FFFFFu);
+    }
+    uint32_t rb;
+    if (!subnormal && T >= (1u << 23)) {
+        rb = sbit | ((uint32_t)(te + 127) << 23) | (uint32_t)(T & 0x7FFFFFu);
+    } else {
+        rb = sbit | (uint32_t)T; /* subnormal (T < 2^23) */
+    }
+    if (inexact) {
+        vfp_exc(VFP_EXC_IXC);
+        if (exact_nonzero && ((rb & 0x7FFFFFFFu) < 0x00800000u)) vfp_exc(VFP_EXC_UFC);
+    }
+    if (vfp_fz() && vfp_denorm32(rb)) {
+        vfp_exc(VFP_EXC_UFC | VFP_EXC_IXC);
+        rb = sbit;
+    }
+    return rb;
+}
+
+/* Decompose a finite binary32 (already FZ/DN-ingressed) into
+ * sign, 24-bit normalized mantissa m, exponent e: value = m * 2^e. */
+static void vfp_dec32(uint32_t bits, int *sign, uint32_t *m, int *e) {
+    uint32_t exp = (bits >> 23) & 0xFFu;
+    uint32_t frac = bits & 0x7FFFFFu;
+    *sign = (int)(bits >> 31);
+    if (exp == 0) {
+        if (frac == 0) { *m = 0; *e = -149; return; }
+        uint32_t mm = frac; int ee = -149;
+        while (!(mm & 0x800000u)) { mm <<= 1; ee--; }
+        *m = mm; *e = ee;
+    } else {
+        *m = 0x800000u | frac; *e = (int)exp - 150;
+    }
+}
+
+/* Exact signed sum of two rationals si*Ni*2^Xi, rounded once to F32.
+ * Window path (aligned span > 127 bits): dominant term exact, other
+ * term contributes only mag_sticky — sound because with a >127-bit
+ * span the terms cannot cancel to anywhere near the rounding grid
+ * (the dominant term is >= 2^104 times the other). */
+static uint32_t vfp_f32_add_rat(int s1, unsigned __int128 N1, int X1,
+                                int s2, unsigned __int128 N2, int X2) {
+    if (N1 == 0 && N2 == 0) {
+        int s = (s1 == s2) ? s1 : (vfp_rmode() == 2 ? 1 : 0);
+        return s ? 0x80000000u : 0;
+    }
+    if (N1 == 0) return vfp_round_mag32(s2, N2, X2, 0, 1);
+    if (N2 == 0) return vfp_round_mag32(s1, N1, X1, 0, 1);
+    int b1 = vfp_bitlen128(N1), b2 = vfp_bitlen128(N2);
+    int top = (X1 + b1 > X2 + b2) ? X1 + b1 : X2 + b2;
+    int bot = X1 < X2 ? X1 : X2;
+    if (top - bot <= 127) {
+        unsigned __int128 M1 = N1 << (X1 - bot);
+        unsigned __int128 M2 = N2 << (X2 - bot);
+        if (s1 == s2) return vfp_round_mag32(s1, M1 + M2, bot, 0, 1);
+        if (M1 == M2) return vfp_rmode() == 2 ? 0x80000000u : 0;
+        if (M1 > M2) return vfp_round_mag32(s1, M1 - M2, bot, 0, 1);
+        return vfp_round_mag32(s2, M2 - M1, bot, 0, 1);
+    }
+    /* dominant-term window */
+    int c1 = X1 + b1, c2 = X2 + b2;
+    if (c1 >= c2) return vfp_round_mag32(s1, N1, X1, s2 == s1 ? 1 : -1, 1);
+    return vfp_round_mag32(s2, N2, X2, s1 == s2 ? 1 : -1, 1);
+}
+
+static uint32_t vfp_f32_add_int(float a, float b, int negate_b) {
+    int sa, sb; uint32_t ma, mb; int ea, eb;
+    vfp_dec32(vfp_flt_bits(a), &sa, &ma, &ea);
+    vfp_dec32(vfp_flt_bits(b), &sb, &mb, &eb);
+    if (negate_b) sb ^= 1;
+    return vfp_f32_add_rat(sa, ma, ea, sb, mb, eb);
+}
+
+static uint32_t vfp_f32_mul_int(float a, float b) {
+    int sa, sb; uint32_t ma, mb; int ea, eb;
+    vfp_dec32(vfp_flt_bits(a), &sa, &ma, &ea);
+    vfp_dec32(vfp_flt_bits(b), &sb, &mb, &eb);
+    if (ma == 0 || mb == 0) return (sa ^ sb) ? 0x80000000u : 0;
+    return vfp_round_mag32(sa ^ sb, (unsigned __int128)ma * mb, ea + eb, 0, 1);
+}
+
+/* Fused: acc + (na? -a : a) * b with signs pre-applied by caller:
+ * prod = sp*Ma*Mb*2^(ea+eb), acc = sc*Mc*2^ec (all decomposed). */
+static uint32_t vfp_f32_fma_int(int sp, uint32_t ma, int ea,
+                                uint32_t mb, int eb,
+                                int sc, uint32_t mc, int ec) {
+    unsigned __int128 P = (ma && mb) ? (unsigned __int128)ma * mb : 0;
+    return vfp_f32_add_rat(sp, P, ea + eb, sc, mc, ec);
+}
+
+static uint32_t vfp_f32_div_int(float a, float b) {
+    int sa, sb; uint32_t ma, mb; int ea, eb;
+    vfp_dec32(vfp_flt_bits(a), &sa, &ma, &ea);
+    vfp_dec32(vfp_flt_bits(b), &sb, &mb, &eb);
+    if (ma == 0) return (sa ^ sb) ? 0x80000000u : 0;
+    /* Q = floor(ma * 2^S / mb), S = 110. ma,mb are both 24-bit, so
+     * ma/mb is 0 or 1; the fractional part is built bit-by-bit. */
+    const int S = 110;
+    uint32_t q0 = (ma >= mb) ? 1u : 0u;
+    uint64_t rem = q0 ? (uint64_t)(ma - mb) : ma;
+    unsigned __int128 F = 0;
+    for (int i = 0; i < S; i++) {
+        F <<= 1;
+        rem <<= 1;
+        if (rem >= mb) { rem -= mb; F |= 1; }
+    }
+    unsigned __int128 Q = ((unsigned __int128)q0 << S) | F;
+    return vfp_round_mag32(sa ^ sb, Q, (ea - eb) - S, rem ? 1 : 0, 1);
+}
+
+static unsigned __int128 vfp_isqrt128(unsigned __int128 x) {
+    unsigned __int128 r = 0;
+    unsigned __int128 bit = (unsigned __int128)1 << 126;
+    while (bit > x) bit >>= 2;
+    while (bit) {
+        if (x >= r + bit) { x -= r + bit; r = (r >> 1) + bit; }
+        else r >>= 1;
+        bit >>= 2;
+    }
+    return r;
+}
+
+static uint32_t vfp_f32_sqrt_int(float a) {
+    int sa; uint32_t ma; int ea;
+    vfp_dec32(vfp_flt_bits(a), &sa, &ma, &ea);
+    if (ma == 0) return sa ? 0x80000000u : 0;
+    uint32_t M = ma; int U = ea;
+    if (U & 1) { M <<= 1; U -= 1; }
+    const int K = 50;
+    unsigned __int128 x = (unsigned __int128)M << (2 * K);
+    unsigned __int128 r = vfp_isqrt128(x);
+    int sticky = (r * r != x) ? 1 : 0;
+    return vfp_round_mag32(0, r, (U / 2) - K, sticky, 1);
+}
+
+/* ========================================================================
+ * F64 software directed rounding (residual-sign based). Used where
+ * on every platform (WASM included). Residual = sign(exact - rn):
+ * add/sub via Knuth two-sum error term (exact), mul/div/sqrt/FMA via
+ * exact integer rational compares (no wider float type needed).
+ * ======================================================================== */
+/* NOTE: the software residual path is used on every platform. The
+ * previous native long-double residual loses inexact directed
+ * roundings whenever the operand exponent gap exceeds the 64-bit
+ * long-double mantissa (e.g. 1ulp-diff at 2^788 vs 2^600), so it was
+ * not exact either; the integer/two-sum residuals below are. */
+
+static void vfp_dec64(double d, int *sign, uint64_t *m, int *E) {
+    uint64_t b = vfp_dbl_bits(d);
+    uint32_t exp = (uint32_t)((b >> 52) & 0x7FFu);
+    uint64_t frac = b & 0x000FFFFFFFFFFFFFULL;
+    *sign = (int)(b >> 63);
+    if (exp == 0) { *m = frac; *E = -1074; }
+    else { *m = frac | 0x0010000000000000ULL; *E = (int)exp - 1075; }
+}
+
+/* sign(m1*2^e1 - m2*2^e2) for unsigned 128-bit mantissas. */
+static int vfp_rat128_cmp(unsigned __int128 m1, int e1, unsigned __int128 m2, int e2) {
+    if (m1 == 0) return m2 == 0 ? 0 : -1;
+    if (m2 == 0) return 1;
+    int c1 = e1 + vfp_bitlen128(m1), c2 = e2 + vfp_bitlen128(m2);
+    if (c1 != c2) return c1 > c2 ? 1 : -1;
+    if (e1 < e2) { m2 <<= (e2 - e1); }
+    else if (e2 < e1) { m1 <<= (e1 - e2); }
+    if (m1 == m2) return 0;
+    return m1 > m2 ? 1 : -1;
+}
+
+/* sign(s1*m1*2^e1 - s2*m2*2^e2), mantissas unsigned 128-bit. */
+static int vfp_rat128_scmp(int s1, unsigned __int128 m1, int e1,
+                           int s2, unsigned __int128 m2, int e2) {
+    if (m1 == 0 && m2 == 0) return 0;
+    if (s1 != s2) return s1 ? -1 : 1;
+    int c = vfp_rat128_cmp(m1, e1, m2, e2);
+    return s1 ? -c : c;
+}
+
+static double vfp_two_sum(double a, double b, double *s) {
+    double ss = a + b;
+    double bb = ss - a;
+    double err = (a - (ss - bb)) + (b - bb);
+    *s = ss;
+    return err;
+}
+
+static int vfp_f64_add_resid(double a, double b) {
+    double s; double err = vfp_two_sum(a, b, &s);
+    (void)s;
+    return (err > 0) - (err < 0);
+}
+
+static int vfp_f64_mul_resid(double a, double b, double p) {
+    int sa, sb, sp; uint64_t ma, mb, mp; int ea, eb, ep;
+    vfp_dec64(a, &sa, &ma, &ea); vfp_dec64(b, &sb, &mb, &eb); vfp_dec64(p, &sp, &mp, &ep);
+    return vfp_rat128_scmp(sa ^ sb, (unsigned __int128)ma * mb, ea + eb, sp, mp, ep);
+}
+
+static int vfp_f64_div_resid(double a, double b, double q) {
+    int sa, sb, sq; uint64_t ma, mb, mq; int ea, eb, eq;
+    vfp_dec64(a, &sa, &ma, &ea); vfp_dec64(b, &sb, &mb, &eb); vfp_dec64(q, &sq, &mq, &eq);
+    /* sign(exact - q) = sign(a - q*b) * sign(b), since a - q*b = b*(exact-q) */
+    int c = vfp_rat128_scmp(sa, ma, ea, sq ^ sb, (unsigned __int128)mq * mb, eq + eb);
+    return sb ? -c : c;
+}
+
+static int vfp_f64_sqrt_resid(double x, double qq) {
+    int sx, sq; uint64_t mx, mq; int ex, eq;
+    vfp_dec64(x, &sx, &mx, &ex); vfp_dec64(qq, &sq, &mq, &eq);
+    /* sign(x - qq*qq); qq >= 0 for a real sqrt result */
+    return vfp_rat128_scmp(sx, mx, ex, 0, (unsigned __int128)mq * mq, 2 * eq);
+}
+
+static int vfp_f64_fma_resid(double a, double b, double c, double rn) {
+    int sa, sb, sc; uint64_t ma, mb, mc; int ea, eb, ec;
+    vfp_dec64(a, &sa, &ma, &ea); vfp_dec64(b, &sb, &mb, &eb); vfp_dec64(c, &sc, &mc, &ec);
+    unsigned __int128 mp = (unsigned __int128)ma * mb;
+    int ep = ea + eb, sp = sa ^ sb;
+    /* rn - c = w + e3 exactly (two-sum), so resid = a*b - w - e3 */
+    double w; double e3 = vfp_two_sum(rn, -c, &w);
+    int sw, se; uint64_t mw, me; int ew, ee;
+    vfp_dec64(w, &sw, &mw, &ew); vfp_dec64(e3, &se, &me, &ee);
+    int cp = ep + vfp_bitlen128(mp), cw = ew + (mw ? vfp_bitlen128(mw) : 0);
+    if (mw && (cp > cw + 1 || cw > cp + 1)) {
+        /* dominance: |P - w| >= max(|P|,|w|)/2 > |e3| (e3 <= ulp(w)/2) */
+        return vfp_rat128_scmp(sp, mp, ep, sw, mw, ew);
+    }
+    if (!mw) {
+        /* resid = P - e3 */
+        return vfp_rat128_scmp(sp, mp, ep, se, me, ee);
+    }
+    /* exact D = P - w in 128 bits (classes within 1 -> aligned span
+     * <= 107 bits), then sign(D - e3) by rational compare */
+    int emin = ep < ew ? ep : ew;
+    unsigned __int128 A = mp << (ep - emin);
+    unsigned __int128 B = (unsigned __int128)mw << (ew - emin);
+    int sD; unsigned __int128 mD;
+    if (sp == sw) {
+        if (A == B) { sD = 0; mD = 0; }
+        else if (A > B) { sD = sp; mD = A - B; }
+        else { sD = sp ^ 1; mD = B - A; }
+    } else {
+        sD = sp; mD = A + B;
+    }
+    if (mD == 0) return se ? -se : 0;
+    return vfp_rat128_scmp(sD, mD, emin, se, me, ee);
+}
+
+/* Directed adjustment from residual sign (software path).
+ * finite_src: all operands finite (distinguishes overflow-to-Inf
+ * from Inf-operand lanes when rn is infinite). */
+static double vfp_finish64_rm_sw(double rn, int resid, int finite_src) {
+    if (isinf(rn)) {
+        if (!finite_src) return rn;
+        int mode = vfp_rmode();
+        int neg = rn < 0;
+        int to_inf = (mode == 0) || (mode == 1 && !neg) || (mode == 2 && neg);
+        if (!to_inf) {
+            vfp_exc(VFP_EXC_OFC | VFP_EXC_IXC);
+            return vfp_dbl(neg ? 0xFFEFFFFFFFFFFFFFULL : 0x7FEFFFFFFFFFFFFFULL);
+        }
+        return rn;
+    }
+    if (!isfinite(rn) || resid == 0) return rn;
     int mode = vfp_rmode();
     if (mode == 0) return rn;
-    long double d = exact - (long double)rn;
-    if (d == 0.0L) return rn;
     vfp_exc(VFP_EXC_IXC);
     switch (mode) {
-    case 1: return d > 0 ? nextafter(rn, INFINITY) : rn;   /* RP: toward +inf */
-    case 2: return d < 0 ? nextafter(rn, -INFINITY) : rn;  /* RM: toward -inf */
-    case 3:                                                  /* RZ: toward zero */
-        return d > 0 ? (rn >= 0 ? rn : nextafter(rn, INFINITY))
-                     : (rn <= 0 ? rn : nextafter(rn, -INFINITY));
+    case 1: return resid > 0 ? nextafter(rn, INFINITY) : rn;
+    case 2: return resid < 0 ? nextafter(rn, -INFINITY) : rn;
+    case 3:
+        return resid > 0 ? (rn >= 0 ? rn : nextafter(rn, INFINITY))
+                         : (rn <= 0 ? rn : nextafter(rn, -INFINITY));
     default: return rn;
     }
-#else
-    (void)rn; (void)exact;
-    return rn;
-#endif
 }
+
+
+#pragma GCC diagnostic pop
 /* Round to integral double. mode: 0 RN-even, 1 RP, 2 RM, 3 RZ, 4 ties-away. */
 static double vfp_rnd_int(double v, int mode) {
     switch (mode) {
@@ -1756,208 +2138,1057 @@ static uint64_t dcp_mantissa(double d) {
     return man;
 }
 
-/* Execute a DCP instruction. Returns 1 if DCP-shaped (handled or explicit
- * NOP), 0 otherwise (caller falls through to VFP/misc/ldst). Covers the
- * MCRR/MRRC/CDP/MRC shapes; MRC2/MRRC2 handled by t32_dcp2. */
-static int t32_dcp(uint32_t pc, uint16_t upper, uint16_t lower) {
-    (void)pc;
-    /* RP2350 GPIO coprocessor (p0): MCRR p0,#4,Rt,Rt2,c0/c4 (bit-out
-     * put / bit-oe put) and MCR p0,#5/6/7 (xor/set/clr). The SDK's
-     * gpio_put/digitalWrite compile to these (mcrr 0,4,r4,r5,cr0 =
-     * EC45 4040 for pin 17 val 1). Gate is hw2[11:8]==0000 (p0) —
-     * NOT 0100 (that's the DCP p4 shape below, e.g. WXDD opc1=4 NOP,
-     * which used to swallow these so CSn/RSTn never toggled and the
-     * W5500 never saw a frame: M33 eth.begin FAIL while M0+ is green
-     * — RP2040 has no GPIO coprocessor, its gpio_put uses SIO). Route
-     * p0 shapes to gpio_set_pin semantics first. */
-    if ((upper & 0xFFF0) == 0xEC40 && (lower & 0x0F00) == 0x0000) {
-        int Rt = (lower >> 12) & 0xF, Rt2 = upper & 0xF;
-        int opc1 = (lower >> 4) & 0xF, crm = lower & 0xF;
-        if (crm == 0 || crm == 4) {
-            /* MCRR p0,#opc1: opc1=4 bit put, 5 xor2, 6 set2, 7 clr2.
-             * Rt=pin, Rt2=val. c0 = OUT, c4 = OE. */
-            extern void gpio_set_pin(uint8_t pin, uint8_t value);
-            uint32_t pin = cpu.r[Rt], val = cpu.r[Rt2];
-            if (pin < 48) {
-                if (opc1 == 4) {
-                    if (crm == 0) gpio_set_pin((uint8_t)pin, val ? 1 : 0);
-                    /* OE put (c4): only touch OE for pins we model as
-                     * outputs? gpio_set_pin only drives OUT; OE is set
-                     * via gpio_set_dir path — but Arduino pinMode on M33
-                     * ALSO uses MCRR (bit-oe put). Handle OE via dir. */
-                    else {
-                        extern void gpio_set_direction(uint8_t pin, uint8_t out);
-                        gpio_set_direction((uint8_t)pin, val ? 1 : 0);
-                    }
-                    return 1;
-                }
-                if (opc1 >= 5 && opc1 <= 7) {
-                    /* conditional xor/set/clr: (uint64_t)val << pin */
-                    if (val) {
-                        if (crm == 0) {
-                            extern uint32_t gpio_effective_pins(void);
-                            uint32_t cur = (gpio_effective_pins() >> pin) & 1u;
-                            if (opc1 == 5) gpio_set_pin((uint8_t)pin, cur ? 0 : 1);
-                            else gpio_set_pin((uint8_t)pin, opc1 == 6 ? 1 : 0);
-                        } else {
-                            extern void gpio_set_direction(uint8_t pin, uint8_t out);
-                            if (opc1 == 5) {
-                                /* OE xor: read current OE is complex; treat
-                                 * val!=0 as toggle toward output (pinMode
-                                 * OUTPUT always passes val=1). */
-                                gpio_set_direction((uint8_t)pin, 1);
-                            } else gpio_set_direction((uint8_t)pin, opc1 == 6 ? 1 : 0);
-                        }
-                    }
-                    return 1;
-                }
-            }
-            /* pin out of range or unknown opc1: fall through to DCP */
+/* Unpacked xm/ym register image (datasheet SS3.6.2.3): on a
+ * write-unpacked MCRR the top two bits are 01 and the mantissa
+ * follows, i.e. xm = m * 2^62 in Q62 (hidden bit at bit 62,
+ * fraction52 at bits 61:10, low bits zero). RXMS reads xm >> s
+ * (s = MRRC opc1); dmul/div/sqrt canned sequences multiply these
+ * Q62 values in the CPU, so the scale matters for any guest code
+ * that consumes RXMS results itself (FMA tails). Denormal/zero/
+ * inf/nan have no hidden bit here (flags live in xf; DCP flushes
+ * denormal inputs to zero per SS3.6.2.9). */
+static uint64_t dcp_xm_image(double d) {
+    uint64_t u = dcp_as_bits(d);
+    uint64_t exp = (u >> 52) & 0x7FFu;
+    uint64_t man = u & 0xFFFFFFFFFFFFFULL;
+    uint64_t xm = man << 10;
+    if (exp != 0 && exp != 0x7FFu) xm |= 1ULL << 62;
+    return xm;
+}
+
+/* DCP canned sequences flush denormals to zero on input and output
+ * (datasheet SS3.6.2.9). Stored X/Y keep their exact bits (state
+ * save/restore round-trips), so flush at compute time only. */
+static inline double dcp_in(double d) {
+    if (vfp_denorm64(dcp_as_bits(d))) return copysign(0.0, d);
+    return d;
+}
+static inline double dcp_flush_out(double d) {
+    if (!isnan(d) && vfp_denorm64(dcp_as_bits(d))) return copysign(0.0, d);
+    return d;
+}
+/* Terminal-read result bits: FTZ output + first-NaN payload
+ * propagation (quieted), matching the VFP finishers' payload rule
+ * minus the FPSCR flags (the DCP has no cumulative flag register). */
+static uint64_t dcp_finish_bits(double r, double a, double b) {
+    if (isnan(r)) {
+        uint64_t n = 0;
+        if (isnan(a)) n = dcp_as_bits(a) | 0x0008000000000000ULL;
+        else if (isnan(b)) n = dcp_as_bits(b) | 0x0008000000000000ULL;
+        return n ? n : 0x7FF8000000000000ULL;
+    }
+    return dcp_as_bits(dcp_flush_out(r));
+}
+/* xf classification word for RXVD/dclassify: layout assumed
+ * [31]=sign [30]=zero [29]=infinity [28]=NaN (datasheet lists xf
+ * fields in that order; the FMA code's PEFD #0x70000000 zero/inf/nan
+ * test is consistent with sign sitting outside bits 30:28). */
+static uint32_t dcp_xf_word_bits(uint64_t u) {
+    uint32_t exp = (uint32_t)((u >> 52) & 0x7FFu);
+    uint64_t man = u & 0xFFFFFFFFFFFFFULL;
+    uint32_t w = 0;
+    if (u >> 63) w |= 1u << 31;
+    if (exp == 0) w |= 1u << 30;                    /* zero/denormal (FTZ) */
+    else if (exp == 0x7FFu) w |= man ? (1u << 28) : (1u << 29);
+    return w;
+}
+static uint32_t dcp_xf_word(double d) { return dcp_xf_word_bits(dcp_as_bits(d)); }
+
+/* DCP instance selection (RP2350 datasheet SS3.6.2): "The two
+ * coprocessor instances are assigned to the Secure and Non-secure
+ * domains. Coprocessor number 4 always maps to the coprocessor used
+ * for the current processor security state. Coprocessor number 5
+ * always maps to the Non-secure coprocessor instance, but is
+ * accessible only from Secure code." So: CP4 from Secure hits the
+ * Secure instance, CP4 from Non-secure hits the NS instance, CP5
+ * from Secure hits the NS instance, and CP5 from Non-secure faults
+ * NOCP (see dcp_gate_fault). Each instance has its own
+ * operand/scratch state, gated by its own CPACR field. */
+typedef struct {
+    uint64_t *x, *y, *ef;
+    uint8_t *from_int, *rmode;
+    uint64_t *wxms_lo;
+    uint8_t *wxms_seen, *pending_valid;
+    uint64_t *pending;
+} dcp_inst_t;
+
+/* NS DCP instance iff cp==5 (Secure-only alias) or cp==4 executed
+ * from Non-secure state (SS3.6.2, quoted above). The executing world
+ * is tz_core_is_nonsecure() (cpu.is_nonsecure OR ACCESSCTRL
+ * FORCE_CORE_NS on core 1), matching the rest of the TZ model
+ * (SAU/ACCESSCTRL gates, cpacr_vfp_allowed). Outside RP2350 mode
+ * there is no TrustZone world switch and the helper stays clear,
+ * so legacy selection is unchanged. */
+static int dcp_is_ns_instance(int cp) {
+    return cp == 5 || (cp == 4 && membus_rp2350_mode && tz_core_is_nonsecure());
+}
+
+static dcp_inst_t dcp_inst(int cp) {
+    dcp_inst_t d;
+    if (dcp_is_ns_instance(cp)) {
+        d.x = &cpu.dcp_ns_x; d.y = &cpu.dcp_ns_y; d.ef = &cpu.dcp_ns_ef;
+        d.from_int = &cpu.dcp_ns_from_int; d.rmode = &cpu.dcp_ns_rmode;
+        d.wxms_lo = &cpu.dcp_ns_wxms_lo;
+        d.wxms_seen = &cpu.dcp_ns_wxms_seen;
+        d.pending_valid = &cpu.dcp_ns_pending_valid;
+        d.pending = &cpu.dcp_ns_pending;
+    } else {
+        d.x = &cpu.dcp_x; d.y = &cpu.dcp_y; d.ef = &cpu.dcp_ef;
+        d.from_int = &cpu.dcp_from_int; d.rmode = &cpu.dcp_rmode;
+        d.wxms_lo = &cpu.dcp_wxms_lo;
+        d.wxms_seen = &cpu.dcp_wxms_seen;
+        d.pending_valid = &cpu.dcp_pending_valid;
+        d.pending = &cpu.dcp_pending;
+    }
+    return d;
+}
+
+/* PEFD/REFD classification synthesis (datasheet SS3.6.2.3/SS3.6.2.5):
+ * the ef register packs xe/xf (lo word) and ye/yf (hi word) plus
+ * status. Only the xf/yf nibbles at word bits 31:28 are observable
+ * to guest code (fma_softfp tests (xf|yf|yf)&0x70000000 for
+ * zero/inf/NaN; the rest of ef is opaque save/restore state).
+ * Unpacking writes (WXUP/WYUP/WXYU/WXUC/WXIC/WXDC/WXFC) refresh the
+ * corresponding xf/yf nibble from the operand being written;
+ * WEFD direct writes still land verbatim (round-trip preserved),
+ * and WXMD/WYMD leave ef untouched, matching hardware. */
+static void dcp_ef_set_xf(int is_y, uint64_t packed_bits, dcp_inst_t ds) {
+    uint32_t nib = dcp_xf_word_bits(packed_bits) & 0xF0000000u;
+    if (!is_y)
+        *ds.ef = (*ds.ef & 0x0FFFFFFFULL) | (uint64_t)nib;
+    else
+        *ds.ef = (*ds.ef & 0x0FFFFFFFFFFFFFFFULL) | ((uint64_t)nib << 32);
+}
+
+/* Pack a Q124 product-scale tail (mul/FMA WXMO tails) into a double:
+ * value = P * 2^(exp_unb_sum-124), P = hi:lo unsigned magnitude,
+ * sign = sign_x ^ sign_y. RN-even to 53 bits with exact sticky;
+ * overflow -> inf; denormal-range results flush to signed zero
+ * (DCP FTZ, SS3.6.2.9 — fma_softfp's WXMO tails only produce
+ * normal-range results; underflow cases take its manual paths). */
+static uint64_t dcp_pack_q124(uint64_t hi, uint64_t lo, int exp_unb_sum,
+                              int sign) {
+    unsigned __int128 p = ((unsigned __int128)hi << 64) | lo;
+    uint64_t s = (uint64_t)(sign != 0) << 63;
+    if (p == 0) return s;
+    int L = 0;
+    unsigned __int128 t = p;
+    while (t) { L++; t >>= 1; }
+    int e = exp_unb_sum - 124 + (L - 1); /* unbiased exponent */
+    uint64_t kept;
+    if (L <= 53) {
+        kept = (uint64_t)(p << (53 - L));
+    } else {
+        int sh = L - 53;
+        kept = (uint64_t)(p >> sh);
+        uint32_t guard = (uint32_t)((p >> (sh - 1)) & 1);
+        unsigned __int128 rem;
+        if (sh - 1 >= 128) rem = 0;
+        else {
+            unsigned __int128 mask = ((unsigned __int128)1 << (sh - 1)) - 1;
+            rem = p & mask;
+        }
+        if (guard && (rem != 0 || (kept & 1u))) {
+            kept++;
+            if (kept >> 53) { kept >>= 1; e++; }
         }
     }
-    /* MCRR writes: hw1=0xEC40|Rt2, hw2=Rt<<12|0x400|opc1<<4|CRm */
-    if ((upper & 0xFFF0) == 0xEC40 && (lower & 0x0F00) == 0x0400) {
+    if (e > 1023) return s | (0x7FFULL << 52);
+    if (e < -1022) return s; /* FTZ flush of denormal-range result */
+    return s | ((uint64_t)(e + 1023) << 52) | (kept & 0xFFFFFFFFFFFFFULL);
+}
+
+/* CPACR gate for coprocessors 0/4/5/7/10 (datasheet SS3.7.4.8.1):
+ * executing a coprocessor instruction while the field is zero takes
+ * a NOCP UsageFault (escalating to HardFault when USGFAULTENA=0).
+ * Returns 1 when the fault was taken (caller must stop). Inert
+ * outside RP2350 mode. The stacked PC is the next instruction
+ * (thumb32_step pre-advances r15), matching the existing
+ * plain-immediate HardFault path's approximation. */
+/* Raise UsageFault (cfsr_bit in CFSR) or escalate to HardFault.
+ * The stacked PC is the next instruction (thumb32_step pre-advances
+ * r15), matching the existing plain-immediate HardFault path. */
+static int coproc_raise_fault(uint32_t cfsr_bit, int cp, const char *what) {
+    nvic_state_t *ns = &nvic_states[get_active_core()];
+    ns->cfsr |= cfsr_bit;
+    if (cpu.debug_enabled)
+        fprintf(stderr, "[T32] %s: CP%d @ PC=0x%08X\n", what, cp,
+                cpu.r[15] >= 4 ? cpu.r[15] - 4 : cpu.r[15]);
+    if (ns->shcsr & (1u << 18)) { /* USGFAULTENA */
+        cpu_exception_entry(EXC_USAGEFAULT);
+    } else {
+        ns->hfsr |= (1u << 30); /* FORCED */
+        cpu_exception_entry(EXC_HARDFAULT);
+    }
+    return 1;
+}
+
+static int coproc_gate_fault(int cp) {
+    if (!membus_rp2350_mode) return 0;
+    if (nvic_coproc_enabled(cp)) return 0;
+    return coproc_raise_fault(1u << 19, cp, "NOCP"); /* UFSR.NOCP */
+}
+
+/* DCP gate: CP5 is "accessible only from Secure code" (datasheet
+ * SS3.6.2, quoted at dcp_inst above), so a CP5 encoding executed
+ * from Non-secure state faults NOCP even if CPACR_NS.CP5/NSACR.CP5
+ * would otherwise permit it. The datasheet does not name this
+ * fault, but the type is evidence-backed, not assumed: DDI0553B
+ * B3.33 RXXDG ("Instructions that are issued to unimplemented or
+ * disabled coprocessors result in a NOCP UsageFault") and the
+ * NSACR.CPm=0 description ("Non-secure accesses to this
+ * coprocessor generate a NOCP UsageFault", D1.2.160), the
+ * IsCPEnabled/CheckCPEnabled pseudocode (E2.1.33/176), and the
+ * RP2350 restriction SS3.7.4.8.1 ("If any coprocessor instruction
+ * is executed when the corresponding coprocessor is disabled in
+ * the CPACR/NSACR register, the Cortex-M33 processor always
+ * attempts to take a No coprocessor (NOCP) UsageFault") all agree.
+ * (ARM also targets an NSACR-only NOCP fault to Secure state;
+ * that banking follows the generic coproc fault path here and is
+ * not CP5-specific.) All other DCP encodings use the ordinary
+ * banked CPACR gate. */
+static int dcp_gate_fault(int cp) {
+    if (cp == 5 && membus_rp2350_mode && tz_core_is_nonsecure())
+        return coproc_raise_fault(1u << 19, cp, "NOCP-CP5-NS");
+    return coproc_gate_fault(cp);
+}
+
+/* Coprocessor not present on RP2350 (only CP0/4/5/7/10/11 exist,
+ * SS3.6): NOCP UsageFault per SS3.7.4.8.1 ("disabled or not
+ * present"). Inert outside RP2350 mode. */
+static int coproc_absent_fault(int cp) {
+    if (!membus_rp2350_mode) return 0;
+    return coproc_raise_fault(1u << 19, cp, "NOCP-absent");
+}
+
+/* ========================================================================
+ * RP2350 GPIO coprocessor (GPIOC, CP0) — datasheet SS3.6.1.
+ *
+ * SDK gpio_put/digitalWrite on RP2350 compile to these (mcrr 0,4,r4,r5,
+ * cr0 = EC45 4040 for pin 17 val 1); the mask/read/indexed forms back
+ * gpio_put_mask/gpio_get and the Arduino fast paths. The old decode
+ * covered only MCRR bit-put/xor2/set2/clr2 (opc1 4..7, c0/c4) and
+ * silently NOPped every MCR mask/unconditional-bit form and every
+ * MRC/MRRC read (they fell into the VFP gate). cp field is
+ * lower[11:8]==0; *2 forms (FC/FE uppers) behave identically.
+ * Mask writes route through the SIO register paths in gpio.c so
+ * edge recording, IN mirroring and board watches match MMIO.
+ * Rt/Rt2==13 (SP) is UNPREDICTABLE -> UNDEFINSTR (SS3.7.4.8.1);
+ * decline here so the caller takes the loud-fault path.
+ * ======================================================================== */
+static int t32_gpioc(uint32_t pc, uint16_t upper, uint16_t lower, int ext2) {
+    (void)pc;
+    if (((lower >> 8) & 0xF) != 0) return 0;
+    int is_mcrr = ((upper & 0xFFF0) == (ext2 ? 0xFC40 : 0xEC40));
+    int is_mrrc = ((upper & 0xFFF0) == (ext2 ? 0xFC50 : 0xEC50));
+    int is_ee   = ((upper & 0xFE00) == (ext2 ? 0xFE00 : 0xEE00));
+    if (!is_mcrr && !is_mrrc && !is_ee) return 0;
+    if (coproc_gate_fault(0)) return 1;
+
+    if (is_mcrr) {
         int Rt = (lower >> 12) & 0xF, Rt2 = upper & 0xF;
         int opc1 = (lower >> 4) & 0xF, crm = lower & 0xF;
+        if (Rt == 13 || Rt2 == 13) return 0;
+        if (opc1 <= 3) {
+            /* hilo mask put/xor/set/clr: Rt->lo, Rt2->hi */
+            if (crm == 0) {
+                gpio_coproc_mask_write(0, 0, opc1, cpu.r[Rt]);
+                gpio_coproc_mask_write(0, 1, opc1, cpu.r[Rt2]);
+                return 1;
+            }
+            if (crm == 4) {
+                gpio_coproc_mask_write(1, 0, opc1, cpu.r[Rt]);
+                gpio_coproc_mask_write(1, 1, opc1, cpu.r[Rt2]);
+                return 1;
+            }
+            return 0;
+        }
+        if (opc1 >= 4 && opc1 <= 7) {
+            /* single-bit: Rt=pin, Rt2=val (put when opc1==4, else
+             * conditional xor/set/clr on (val&1)<<pin) */
+            int group;
+            if (crm == 0) group = 0;
+            else if (crm == 4) group = 1;
+            else return 0;
+            uint32_t pin = cpu.r[Rt], val = cpu.r[Rt2] & 1u;
+            if (pin >= 48) return 1; /* out of range: no-op */
+            int hi = pin >= 32;
+            uint32_t bit = 1u << (pin & 31u);
+            if (opc1 == 4)      gpio_coproc_mask_write(group, hi, val ? 2 : 3, bit);
+            else if (val)       gpio_coproc_mask_write(group, hi, opc1 - 4, bit);
+            return 1;
+        }
+        if (opc1 >= 8 && opc1 <= 11) {
+            /* indexed mask: Rt=value/mask, Rt2=register index 0/1 */
+            int group;
+            if (crm == 0) group = 0;
+            else if (crm == 4) group = 1;
+            else return 0;
+            uint32_t idx = cpu.r[Rt2];
+            if (idx > 1) return 1; /* undefined index: no-op */
+            gpio_coproc_mask_write(group, (int)idx, opc1 - 8, cpu.r[Rt]);
+            return 1;
+        }
+        return 0;
+    }
+
+    if (is_mrrc) {
+        int Rt = (lower >> 12) & 0xF, Rt2 = upper & 0xF;
+        int opc1 = (lower >> 4) & 0xF, crm = lower & 0xF;
+        if (Rt == 13 || Rt2 == 13) return 0;
+        if (opc1 != 0) return 0;
+        int group;
+        if (crm == 0) group = 0;       /* hilo out get */
+        else if (crm == 4) group = 1;  /* hilo oe get */
+        else if (crm == 8) group = 2;  /* hilo in get */
+        else return 0;
+        uint32_t lo = gpio_coproc_read(group, 0);
+        uint32_t hi = gpio_coproc_read(group, 1);
+        if (Rt != 15) cpu.r[Rt] = lo;
+        if (Rt2 != 15) cpu.r[Rt2] = hi;
+        return 1;
+    }
+
+    /* EE/FE area: MCR/MRC have lower bit4=1 (upper bit4 = L);
+     * bit4=0 is CDP, which GPIOC does not define. */
+    if (!(lower & 0x10)) return 0;
+    {
+        int Rt = (lower >> 12) & 0xF;
+        int crm = lower & 0xF;
+        int crn = upper & 0xF;
+        int opc1 = (upper >> 5) & 7;
+        if (Rt == 13 || crn != 0) return 0;
+        if (upper & 0x10) {
+            /* MRC read: opc1==0, opc2==0 only */
+            if (opc1 != 0 || ((lower >> 5) & 7) != 0) return 0;
+            int group, hi;
+            switch (crm) {
+            case 0: group = 0; hi = 0; break; /* lo out */
+            case 1: group = 0; hi = 1; break; /* hi out */
+            case 4: group = 1; hi = 0; break; /* lo oe */
+            case 5: group = 1; hi = 1; break; /* hi oe */
+            case 8: group = 2; hi = 0; break; /* lo in */
+            case 9: group = 2; hi = 1; break; /* hi in */
+            default: return 0;
+            }
+            uint32_t v = gpio_coproc_read(group, hi);
+            if (Rt == 15) cpu.xpsr = (cpu.xpsr & ~0xF0000000u) | (v & 0xF0000000u);
+            else cpu.r[Rt] = v;
+            return 1;
+        }
+        /* MCR write */
+        if (opc1 <= 3) {
+            int group, hi;
+            switch (crm) {
+            case 0: group = 0; hi = 0; break;
+            case 1: group = 0; hi = 1; break;
+            case 4: group = 1; hi = 0; break;
+            case 5: group = 1; hi = 1; break;
+            default: return 0;
+            }
+            gpio_coproc_mask_write(group, hi, opc1, cpu.r[Rt]);
+            return 1;
+        }
+        if (opc1 >= 5 && opc1 <= 7) {
+            /* unconditional single-bit xor(5)/set(6)/clr(7) */
+            int group;
+            if (crm == 0) group = 0;
+            else if (crm == 4) group = 1;
+            else return 0;
+            uint32_t pin = cpu.r[Rt];
+            if (pin >= 48) return 1;
+            int hi = pin >= 32;
+            gpio_coproc_mask_write(group, hi, opc1 - 4, 1u << (pin & 31u));
+            return 1;
+        }
+        return 0;
+    }
+}
+
+/* ========================================================================
+ * RP2350 redundancy coprocessor (RCP, CP7) — datasheet SS3.6.3.
+ *
+ * Hardware-checked assertions for fault-injection hardening: per-core
+ * 64-bit salt, canary get/check, boolean/integer validation, sequence
+ * counting, PRNG byte, panic stall. Previously every p7 encoding
+ * fell into the VFP gate and NOPped (assertions silently passed,
+ * canary_get left the destination register untouched).
+ *
+ * Fault model (Secure state): an RCP fault asserts NMI on both
+ * cores and stalls the coprocessor port until warm reset. We set
+ * faulted[]+nmi_pending[] for both cores and stall the faulting
+ * instruction (PC unchanged); the active core's NMI is taken by the
+ * cpu_step hook, the other core's on its next step. After NMI
+ * returns, re-executing any RCP insn stalls again. rcp_panic is the
+ * same path (its CDP stalls, and the pending NMI models the
+ * abandon-on-interrupt rule).
+ *
+ * Security state (SS3.6.3, SS3.6.3.2): there is ONE RCP instance per
+ * core, shared by both worlds — "Each Cortex-M33 processor is
+ * equipped with a single RCP instance, mapped as coprocessor number
+ * 7" (SS3.6.3); there is no per-world salt split (contrast the DCP
+ * above). Non-secure access is enabled when NSACR.CP7 and
+ * CPACR_NS.CP7 are both set ("Setting bit 7 of the Cortex-M33 NSACR
+ * register permits Non-secure code to set bit 7 of CPACR_NS, which
+ * in turn enables Non-secure access to the RCP", SS3.6.3.2), and
+ * then behaves differently ("RCP instructions may also execute in
+ * the Non-secure state, with certain differences to prevent
+ * Non-secure code from triggering RCP faults or observing the value
+ * of the salt register", SS3.6.3):
+ *   - "Masks read data to all-zeroes" (MRC results read back 0);
+ *   - "Ignores write data: any instruction which would generate a
+ *     data-dependent RCP fault becomes a no-op" (assertion failures,
+ *     invalid-salt use, salt writes, count updates and rcp_panic
+ *     retire as no-ops from Non-secure. Evidence trail for panic:
+ *     SS3.6.3.2 never names rcp_panic, but states the invariant
+ *     twice — SS3.6.3 "differences to prevent Non-secure code from
+ *     triggering RCP faults" and SS3.6.3.2 "Non-secure must not be
+ *     able to trigger RCP faults at will" (because an RCP fault is
+ *     fatal for all software) — while SS3.6.3.7.7 defines panic as
+ *     stalling the port forever AND immediately raising an RCP
+ *     fault on the other core. A live NS panic would break that
+ *     invariant, so panic is grouped with the suppressed faults.
+ *     Sources checked, none naming NS panic explicitly: datasheet
+ *     SS3.6.3.1-SS3.6.3.7.7, SS3.7.4.8.1, App. D.8.1 (RP2350-E26),
+ *     DDI0553B coprocessor pseudocode (CP7 is implementation-
+ *     defined there, B3.33 RHJDH), pico-sdk hardware/rcp.h, and the
+ *     "Understanding RP2350's security features" white paper);
+ *   - "Reports coprocessor errors instead of RCP faults for invalid
+ *     instructions, which the processor maps to the Non-secure
+ *     UNDEFINSTR UsageFault" (encoding/parity/opcode-range errors);
+ *   - "Skips the pseudorandom instruction delay: all RCP
+ *     instructions execute in one cycle" (SS3.6.3.2; also SS3.6.3.6:
+ *     "In the NonSecure state, RCP instructions always execute
+ *     without delay" — no delay either). Evidence trail for the
+ *     PRNG: SS3.6.3.6 says the LFSR advances "when executing an
+ *     instruction with a pseudorandom delay, or when executing a
+ *     rcp_random_byte instruction", with no Non-secure qualifier,
+ *     but the NS bullet above removes delay generation for ALL NS
+ *     instructions, and the second bullet shows NS access must not
+ *     mutate shared RCP state (salt writes and count updates are
+ *     ignored). We therefore do not advance the PRNG on NS
+ *     random_byte (its read masks to zero without stepping), so
+ *     Secure PRNG sequences are undisturbed by Non-secure RCP use.
+ *     Residual risk if silicon steps anyway: Secure random_byte
+ *     values after NS use shift by the NS step count (random_byte
+ *     is documented as mainly a debugging aid, SS3.6.3.7.5). No
+ *     explicit text in the sources listed under rcp_panic above.
+ *   - Rt/Rt2==13 (SP) in a data-transfer encoding is NOT an RCP
+ *     validation failure in either world: RP2350 datasheet
+ *     SS3.7.4.8.1 states this encoding "results in an Undefined
+ *     instruction (UNDEFINSTR) UsageFault exception" (no world
+ *     split), matching DDI0553B C2.4.86/87/94/95 decode
+ *     (t/t2==13 UNPREDICTABLE; Glossary: an UNPREDICTABLE
+ *     instruction can be implemented as UNDEFINED). Implemented
+ *     as UNDEFINSTR ahead of RCP validation (the core never
+ *     presents it to the RCP); CDP has no Rt field and is exempt.
+ * A port already stalled by a Secure RCP fault stalls Non-secure
+ * RCP instructions too (SS3.6.3 step 2: the stall is hardware
+ * state, not a newly generated fault).
+ *
+ * Validation (SS3.6.3.3): MRRC to p7 always invalid; MCR opc1<=6,
+ * MRC opc1<=2, MCRR opc1<=8 with CRn/CRm zero rules; parity bit
+ * (opc2[0] for MCR/MRC/CDP, CRm[3] for MCRR). NOTE: the datasheet
+ * prose says popcount(opc1)+parity "must be even", but every one of
+ * the 20 valid instruction encodings in its own SS3.6.3.7 listing
+ * (and in pico-sdk hardware_rcp) has an ODD total — the prose is
+ * wrong (or counts an implicit field bit); we enforce odd, which
+ * accepts exactly the listed encodings.
+ *
+ * Salt lifecycle: rcp_reset() is the chip POR state (invalid).
+ * rcp_bootrom_init() is the state the emulator boots guests with
+ * (the real bootrom seeds both cores from TRNG before jumping to
+ * the guest; SS3.6.3.1). A fixed deterministic salt is used:
+ * canary values only need get/check self-consistency per boot.
+ * Executing any RCP insn other than salt-write/canary_status with
+ * an invalid salt faults, as does writing an already-valid salt.
+ *
+ * Delays: plain (non-*2) Secure forms sample the PRNG for a
+ * 0..127 cycle delay on hardware (SS3.6.3.6). The emulator does not
+ * model the cycles, but does advance the PRNG state on delayed
+ * Secure forms (and on Secure rcp_random_byte) so random_byte
+ * sequences stay in step; Non-secure execution never delays and
+ * never advances the PRNG (see above).
+ * ======================================================================== */
+static uint64_t rcp_salt[2];
+static uint8_t rcp_valid[2];
+static uint8_t rcp_count[2];
+static uint8_t rcp_faulted[2];
+static uint32_t rcp_prng24[2];
+uint8_t rcp_nmi_pending[2];
+
+void rcp_reset(void) {
+    for (int c = 0; c < 2; c++) {
+        rcp_salt[c] = 0;
+        rcp_valid[c] = 0;
+        rcp_count[c] = 0;
+        rcp_faulted[c] = 0;
+        rcp_prng24[c] = 0;
+        rcp_nmi_pending[c] = 0;
+    }
+}
+
+void rcp_bootrom_init(void) {
+    /* Deterministic stand-in for the bootrom's TRNG seeding. */
+    rcp_reset();
+    for (int c = 0; c < 2; c++) {
+        rcp_salt[c] = 0x9E3779B97F4A7C15ULL;
+        rcp_valid[c] = 1;
+        rcp_prng24[c] = (uint32_t)(rcp_salt[c] >> 40) & 0xFFFFFFu;
+    }
+}
+
+/* Canary value (SS3.6.3.5). Implemented from the datasheet's own C
+ * snippet; note its bullet list swaps tag/~tag polarity for the two
+ * middle bytes relative to that snippet — get/check self-consistency
+ * is unaffected either way. */
+static uint32_t rcp_canary(uint64_t salt, uint8_t tag) {
+    uint32_t tag_expanded = (uint32_t)tag |
+                            ((uint32_t)(uint8_t)~tag << 8) |
+                            ((uint32_t)tag << 16);
+    tag_expanded &= (0xff0000u | (uint32_t)((salt >> 24) & 0x00ffffu));
+    uint32_t result24 = tag_expanded ^ (uint32_t)salt;
+    return result24 << 8;
+}
+
+/* Delay PRNG (SS3.6.3.6): four LFSRs packed in bits 23:0 of the
+ * state (salt[63:40]). Advance: feedback = parity(state & taps)
+ * (forced 1 when the field is zero), shifted into the LSB.
+ * Output bit: XOR of six state bits ^ majority-3 of three others
+ * (Table 119). Output is sampled from the pre-advance state. */
+static uint8_t rcp_prng_output(uint32_t s) {
+    static const uint16_t xortaps[8] = {
+        (uint16_t)((1u << 7) | (1u << 17) | (1u << 6) | (1u << 16) | (1u << 13) | (1u << 8)),
+        (uint16_t)((1u << 14) | (1u << 21) | (1u << 19) | (1u << 6) | (1u << 16) | (1u << 13)),
+        (uint16_t)((1u << 7) | (1u << 5) | (1u << 2) | (1u << 18) | (1u << 11) | (1u << 1)),
+        (uint16_t)((1u << 4) | (1u << 19) | (1u << 17) | (1u << 0) | (1u << 18) | (1u << 7)),
+        (uint16_t)((1u << 23) | (1u << 12) | (1u << 7) | (1u << 16) | (1u << 14) | (1u << 5)),
+        (uint16_t)((1u << 15) | (1u << 13) | (1u << 20) | (1u << 21) | (1u << 8) | (1u << 12)),
+        (uint16_t)((1u << 4) | (1u << 16) | (1u << 11) | (1u << 18) | (1u << 9) | (1u << 6)),
+        (uint16_t)((1u << 11) | (1u << 3) | (1u << 4) | (1u << 19) | (1u << 10) | (1u << 14)),
+    };
+    static const uint32_t majtaps[8] = {
+        (1u << 9) | (1u << 12) | (1u << 21),
+        (1u << 4) | (1u << 14) | (1u << 6),
+        (1u << 18) | (1u << 14) | (1u << 7),
+        (1u << 18) | (1u << 11) | (1u << 3),
+        (1u << 17) | (1u << 3) | (1u << 15),
+        (1u << 7) | (1u << 22) | (1u << 9),
+        (1u << 14) | (1u << 21) | (1u << 16),
+        (1u << 1) | (1u << 2) | (1u << 9),
+    };
+    uint8_t out = 0;
+    for (int b = 0; b < 8; b++) {
+        uint32_t x = __builtin_parity(s & xortaps[b]);
+        uint32_t m = s & majtaps[b];
+        uint32_t maj = ((m & (m << 1) & (m << 2)) != 0) ||
+                       (__builtin_popcount(m) >= 2);
+        out |= (uint8_t)((x ^ (maj ? 1u : 0u)) << b);
+    }
+    return out;
+}
+
+static uint32_t rcp_lfsr_advance(uint32_t s) {
+    static const struct { int hi, lo; uint32_t taps; } f[4] = {
+        {23, 20, 0xCu}, {19, 15, 0x14u}, {14, 8, 0x60u}, {7, 0, 0xB4u},
+    };
+    for (int i = 0; i < 4; i++) {
+        int w = f[i].hi - f[i].lo + 1;
+        uint32_t mask = (w >= 32) ? 0xFFFFFFFFu : ((1u << w) - 1u);
+        uint32_t fld = (s >> f[i].lo) & mask;
+        uint32_t fb = fld ? (uint32_t)__builtin_parity(fld & f[i].taps) : 1u;
+        fld = ((fld << 1) & mask) | fb;
+        s = (s & ~(mask << f[i].lo)) | (fld << f[i].lo);
+    }
+    return s & 0xFFFFFFu;
+}
+
+static void rcp_prng_advance(int c) {
+    rcp_prng24[c] = rcp_lfsr_advance(rcp_prng24[c]);
+}
+
+uint32_t rcp_delay_cycles;
+
+/* Delayed-form (non-*2) Secure RCP instructions sample bits 6:0 of
+ * the PRNG output as a 0..127 cycle stall (SS3.6.3.6) and advance
+ * the state; *2 forms, Non-secure execution (SS3.6.3.6: "In the
+ * NonSecure state, RCP instructions always execute without delay")
+ * and rcp_random_byte never delay. cpu_step adds rcp_delay_cycles
+ * to the instruction tick; the PRNG state evolution matches
+ * hardware either way. */
+static void rcp_sample_delay(int c, int ext2) {
+    if (ext2) return;
+    if (membus_rp2350_mode && tz_core_is_nonsecure()) return;
+    rcp_delay_cycles = rcp_prng_output(rcp_prng24[c]) & 0x7Fu;
+    rcp_prng_advance(c);
+}
+
+static int rcp_fail(uint32_t pc) {
+    int c = get_active_core();
+    rcp_faulted[c] = 1;
+    rcp_faulted[c ^ 1] = 1;
+    rcp_nmi_pending[c] = 1;
+    rcp_nmi_pending[c ^ 1] = 1;
+    if (cpu.debug_enabled)
+        fprintf(stderr, "[RCP] fault on core %d @ PC=0x%08X (NMI asserted, port stalled)\n",
+                c, pc);
+    cpu.r[15] = pc; /* stall: instruction never retires */
+    return 1;
+}
+
+/* RCP fault dispatch by security state (SS3.6.3.2): in Secure state
+ * every failure is rcp_fail(). From Non-secure state, "invalid
+ * instructions" (encoding/parity/opcode-range errors) report a
+ * coprocessor error mapped to the UNDEFINSTR UsageFault, while
+ * data-dependent faults become no-ops (instruction retires, no
+ * fault latch, no NMI). Rt/Rt2==13 does not go through here: it
+ * is a core-decode UNDEFINSTR in both worlds (SS3.7.4.8.1). */
+static int rcp_fail_ns(int ns, uint32_t pc, int invalid) {
+    if (!ns) return rcp_fail(pc);
+    if (invalid)
+        return coproc_raise_fault(1u << 16, 7, "UNDEFINSTR-RCP-NS");
+    return 1; /* suppressed: no-op retire */
+}
+
+static int rcp_is_bool(uint32_t v) {
+    return v == 0xA500A500u || v == 0x00C300C3u;
+}
+
+static int t32_rcp(uint32_t pc, uint16_t upper, uint16_t lower, int ext2) {
+    if (((lower >> 8) & 0xF) != 7) return 0;
+    rcp_delay_cycles = 0;
+    int is_mcrr = ((upper & 0xFFF0) == (ext2 ? 0xFC40 : 0xEC40));
+    int is_mrrc = ((upper & 0xFFF0) == (ext2 ? 0xFC50 : 0xEC50));
+    int is_ee   = ((upper & 0xFE00) == (ext2 ? 0xFE00 : 0xEE00));
+    if (!is_mcrr && !is_mrrc && !is_ee) return 0;
+    if (coproc_gate_fault(7)) return 1;
+    /* Single per-core instance shared by both worlds (SS3.6.3);
+     * Non-secure accesses are masked/suppressed (SS3.6.3.2). The
+     * executing world includes FORCE_CORE_NS (tz_core_is_nonsecure),
+     * so a forced-NS core 1 gets the NS RCP semantics. */
+    int ns = membus_rp2350_mode && tz_core_is_nonsecure();
+    int c = get_active_core();
+    if (rcp_faulted[c]) { cpu.r[15] = pc; return 1; } /* stalled port */
+    /* Rt/Rt2==13 (SP) in a data-transfer encoding: UNDEFINSTR
+     * UsageFault in both worlds (datasheet SS3.7.4.8.1; see header),
+     * ahead of MRRC-invalid and all RCP validation. CDP (EE space,
+     * lower bit4==0) has no Rt field and is exempt. */
+    if (is_mcrr || is_mrrc) {
+        if (((lower >> 12) & 0xF) == 13 || (upper & 0xF) == 13)
+            return coproc_raise_fault(1u << 16, 7, "UNDEFINSTR-RCP-Rt13");
+    } else if (lower & 0x10) {
+        if (((lower >> 12) & 0xF) == 13)
+            return coproc_raise_fault(1u << 16, 7, "UNDEFINSTR-RCP-Rt13");
+    }
+    if (is_mrrc) return rcp_fail_ns(ns, pc, 1); /* MRRC to p7 is always invalid */
+
+    if (is_mcrr) {
+        int Rt = (lower >> 12) & 0xF, Rt2 = upper & 0xF;
+        int opc1 = (lower >> 4) & 0xF, crm = lower & 0xF;
+        if ((__builtin_popcount((unsigned)opc1) + ((crm >> 3) & 1)) % 2 == 0)
+            return rcp_fail_ns(ns, pc, 1); /* parity (odd total, see header) */
+        if (opc1 > 8) return rcp_fail_ns(ns, pc, 1);
+        if (opc1 == 8) {
+            /* rcp_salt_core0/1: writes either core's salt register
+             * from this core's port (bootrom seeds core1 from core0). */
+            int target = crm & 7;
+            if (target > 1 || (crm & 8)) return rcp_fail_ns(ns, pc, 1);
+            if (ns) return 1; /* NS write data ignored (SS3.6.3.2) */
+            if (rcp_valid[target]) return rcp_fail(pc); /* double init */
+            rcp_salt[target] = (uint64_t)cpu.r[Rt] | ((uint64_t)cpu.r[Rt2] << 32);
+            rcp_valid[target] = 1;
+            rcp_prng24[target] = (uint32_t)(rcp_salt[target] >> 40) & 0xFFFFFFu;
+            return 1;
+        }
+        if ((crm & 7) != 0) return rcp_fail_ns(ns, pc, 1);
+        if (!rcp_valid[c]) return rcp_fail_ns(ns, pc, 0);
+        if (ns) return 1; /* NS assertions are no-ops (SS3.6.3.2) */
+        rcp_sample_delay(c, ext2); /* delay sample */
+        uint32_t a = cpu.r[Rt], b = cpu.r[Rt2];
+        int ok;
+        switch (opc1) {
+        case 0: ok = rcp_is_bool(a) && rcp_is_bool(b); break;              /* b2valid */
+        case 1: ok = a == 0xA500A500u && b == 0xA500A500u; break;          /* b2and */
+        case 2: ok = rcp_is_bool(a) && rcp_is_bool(b) &&
+                     (a == 0xA500A500u || b == 0xA500A500u); break;        /* b2or */
+        case 3: ok = rcp_is_bool(a ^ b); break;                            /* bxorvalid */
+        case 4: ok = (a ^ b) == 0xA500A500u; break;                        /* bxortrue */
+        case 5: ok = (a ^ b) == 0x00C300C3u; break;                        /* bxorfalse */
+        case 6: ok = (a ^ b) == 0x96009600u; break;                        /* ivalid */
+        default: ok = a == b; break;                                       /* iequal (7) */
+        }
+        return ok ? 1 : rcp_fail_ns(ns, pc, 0);
+    }
+
+    if (!(lower & 0x10)) {
+        /* CDP: only rcp_panic (opc1=0, all-zero regs, opc2=1) is valid. */
+        int opc1 = (upper >> 4) & 0xF;
+        int crn = upper & 0xF;
+        int crd = (lower >> 12) & 0xF;
+        int opc2 = (lower >> 5) & 7, crm = lower & 0xF;
+        if (opc1 == 0 && crn == 0 && crd == 0 && crm == 0 && opc2 == 1)
+            return rcp_fail_ns(ns, pc, 0); /* panic: fault + stall (Secure);
+                                              NS: suppressed no-op (SS3.6.3.2
+                                              invariant; see header trail) */
+        return rcp_fail_ns(ns, pc, 1);     /* any other CDP to p7 invalid */
+    }
+
+    {
+        int Rt = (lower >> 12) & 0xF;
+        int crn = upper & 0xF;
+        int opc1 = (upper >> 5) & 7;
+        int opc2 = (lower >> 5) & 7, crm = lower & 0xF;
+        uint8_t tag = (uint8_t)((crn << 4) | crm);
+        /* Rt==13 handled ahead of validation (SS3.7.4.8.1). */
+        if (opc2 > 1) return rcp_fail_ns(ns, pc, 1);
+        if ((__builtin_popcount((unsigned)opc1) + (opc2 & 1)) % 2 == 0)
+            return rcp_fail_ns(ns, pc, 1);
+
+        if (upper & 0x10) {
+            /* MRC */
+            if (opc1 > 2) return rcp_fail_ns(ns, pc, 1);
+            int tagged = (opc1 == 0 && opc2 == 1); /* canary_get */
+            if (!tagged && (crn != 0 || crm != 0)) return rcp_fail_ns(ns, pc, 1);
+            if (ns) {
+                /* Read data masked to all-zeroes (SS3.6.3.2): covers
+                 * canary_status (no salt-valid requirement), canary_get
+                 * and random_byte; no delay sampled, PRNG not advanced
+                 * (see header evidence trail). */
+                if (Rt == 15) cpu.xpsr &= ~0xF0000000u;
+                else cpu.r[Rt] = 0;
+                return 1;
+            }
+            if (opc1 == 1) {
+                /* rcp_canary_status: no salt-valid requirement.
+                 * Rt=15: N and C set iff valid (SDK crt0 relies on
+                 * the N flag via `mrc ... apsr_nzcv; bmi`). */
+                rcp_sample_delay(c, ext2);
+                if (Rt == 15) {
+                    uint32_t fl = rcp_valid[c] ? (FLAG_N | FLAG_C) : 0;
+                    cpu.xpsr = (cpu.xpsr & ~0xF0000000u) | fl;
+                } else {
+                    cpu.r[Rt] = rcp_valid[c] ? 0xA500A500u : 0x00C300C3u;
+                }
+                return 1;
+            }
+            if (!rcp_valid[c]) return rcp_fail_ns(ns, pc, 0);
+            uint32_t v;
+            if (opc1 == 0) {
+                v = rcp_canary(rcp_salt[c], tag);
+                rcp_sample_delay(c, ext2);
+            } else {
+                /* rcp_random_byte: the only insn that always advances
+                 * (it is the delay PRNG read itself; SDK uses mrc2). */
+                v = rcp_prng_output(rcp_prng24[c]);
+                rcp_prng_advance(c);
+            }
+            if (Rt == 15) cpu.xpsr = (cpu.xpsr & ~0xF0000000u) | (v & 0xF0000000u);
+            else cpu.r[Rt] = v;
+            return 1;
+        }
+
+        /* MCR */
+        if (opc1 > 6) return rcp_fail_ns(ns, pc, 1);
+        int tagged = (opc1 == 0 && opc2 == 1) || opc1 == 4 || opc1 == 5;
+        if (!tagged && (crn != 0 || crm != 0)) return rcp_fail_ns(ns, pc, 1);
+        if (!rcp_valid[c]) return rcp_fail_ns(ns, pc, 0);
+        if (ns) return 1; /* NS write data ignored (SS3.6.3.2):
+                             assertions, count_set/check all no-op */
+        rcp_sample_delay(c, ext2);
+        uint32_t a = cpu.r[Rt];
+        int ok = 1;
+        switch (opc1) {
+        case 0: ok = a == rcp_canary(rcp_salt[c], tag); break; /* canary_check */
+        case 1: ok = rcp_is_bool(a); break;                     /* bvalid */
+        case 2: ok = a == 0xA500A500u; break;                   /* btrue */
+        case 3: ok = a == 0x00C300C3u; break;                   /* bfalse */
+        case 4: rcp_count[c] = tag; break;                      /* count_set */
+        default:                                                /* count_check */
+            if (tag != rcp_count[c]) ok = 0;
+            else rcp_count[c] = (uint8_t)(rcp_count[c] + 1);
+            break;
+        }
+        return ok ? 1 : rcp_fail_ns(ns, pc, 0);
+    }
+}
+
+/* DCP MRC result reads shared by the normal (R*) and extension (P*)
+ * forms; peek only changes RCMP->PCMP (engaged-flag probe, always
+ * not-engaged in this instant-completion model). Returns 1 handled. */
+static int dcp_mrc_read(int Rt, int opc2, int crm, int peek, dcp_inst_t ds) {
+    if (Rt == 13) return 0;
+    double X0 = dcp_as_double(*ds.x), Y0 = dcp_as_double(*ds.y);
+    double X = dcp_in(X0), Y = dcp_in(Y0);
+    if (crm == 0 && opc2 == 0) {
+        /* RXVD/PXVD: xf classification to APSR (dclassify canned
+         * sequence); register form keeps the historical version
+         * word 1 (no SDK user reads the register form). */
+        if (Rt == 15)
+            cpu.xpsr = (cpu.xpsr & ~0xF0000000u) | (dcp_xf_word(X0) & 0xF0000000u);
+        else cpu.r[Rt] = 1;
+        return 1;
+    }
+    if (crm == 0 && opc2 == 1) {
+        if (peek) { /* PCMP: engaged flag (inst-completion model: clear) */
+            if (Rt == 15) cpu.xpsr &= ~FLAG_N;
+            else cpu.r[Rt] = 0;
+            return 1;
+        }
+        uint32_t fl = dcp_cmp_flags(X, Y); /* RCMP */
+        if (Rt == 15) cpu.xpsr = (cpu.xpsr & ~0xF0000000u) | fl;
+        else cpu.r[Rt] = fl;
+        return 1;
+    }
+    if (crm == 2 && opc2 <= 5) {
+        /* RDFA/RDFS/RDFM/RDFD/RDFQ/RDFG single-precision results.
+         * Operands are held as exact doubles (WXYU converts floats,
+         * WXUP holds doubles for d2f), so computing in double and
+         * rounding once to float matches hardware NRDF rounding
+         * except for a negligible div/sqrt double-rounding edge.
+         * RDFS honours the int-conversion marker (dcp_int2float
+         * canned sequence writes WXIC then SUB1/RDFS = X). */
+        double r;
+        switch (opc2) {
+        case 0: r = X + Y; break;
+        case 1: r = *ds.from_int ? X0 : X - Y; break;
+        case 2: r = X * Y; break;
+        case 3: r = X / Y; break;
+        case 4: r = sqrt(X); break;
+        default: r = X; break;
+        }
+        uint32_t fb;
+        if (isnan(r)) {
+            /* NaN payload narrowing (quieted operand payload, else
+             * the canonical quiet NaN). */
+            if (isnan(X)) fb = vfp_narrow32_bits(X);
+            else if (isnan(Y)) fb = vfp_narrow32_bits(Y);
+            else fb = 0x7FC00000u;
+        } else {
+            float f = (float)r;
+            fb = dcp_float_bits(f);
+            if (vfp_denorm32(fb)) fb = dcp_float_bits(copysignf(0.0f, f));
+        }
+        if (Rt != 15) cpu.r[Rt] = fb;
+        return 1;
+    }
+    if (crm == 3 && opc2 <= 1) { /* RDIC/RDUC */
+        uint32_t iv = opc2 ? dcp_d2u(X, *ds.rmode) : (uint32_t)dcp_d2i(X, *ds.rmode);
+        if (Rt != 15) cpu.r[Rt] = iv;
+        return 1;
+    }
+    return 0;
+}
+
+/* DCP MRRC result/state reads shared by R* and P* forms. */
+static int dcp_mrrc_read(int Rt, int Rt2, int opc1, int crm, dcp_inst_t ds) {
+    if (Rt == 13 || Rt2 == 13) return 0;
+    double X0 = dcp_as_double(*ds.x), Y0 = dcp_as_double(*ds.y);
+    double X = dcp_in(X0), Y = dcp_in(Y0);
+    /* RXMS/RYMS first: opc1 is the shift s (0 in dmul/FMA), so the
+     * opc1==0 save branch below must not swallow s=0 reads. */
+    if (crm == 4 || crm == 5) {
+        /* RXMS/RYMS: xm Q62 shifted right by s=opc1 (canned
+         * sequences use s=0 in dmul, 0/1/4/7 in ddiv, 6 in dsqrt).
+         * The CPU consumes these for its own mantissa fixups. */
+        uint64_t m = dcp_xm_image(crm == 4 ? X : Y) >> (opc1 & 15);
+        if (Rt != 15) cpu.r[Rt] = (uint32_t)m;
+        if (Rt2 != 15) cpu.r[Rt2] = (uint32_t)(m >> 32);
+        return 1;
+    }
+    if (opc1 == 0) {
+        uint64_t v = 0;
+        if (crm == 8) v = *ds.x;         /* RXMD/PXMD */
+        else if (crm == 9) v = *ds.y;    /* RYMD/PYMD */
+        else if (crm == 10) v = *ds.ef;  /* REFD/PEFD */
+        else return 0;
+        if (Rt != 15) cpu.r[Rt] = (uint32_t)v;
+        if (Rt2 != 15) cpu.r[Rt2] = (uint32_t)(v >> 32);
+        return 1;
+    }
+    if (crm == 1) {
+        /* RXYH: unpacked xm/ym high words. RYMR/RXMQ low words are
+         * recip/rsqrt lookup approximations in hardware; the
+         * packed-double low word is kept as a best-effort stand-in
+         * (CPU Newton iterations using it are overridden by the
+         * terminal recompute in the deferred model). */
+        uint32_t lo = 0, hi = 0;
+        if (opc1 == 1) {
+            lo = (uint32_t)(dcp_xm_image(X) >> 32);
+            hi = (uint32_t)(dcp_xm_image(Y) >> 32);
+        } else if (opc1 == 2) {
+            lo = (uint32_t)(dcp_xm_image(Y) >> 32);
+            hi = (uint32_t)*ds.y;
+        } else if (opc1 == 4) {
+            lo = (uint32_t)(dcp_xm_image(X) >> 32);
+            hi = (uint32_t)*ds.x;
+        } else return 0;
+        if (Rt != 15) cpu.r[Rt] = lo;
+        if (Rt2 != 15) cpu.r[Rt2] = hi;
+        return 1;
+    }
+    if (crm == 0) {
+        /* RDDA/RDDS/RDDM/RDDD/RDDQ/RDDG result reads. RDDM first
+         * consumes a pending WXMO-tail reconstruction (dmul and
+         * fma_softfp mul tails); every other read recomputes from
+         * the snapshotted operands and drops any pending tail. */
+        if (opc1 == 5 && *ds.pending_valid) {
+            uint64_t v = *ds.pending;
+            *ds.pending_valid = 0; *ds.wxms_seen = 0;
+            if (Rt != 15) cpu.r[Rt] = (uint32_t)v;
+            if (Rt2 != 15) cpu.r[Rt2] = (uint32_t)(v >> 32);
+            return 1;
+        }
+        *ds.pending_valid = 0; *ds.wxms_seen = 0;
+        double r = 0;
+        int ok = 1;
+        switch (opc1) {
+        case 1: r = X + Y; break;
+        case 3: r = *ds.from_int ? X0 : X - Y; break;
+        case 5: r = X * Y; break;
+        case 7: r = X / Y; break;
+        case 9: r = sqrt(X); break;
+        case 11: r = X; break;
+        default: ok = 0; break;
+        }
+        if (!ok) return 0;
+        uint64_t v = dcp_finish_bits(r, X0, Y0);
+        if (Rt != 15) cpu.r[Rt] = (uint32_t)v;
+        if (Rt2 != 15) cpu.r[Rt2] = (uint32_t)(v >> 32);
+        return 1;
+    }
+    return 0;
+}
+
+/* Execute a DCP instruction (instance selected by dcp_inst():
+ * CP4 maps to the executing world's instance, CP5 to the NS
+ * instance from Secure code only; SS3.6.2).
+ * Returns 1 if DCP-shaped (handled or explicit NOP), 0 otherwise.
+ * MRC2/MRRC2/CDP2 peek forms handled by t32_dcp2. */
+static int t32_dcp(uint32_t pc, uint16_t upper, uint16_t lower) {
+    (void)pc;
+    int cp = (lower >> 8) & 0xF;
+    if (cp != 4 && cp != 5) return 0;
+    dcp_inst_t ds = dcp_inst(cp);
+    /* MCRR writes: hw1=0xEC40|Rt2, hw2=Rt<<12|coproc<<8|opc1<<4|CRm */
+    if ((upper & 0xFFF0) == 0xEC40) {
+        int Rt = (lower >> 12) & 0xF, Rt2 = upper & 0xF;
+        int opc1 = (lower >> 4) & 0xF, crm = lower & 0xF;
+        if (Rt == 13 || Rt2 == 13) return 0;
+        if (dcp_gate_fault(cp)) return 1;
         uint64_t v = (uint64_t)cpu.r[Rt] | ((uint64_t)cpu.r[Rt2] << 32);
         switch (opc1) {
         case 0: /* WXMD/WYMD/WEFD: exact state write (save/restore) */
-            if (crm == 0) cpu.dcp_x = v;
-            else if (crm == 1) cpu.dcp_y = v;
-            else if (crm == 2) cpu.dcp_ef = v;
+            if (crm == 0) *ds.x = v;
+            else if (crm == 1) *ds.y = v;
+            else if (crm == 2) *ds.ef = v;
             else return 0;
+            *ds.pending_valid = 0; *ds.wxms_seen = 0;
             return 1;
         case 1: /* WXUP/WYUP/WXYU */
-            if (crm == 0) { cpu.dcp_x = v; cpu.dcp_from_int = 0; }
-            else if (crm == 1) { cpu.dcp_y = v; cpu.dcp_from_int = 0; }
+            *ds.pending_valid = 0; *ds.wxms_seen = 0;
+            if (crm == 0) { *ds.x = v; *ds.from_int = 0; dcp_ef_set_xf(0, v, ds); }
+            else if (crm == 1) { *ds.y = v; *ds.from_int = 0; dcp_ef_set_xf(1, v, ds); }
             else if (crm == 2) {
-                cpu.dcp_x = dcp_as_bits((double)dcp_as_float((uint32_t)v));
-                cpu.dcp_y = dcp_as_bits((double)dcp_as_float((uint32_t)(v >> 32)));
-                cpu.dcp_from_int = 0;
+                *ds.x = dcp_as_bits((double)dcp_as_float((uint32_t)v));
+                *ds.y = dcp_as_bits((double)dcp_as_float((uint32_t)(v >> 32)));
+                *ds.from_int = 0;
+                dcp_ef_set_xf(0, *ds.x, ds);
+                dcp_ef_set_xf(1, *ds.y, ds);
             } else return 0;
             return 1;
-        case 2: /* WXMS */
-        case 3: /* WXMO */
+        case 2: /* WXMS: capture low 64 (sticky) of a mul tail */
+            if (crm != 0) return 0;
+            *ds.wxms_lo = v;
+            *ds.wxms_seen = 1;
+            *ds.pending_valid = 0;
+            return 1;
+        case 3: /* WXMO: high 64 of a mul tail -> pending reconstruction.
+             * The CPU has formed the tail result as a Q124 integer at
+             * product scale (exponent em+en); hardware adds xe+ye and
+             * normalizes. Reconstruct exactly (see dcp_pack_q124) for
+             * finite operands; inf/NaN operands keep the recompute
+             * fallback (hardware would use ef/yf special-case logic). */
+            if (crm != 0) return 0;
+            if (!*ds.wxms_seen) { *ds.wxms_lo = 0; *ds.wxms_seen = 1; }
+            {
+                uint32_t ex = (uint32_t)((*ds.x >> 52) & 0x7FFu);
+                uint32_t ey = (uint32_t)((*ds.y >> 52) & 0x7FFu);
+                if (ex != 0x7FFu && ey != 0x7FFu) {
+                    int sign = (int)((*ds.x >> 63) ^ (*ds.y >> 63)) & 1;
+                    int esum = (int)ex + (int)ey - 2 * 1023;
+                    *ds.pending = dcp_pack_q124(v, *ds.wxms_lo, esum, sign);
+                    *ds.pending_valid = 1;
+                } else {
+                    *ds.pending_valid = 0;
+                }
+            }
+            return 1;
         case 4: /* WXDD */
         case 5: /* WXDQ */
             if (crm != 0) return 0;
-            return 1; /* intermediate state: ignored (see header) */
+            *ds.pending_valid = 0; *ds.wxms_seen = 0;
+            return 1; /* div/sqrt intermediates: ignored (see header) */
         case 6: /* WXUC */
             if (crm != 0) return 0;
-            cpu.dcp_x = dcp_as_bits((double)(uint32_t)cpu.r[Rt]);
-            cpu.dcp_from_int = 1;
+            *ds.x = dcp_as_bits((double)(uint32_t)cpu.r[Rt]);
+            *ds.from_int = 1;
+            *ds.pending_valid = 0; *ds.wxms_seen = 0;
+            dcp_ef_set_xf(0, *ds.x, ds);
             return 1;
         case 7: /* WXIC */
             if (crm != 0) return 0;
-            cpu.dcp_x = dcp_as_bits((double)(int32_t)cpu.r[Rt]);
-            cpu.dcp_from_int = 1;
+            *ds.x = dcp_as_bits((double)(int32_t)cpu.r[Rt]);
+            *ds.from_int = 1;
+            *ds.pending_valid = 0; *ds.wxms_seen = 0;
+            dcp_ef_set_xf(0, *ds.x, ds);
             return 1;
         case 8: /* WXDC */
             if (crm != 0) return 0;
-            cpu.dcp_x = v;
-            cpu.dcp_from_int = 0;
+            *ds.x = v;
+            *ds.from_int = 0;
+            *ds.pending_valid = 0; *ds.wxms_seen = 0;
+            dcp_ef_set_xf(0, v, ds);
             return 1;
         case 9: /* WXFC */
             if (crm != 2) return 0;
-            cpu.dcp_x = dcp_as_bits((double)dcp_as_float((uint32_t)v));
-            cpu.dcp_from_int = 0;
+            *ds.x = dcp_as_bits((double)dcp_as_float((uint32_t)v));
+            *ds.from_int = 0;
+            *ds.pending_valid = 0; *ds.wxms_seen = 0;
+            dcp_ef_set_xf(0, *ds.x, ds);
             return 1;
         case 10: /* WXFM */
         case 11: /* WXFD */
         case 12: /* WXFQ */
             if (crm != 0 && crm != 2) return 0;
-            return 1; /* float-fma paths: unused by linked code */
+            *ds.pending_valid = 0; *ds.wxms_seen = 0;
+            return 1; /* float intermediates: terminal RDF* recomputes */
         default:
             return 0;
         }
     }
-    /* MRRC reads: hw1=0xEC50|Rt2, hw2=Rt<<12|0x400|opc1<<4|CRm */
-    if ((upper & 0xFFF0) == 0xEC50 && (lower & 0x0F00) == 0x0400) {
+    /* MRRC reads: hw1=0xEC50|Rt2 */
+    if ((upper & 0xFFF0) == 0xEC50) {
         int Rt = (lower >> 12) & 0xF, Rt2 = upper & 0xF;
         int opc1 = (lower >> 4) & 0xF, crm = lower & 0xF;
-        double X = dcp_as_double(cpu.dcp_x), Y = dcp_as_double(cpu.dcp_y);
-        if (opc1 == 0) {
-            uint64_t v = 0;
-            if (crm == 8) v = cpu.dcp_x;
-            else if (crm == 9) v = cpu.dcp_y;
-            else if (crm == 10) v = cpu.dcp_ef;
-            else return 0;
-            if (Rt != 15) cpu.r[Rt] = (uint32_t)v;
-            if (Rt2 != 15) cpu.r[Rt2] = (uint32_t)(v >> 32);
-            return 1;
-        }
-        if (crm == 4 || crm == 5) {
-            /* RXMS/RYMS: mantissa state (best-effort; no control flow
-             * depends on it in any canned sequence). */
-            uint64_t m = dcp_mantissa(crm == 4 ? X : Y);
-            if (Rt != 15) cpu.r[Rt] = (uint32_t)m;
-            if (Rt2 != 15) cpu.r[Rt2] = (uint32_t)(m >> 32);
-            return 1;
-        }
-        if (crm == 1) {
-            /* RXYH/RYMR/RXMQ halves (best-effort, see above). */
-            uint32_t lo = 0, hi = 0;
-            if (opc1 == 1) { lo = (uint32_t)(cpu.dcp_x >> 32); hi = (uint32_t)(cpu.dcp_y >> 32); }
-            else if (opc1 == 2) { lo = (uint32_t)(cpu.dcp_y >> 32); hi = (uint32_t)cpu.dcp_y; }
-            else if (opc1 == 4) { lo = (uint32_t)(cpu.dcp_x >> 32); hi = (uint32_t)cpu.dcp_x; }
-            else return 0;
-            if (Rt != 15) cpu.r[Rt] = lo;
-            if (Rt2 != 15) cpu.r[Rt2] = hi;
-            return 1;
-        }
-        if (crm == 0) {
-            /* RDDA/RDDS/RDDM/RDDD/RDDQ/RDDG result reads. */
-            double r = 0;
-            int ok = 1;
-            switch (opc1) {
-            case 1: r = X + Y; break;
-            case 3: r = cpu.dcp_from_int ? X : X - Y; break;
-            case 5: r = X * Y; break;
-            case 7: r = X / Y; break;
-            case 9: r = sqrt(X); break;
-            case 11: r = X; break;
-            default: ok = 0; break;
-            }
-            if (!ok) return 0;
-            uint64_t v = dcp_as_bits(r);
-            if (Rt != 15) cpu.r[Rt] = (uint32_t)v;
-            if (Rt2 != 15) cpu.r[Rt2] = (uint32_t)(v >> 32);
-            return 1;
-        }
-        return 0;
+        if (Rt == 13 || Rt2 == 13) return 0;
+        if (dcp_gate_fault(cp)) return 1;
+        return dcp_mrrc_read(Rt, Rt2, opc1, crm, ds);
     }
-    /* MRC reads: upper==0xEE10, hw2=Rt<<12|0x400|(opc2<<5)|CRm */
-    if (upper == 0xEE10 && (lower & 0x0F00) == 0x0400) {
+    /* MRC reads: upper==0xEE10, lower bit4=1 */
+    if (upper == 0xEE10 && (lower & 0x10)) {
         int Rt = (lower >> 12) & 0xF;
         int opc2 = (lower >> 5) & 7, crm = lower & 0xF;
-        double X = dcp_as_double(cpu.dcp_x);
-        if (crm == 0 && opc2 == 0) { /* RXVD: always ready */
-            if (Rt != 15) cpu.r[Rt] = 1;
-            return 1;
-        }
-        if (crm == 0 && opc2 == 1) { /* RCMP */
-            uint32_t fl = dcp_cmp_flags(X, dcp_as_double(cpu.dcp_y));
-            if (Rt == 15) cpu.xpsr = (cpu.xpsr & ~0xF0000000u) | fl;
-            else cpu.r[Rt] = fl;
-            return 1;
-        }
-        if (crm == 2 && opc2 <= 5) { /* RDFA..RDFG: float result */
-            if (Rt != 15) cpu.r[Rt] = dcp_float_bits((float)X);
-            return 1;
-        }
-        if (crm == 3 && opc2 <= 1) { /* RDIC/RDUC */
-            uint32_t iv = opc2 ? dcp_d2u(X, cpu.dcp_rmode) : (uint32_t)dcp_d2i(X, cpu.dcp_rmode);
-            if (Rt != 15) cpu.r[Rt] = iv;
-            return 1;
-        }
-        return 0;
+        if (Rt == 13) return 0;
+        if (dcp_gate_fault(cp)) return 1;
+        return dcp_mrc_read(Rt, opc2, crm, 0, ds);
     }
-    /* CDP ops: hw1=0xEE00|(opc1<<4), hw2=0x0400|(opc2<<5)|CRm */
-    if ((upper & 0xFF00) == 0xEE00 && (lower & 0x0F00) == 0x0400) {
+    /* CDP ops: hw1=0xEE00|(opc1<<4), lower bit4=0 */
+    if ((upper & 0xFF00) == 0xEE00 && !(lower & 0x10)) {
         int opc1 = (upper >> 4) & 0xF;
         int opc2 = (lower >> 5) & 7, crm = lower & 0xF;
-        if (opc1 == 8 && crm == 0 && opc2 == 2) cpu.dcp_rmode = 0; /* NTDC */
-        else if (opc1 == 8 && crm == 0 && opc2 == 3) cpu.dcp_rmode = 1; /* NRDC */
+        if (dcp_gate_fault(cp)) return 1;
+        if (opc1 == 8 && crm == 0 && opc2 == 2) *ds.rmode = 0; /* NTDC */
+        else if (opc1 == 8 && crm == 0 && opc2 == 3) *ds.rmode = 1; /* NRDC */
         /* ADD0/ADD1/SUB1/SQR0/NORM/NRDF/NRDD/NTDC/NRDC/INIT: no-ops here;
          * operands already snapshotted, results computed at reads. */
         return 1;
@@ -1965,31 +3196,87 @@ static int t32_dcp(uint32_t pc, uint16_t upper, uint16_t lower) {
     return 0;
 }
 
-/* DCP group 0x1F (MRC2/MRRC2). Returns 1 if handled, 0 otherwise. */
+/* Non-2 LDC/STC (EC/ED uppers, group 0x1D): Thumb-2 encoding
+ * 1110 110P UDWL Rn / CRd cp# imm8 — the whole EC00..EDFF space
+ * outside the MCRR/MRRC families (EC40/EC50, handled by
+ * t32_gpioc/t32_rcp/t32_dcp above) is coprocessor load/store; no
+ * integer Thumb-2 instruction lives there (LDM/STM/LDRD are
+ * E8/E9). M33 implements no LDC/STC (the CP10/CP11 slices of this
+ * space are the VFP VLDM/VLDR encodings, excluded below), so per
+ * RP2350 SS3.7.4.8.1 — the same rule t32_dcp2 applies to LDC2/STC2:
+ * a present coprocessor (CP0/4/5/7 on RP2350) whose CPACR field is
+ * enabled takes UNDEFINSTR UsageFault; a disabled or absent
+ * coprocessor (CP1/2/3/6/8/9/12-15) takes NOCP. CP5 from a
+ * Non-secure execution (incl. FORCE_CORE_NS) is Secure-only
+ * (SS3.6.2): NOCP, not UNDEFINSTR. Previously EC shapes for
+ * present coprocessors silently NOPped in the EC/EE VFP block and
+ * ED shapes fell through toward the LDM/STM decodes / HardFault;
+ * both now fault with the correct CFSR class. Returns 1 if the
+ * shape was claimed (fault taken), 0 otherwise. */
+static int t32_ldc_stc_non2(uint16_t upper, uint16_t lower) {
+    if (!membus_rp2350_mode) return 0;
+    if ((upper & 0xFE00) != 0xEC00) return 0; /* EC00..EDFF only */
+    if ((upper & 0xFFF0) == 0xEC40 || (upper & 0xFFF0) == 0xEC50)
+        return 0; /* MCRR/MRRC families: handled/absent-faulted elsewhere */
+    int cp = (lower >> 8) & 0xF;
+    if (cp == 10 || cp == 11) return 0; /* VFP load/store space */
+    int present = (cp == 0 || cp == 4 || cp == 5 || cp == 7);
+    if (present && nvic_coproc_enabled(cp) &&
+        !(cp == 5 && tz_core_is_nonsecure()))
+        return coproc_raise_fault(1u << 16, cp, "UNDEFINSTR-LDC1");
+    return coproc_raise_fault(1u << 19, cp, "NOCP-LDC1");
+}
+
+/* Extension ("2") forms, group 0x1F: GPIOC CP0 and RCP CP7 via their
+ * *2 encodings, DCP peek reads (P*) and CDP2 for CP4/CP5.
+ * Returns 1 if handled, 0 otherwise. */
 static int t32_dcp2(uint32_t pc, uint16_t upper, uint16_t lower) {
-    (void)pc;
-    /* MRC2: upper==0xFE10, hw2=Rt<<12|0x400|(opc2<<5)|CRm */
-    if (upper == 0xFE10 && (lower & 0x0F00) == 0x0400) {
+    int cp = (lower >> 8) & 0xF;
+    /* LDC2/STC2 (FC/FD uppers outside the MCRR2/MRRC2 families):
+     * not supported on M33 — SS3.7.4.8.1: a present+enabled
+     * coprocessor (CP0/4/5/7 on RP2350) -> UNDEFINSTR UsageFault;
+     * disabled or absent -> NOCP. Present-set, not cp<=7: an
+     * absent coprocessor (CP1/2/3/6) faults NOCP even if its
+     * CPACR field is set, matching t32_ldc_stc_non2(). */
+    if ((upper & 0xFE00) == 0xFC00 &&
+        (upper & 0xFFF0) != 0xFC40 && (upper & 0xFFF0) != 0xFC50 &&
+        cp != 10 && cp != 11 && membus_rp2350_mode) {
+        int present = (cp == 0 || cp == 4 || cp == 5 || cp == 7);
+        /* CP5 from Non-secure is not an enabled coprocessor there
+         * (SS3.6.2, Secure-only): NOCP, not UNDEFINSTR. The world
+         * includes FORCE_CORE_NS (tz_core_is_nonsecure). */
+        if (present && nvic_coproc_enabled(cp) &&
+            !(cp == 5 && tz_core_is_nonsecure()))
+            return coproc_raise_fault(1u << 16, cp, "UNDEFINSTR-LDC");
+        return coproc_raise_fault(1u << 19, cp, "NOCP-LDC");
+    }
+    if (cp == 0) return t32_gpioc(pc, upper, lower, 1);
+    if (cp == 7) return t32_rcp(pc, upper, lower, 1);
+    if (cp != 4 && cp != 5) return 0;
+    dcp_inst_t ds = dcp_inst(cp);
+    /* MRC2: upper==0xFE10, lower bit4=1 (PXVD/PCMP/PDFA../PDIC) */
+    if (upper == 0xFE10 && (lower & 0x10)) {
         int Rt = (lower >> 12) & 0xF;
         int opc2 = (lower >> 5) & 7, crm = lower & 0xF;
-        if (crm == 0 && opc2 == 1) { /* PCMP: never engaged */
-            if (Rt == 15) cpu.xpsr &= ~FLAG_N;
-            else cpu.r[Rt] = 0;
-            return 1;
-        }
-        return 0;
+        if (Rt == 13) return 0;
+        if (dcp_gate_fault(cp)) return 1;
+        return dcp_mrc_read(Rt, opc2, crm, 1, ds);
     }
-    /* MRRC2: hw1=0xFC50|Rt2, hw2=Rt<<12|0x400|opc1<<4|CRm */
-    if ((upper & 0xFFF0) == 0xFC50 && (lower & 0x0F00) == 0x0400) {
+    /* MRRC2: hw1=0xFC50|Rt2 (PXMD/PYMD/PEFD/PXMS/PXYH/PDDA..) */
+    if ((upper & 0xFFF0) == 0xFC50) {
         int Rt = (lower >> 12) & 0xF, Rt2 = upper & 0xF;
         int opc1 = (lower >> 4) & 0xF, crm = lower & 0xF;
-        uint64_t v = 0;
-        if (opc1 == 0 && crm == 8) v = cpu.dcp_x;         /* PXMD */
-        else if (opc1 == 0 && crm == 9) v = cpu.dcp_y;    /* PYMD */
-        else if (opc1 == 0 && crm == 10) v = cpu.dcp_ef;  /* PEFD */
-        else return 0;
-        if (Rt != 15) cpu.r[Rt] = (uint32_t)v;
-        if (Rt2 != 15) cpu.r[Rt2] = (uint32_t)(v >> 32);
+        if (Rt == 13 || Rt2 == 13) return 0;
+        if (dcp_gate_fault(cp)) return 1;
+        return dcp_mrrc_read(Rt, Rt2, opc1, crm, ds);
+    }
+    /* CDP2: hw1=0xFE00|(opc1<<4), lower bit4=0 */
+    if ((upper & 0xFF00) == 0xFE00 && !(lower & 0x10)) {
+        int opc1 = (upper >> 4) & 0xF;
+        int opc2 = (lower >> 5) & 7, crm = lower & 0xF;
+        if (dcp_gate_fault(cp)) return 1;
+        if (opc1 == 8 && crm == 0 && opc2 == 2) *ds.rmode = 0; /* NTDC2 */
+        else if (opc1 == 8 && crm == 0 && opc2 == 3) *ds.rmode = 1; /* NRDC2 */
         return 1;
     }
     return 0;
@@ -2014,6 +3301,7 @@ static int t32_vfp(uint32_t pc, uint16_t upper, uint16_t lower) {
      * so match (upper&0x0FE0)==0x0C40 to cover both (0x0C50 missed EC45
      * and silently dropped `vmov Dm, Rt, Rt2`). */
     if ((upper & 0x0FE0) == 0x0C40 && (lower & 0x0FF0) == 0x0B10) {
+        if (coproc_gate_fault(10)) return 1;
         int dir = (upper >> 4) & 1; /* 1: Rt,Rt2 <- Dm, 0: Dm <- Rt,Rt2 */
         int Rt = (lower >> 12) & 0xF, Rt2 = upper & 0xF, Dm = lower & 0xF;
         if (dir) {
@@ -2031,6 +3319,7 @@ static int t32_vfp(uint32_t pc, uint16_t upper, uint16_t lower) {
     if (is_vfp_ls &&
         (((upper & 0x0F00) == 0x0C00) ||
          (((upper >> 5) & 1) && ((upper & 0x0F00) == 0x0D00)))) {
+        if (coproc_gate_fault(10)) return 1;
         int U = (upper >> 7) & 1, P = (upper >> 8) & 1;
         int Ld = (upper >> 4) & 1, Rn = upper & 0xF;
         int is64 = (sub == 0xB);
@@ -2057,6 +3346,7 @@ static int t32_vfp(uint32_t pc, uint16_t upper, uint16_t lower) {
     /* ED single (W==0): VLDR/VSTR */
     if ((upper & 0x0F00) == 0x0D00) {
         if (sub != 0xA && sub != 0xB) return 0;
+        if (coproc_gate_fault(10)) return 1;
         int is64 = (sub == 0xB);
         int U = (upper >> 7) & 1, W = (upper >> 5) & 1;
         int Ld = (upper >> 4) & 1, Rn = upper & 0xF;
@@ -2088,6 +3378,7 @@ static int t32_vfp(uint32_t pc, uint16_t upper, uint16_t lower) {
 
     /* EE group */
     if ((upper & 0x0F00) != 0x0E00) return 0;
+    if (coproc_gate_fault(10)) return 1;
     {
         int u74 = (upper >> 4) & 0xF;   /* includes D bit */
         int Sd = vfp_Sd(upper, lower);
@@ -2162,25 +3453,57 @@ static int t32_vfp(uint32_t pc, uint16_t upper, uint16_t lower) {
                 float n = vfp_in32s(Sn), m = vfp_in32s(Sm), d = vfp_in32s(Sd);
                 double dn = (double)n, dm = (double)m, da = (double)d;
                 float r;
+                /* Exact integer path for finite lanes (see the soft-float
+                 * block above); Inf/NaN lanes keep the legacy double path. */
+                int finite = isfinite(n) && isfinite(m) && isfinite(d);
                 switch (opc3) {
                 case 0: case 1: case 5: case 6: {
                     double a1 = negacc ? -da : da;
                     if (fused) {
-                        double dd = a1 + (N ? -dn * dm : dn * dm);
-                        r = vfp_finish32(dd, vfp_nan32(d, n, m), 0);
+                        if (finite) {
+                            int sa, sm, sd; uint32_t ma, mb, mc; int ea, eb, ec;
+                            vfp_dec32(vfp_flt_bits(n), &sa, &ma, &ea);
+                            vfp_dec32(vfp_flt_bits(m), &sm, &mb, &eb);
+                            vfp_dec32(vfp_flt_bits(d), &sd, &mc, &ec);
+                            r = vfp_flt(vfp_f32_fma_int(sa ^ sm ^ N, ma, ea,
+                                                         mb, eb,
+                                                         sd ^ (negacc ? 1 : 0), mc, ec));
+                        } else {
+                            double dd = a1 + (N ? -dn * dm : dn * dm);
+                            r = vfp_finish32(dd, vfp_nan32(d, n, m), 0);
+                        }
                     } else {
-                        float prod = vfp_finish32(N ? -dn * dm : dn * dm,
-                                                  vfp_nan32(n, m, 0.0f), 0);
-                        r = vfp_finish32(a1 + (double)prod,
-                                         vfp_nan32(vfp_flt(vfp_flt_bits(d) ^
-                                             (negacc ? 0x80000000u : 0)), prod, 0.0f), 0);
+                        int done = 0;
+                        if (finite) {
+                            uint32_t pb = vfp_f32_mul_int(N ? -n : n, m);
+                            if ((pb & 0x7F800000u) != 0x7F800000u) {
+                                r = vfp_flt(vfp_f32_add_int(vfp_flt(pb), negacc ? -d : d, 0));
+                                done = 1;
+                            }
+                        }
+                        if (!done) {
+                            float prod = vfp_finish32(N ? -dn * dm : dn * dm,
+                                                      vfp_nan32(n, m, 0.0f), 0);
+                            r = vfp_finish32(a1 + (double)prod,
+                                             vfp_nan32(vfp_flt(vfp_flt_bits(d) ^
+                                                 (negacc ? 0x80000000u : 0)), prod, 0.0f), 0);
+                        }
                     }
                     break;
                 }
-                case 2: r = vfp_finish32(N ? -dn * dm : dn * dm, vfp_nan32(n, m, 0.0f), 0); break;
-                case 3: r = vfp_finish32(N ? dn - dm : dn + dm, vfp_nan32(n, m, 0.0f), 0); break;
-                case 4: r = vfp_finish32(dn / dm, vfp_nan32(n, m, 0.0f),
-                                         dm == 0.0 && n != 0.0f && !isnan(n)); break;
+                case 2:
+                    r = finite ? vfp_flt(vfp_f32_mul_int(N ? -n : n, m))
+                               : vfp_finish32(N ? -dn * dm : dn * dm, vfp_nan32(n, m, 0.0f), 0);
+                    break;
+                case 3:
+                    r = finite ? vfp_flt(vfp_f32_add_int(n, m, N))
+                               : vfp_finish32(N ? dn - dm : dn + dm, vfp_nan32(n, m, 0.0f), 0);
+                    break;
+                case 4:
+                    r = (finite && m != 0.0f) ? vfp_flt(vfp_f32_div_int(n, m))
+                               : vfp_finish32(dn / dm, vfp_nan32(n, m, 0.0f),
+                                         dm == 0.0 && n != 0.0f && !isnan(n));
+                    break;
                 default: r = 0; break;
                 }
                 vfp_f_set(Sd, r);
@@ -2193,40 +3516,52 @@ static int t32_vfp(uint32_t pc, uint16_t upper, uint16_t lower) {
                 case 0: case 1: case 5: case 6: {
                     double a1 = negacc ? -d : d;
                     if (fused) {
-                        r = fma(N ? -n : n, m, a1);
-                        long double exact = fmal(N ? -(long double)n : (long double)n,
-                                                 (long double)m, (long double)a1);
-                        r = vfp_finish64(vfp_finish64_rm(r, exact), vfp_nan64(d, n, m), 0, src_finite);
+                        double x = N ? -n : n;
+                        r = fma(x, m, a1);
+                        int swr = (isfinite(r) && isfinite(x) &&
+                                   isfinite(m) && isfinite(a1))
+                                  ? vfp_f64_fma_resid(x, m, a1, r) : 0;
+                        r = vfp_finish64(vfp_finish64_rm_sw(r, swr, isfinite(x) && isfinite(m) && isfinite(a1)), vfp_nan64(d, n, m), 0, src_finite);
                     } else {
-                        double prod = vfp_finish64(N ? -n * m : n * m,
+                        double x = N ? -n : n;
+                        double pd = x * m;
+                        int swr1 = (isfinite(pd) && isfinite(x) && isfinite(m))
+                                   ? vfp_f64_mul_resid(x, m, pd) : 0;
+                        double prod = vfp_finish64(vfp_finish64_rm_sw(pd, swr1, isfinite(x) && isfinite(m)),
                                                    vfp_nan64(n, m, 0.0), 0,
                                                    isfinite(n) && isfinite(m));
-                        r = vfp_finish64(a1 + prod,
+                        double sd = a1 + prod;
+                        int swr2 = (isfinite(sd) && isfinite(a1) && isfinite(prod))
+                                   ? vfp_f64_add_resid(a1, prod) : 0;
+                        r = vfp_finish64(vfp_finish64_rm_sw(sd, swr2, isfinite(a1) && isfinite(x) && isfinite(m)),
                                          vfp_nan64(negacc ? -d : d, prod, 0.0), 0,
                                          src_finite);
                     }
                     break;
                 }
                 case 2: {
-                    double px = N ? -n * m : n * m;
-                    long double exact = N ? -(long double)n * (long double)m
-                                          : (long double)n * (long double)m;
-                    r = vfp_finish64(vfp_finish64_rm(px, exact), vfp_nan64(n, m, 0.0), 0,
+                    double x = N ? -n : n;
+                    double px = x * m;
+                    int swr = (isfinite(px) && isfinite(x) && isfinite(m))
+                              ? vfp_f64_mul_resid(x, m, px) : 0;
+                    r = vfp_finish64(vfp_finish64_rm_sw(px, swr, isfinite(n) && isfinite(m)), vfp_nan64(n, m, 0.0), 0,
                                      isfinite(n) && isfinite(m));
                     break;
                 }
                 case 3: {
                     double sx = N ? n - m : n + m;
-                    long double exact = N ? (long double)n - (long double)m
-                                          : (long double)n + (long double)m;
-                    r = vfp_finish64(vfp_finish64_rm(sx, exact), vfp_nan64(n, m, 0.0), 0,
+                    int swr = (isfinite(sx) && isfinite(n) && isfinite(m))
+                              ? vfp_f64_add_resid(n, N ? -m : m) : 0;
+                    r = vfp_finish64(vfp_finish64_rm_sw(sx, swr, isfinite(n) && isfinite(m)), vfp_nan64(n, m, 0.0), 0,
                                      isfinite(n) && isfinite(m));
                     break;
                 }
                 case 4: {
                     int div0 = (m == 0.0 && n != 0.0 && isfinite(n));
-                    long double exact = (long double)n / (long double)m;
-                    r = vfp_finish64(vfp_finish64_rm(n / m, exact), vfp_nan64(n, m, 0.0), div0,
+                    double rn = n / m;
+                    int swr = (isfinite(rn) && isfinite(n) && isfinite(m) && m != 0.0)
+                              ? vfp_f64_div_resid(n, m, rn) : 0;
+                    r = vfp_finish64(vfp_finish64_rm_sw(rn, swr, isfinite(n) && isfinite(m)), vfp_nan64(n, m, 0.0), div0,
                                      div0 ? 0 : (isfinite(n) && isfinite(m)));
                     break;
                 }
@@ -2292,17 +3627,26 @@ static int t32_vfp(uint32_t pc, uint16_t upper, uint16_t lower) {
                 int sel = (((opD & 1) << 1) | ((lower >> 7) & 1));
                 if (!sz64) {
                     float m = vfp_in32s(Sm);
-                    double r = (double)m;
-                    if (sel == 2) r = -(double)m;
-                    else if (sel == 1) r = fabs((double)m);
-                    else if (sel == 3) r = sqrt((double)m);
-                    vfp_f_set(Sd, vfp_finish32(r, vfp_nan32(m, 0.0f, 0.0f), 0));
+                    if (sel == 3 && isfinite(m) && m >= 0.0f) {
+                        vfp_s_set(Sd, vfp_f32_sqrt_int(m));
+                    } else {
+                        double r = (double)m;
+                        if (sel == 2) r = -(double)m;
+                        else if (sel == 1) r = fabs((double)m);
+                        else if (sel == 3) r = sqrt((double)m);
+                        vfp_f_set(Sd, vfp_finish32(r, vfp_nan32(m, 0.0f, 0.0f), 0));
+                    }
                 } else {
                     double m = vfp_in64d(Dm);
                     double r = m;
                     if (sel == 2) r = -m;
                     else if (sel == 1) r = fabs(m);
-                    else if (sel == 3) r = sqrt(m);
+                    else if (sel == 3) {
+                        r = sqrt(m);
+                        int swr = (isfinite(r) && isfinite(m) && m >= 0.0)
+                                  ? vfp_f64_sqrt_resid(m, r) : 0;
+                        r = vfp_finish64_rm_sw(r, swr, isfinite(m));
+                    }
                     vfp_d_set(Dd, vfp_dbl_bits(vfp_finish64(r, vfp_nan64(m, 0.0, 0.0),
                                                             0, isfinite(m))));
                 }
@@ -2792,10 +4136,22 @@ static double vfp_maxnm64(double a, double b, int is_min) {
 /* FE-space F32/F64 ops (group 0x1F): VSEL (U[7]=0), VMAXNM/VMINNM
  * (U[7]=1, U[5:4]=00, 3-reg), VRINTN/P/M + VCVTA/N (U[7:4] 1111
  * D-masked, opD=U[3:0] 9/10/11/12/13). Returns 1 if FE FPU-shaped. */
+/* CPACR gate for VFP (CP10/CP11): raise UsageFault NOCP when the
+ * current world's bank (or NSACR in Non-secure state) denies access.
+ * Default reset state allows everything (see cpacr_vfp_allowed). */
+static int t32_cpacr_fault(void) {
+    nvic_raise_fault(EXC_USAGEFAULT, (1u << 19)); /* UFSR.NOCP */
+    cpu_exception_entry(EXC_USAGEFAULT);
+    tz_fault_redirect = 1;
+    tz_fault_handler_pc = cpu.r[15];
+    return 1;
+}
+
 static int t32_vsel(uint32_t pc, uint16_t upper, uint16_t lower) {
     (void)pc;
     if ((upper & 0xFF00) != 0xFE00) return 0;
     if (((lower >> 9) & 7) != 5) return 0;
+    if (coproc_gate_fault(10)) return 1;
     int sz64 = (lower >> 8) & 1;
     int Sd = vfp_Sd(upper, lower);
     int Sn = vfp_Sn(upper, lower);
@@ -2865,6 +4221,44 @@ int thumb32_step(uint32_t pc, uint16_t upper, uint16_t lower) {
     /* Group 11101: E8xx-EFxx                                              */
     /* ------------------------------------------------------------------ */
     if (top5 == 0x1D) {
+        /* ARMv8-M SG (Secure Gateway veneer): palindromic encoding
+         * 0xE97F 0xE97F. Fetched by Non-secure code only from an NSC
+         * region (cpu_step fetch gate admits exactly this word pair
+         * there); executing it enters the Secure world. In Secure
+         * state SG is a NOP. SG executed in Non-secure state from a
+         * non-NSC region SecureFaults (INVTRAN). Outside RP2350 mode
+         * SG is a NOP (no TZ state exists).
+         *
+         * World keying here is deliberately the BANKED state
+         * (cpu.is_nonsecure), NOT tz_core_is_nonsecure(): the ARM
+         * SG pseudocode branches on the processor's current
+         * security state — Secure => NOP, Non-secure => transition
+         * (NSC) or INVTRAN SecureFault (non-NSC) — and that state
+         * is the banked one SG/BXNS/EXC_RETURN/reset transition.
+         * ACCESSCTRL.FORCE_CORE_NS is an RP2350 fabric force on
+         * core 1's *accesses* (nvic.c world-model note: it forces
+         * accesses, not the core's state): it is not banked, no
+         * core transition reads/writes it, and clearing it takes a
+         * Secure-Privileged ACCESSCTRL write. Keying SG on
+         * tz_core_is_nonsecure() would instead fault INVTRAN for
+         * SG executed by a genuinely Secure-state (forced) core in
+         * a non-NSC region, where silicon executes it as a NOP.
+         * Access-attribution checks (fetch/data gates, coproc
+         * instance/bank selection) do use tz_core_is_nonsecure();
+         * SG execution uses the banked state it transitions. On a
+         * forced core an NSC SG with stored state Non-secure still
+         * transitions the banked state to Secure, but tz accesses
+         * remain Non-secure while FORCE is set. Pinned by
+         * test_misc2_sg_force_core_ns. */
+        if (upper == 0xE97Fu && lower == 0xE97Fu) {
+            if (membus_rp2350_mode && cpu.is_nonsecure) {
+                if (sau_attr(pc) == 2)
+                    cpu.is_nonsecure = 0;
+                else
+                    tz_raise_secure_fault(pc, SFSR_INVTRAN);
+            }
+            return 1;
+        }
         /* MVE-Helium vector shapes (EE/EF/FE uppers) precede the scalar
          * coprocessor decodes below (VLDRW/VSTRW share ED shapes with
          * VFP single loads; VDUP/VADDV/VMLAVA share EE shapes). */
@@ -2872,9 +4266,18 @@ int thumb32_step(uint32_t pc, uint16_t upper, uint16_t lower) {
         /* DSP pack/saturate (EACx PKH, F32x/F3Ax SSAT16/USAT16) precede
          * the DCP/VFP coprocessor shapes in this group. */
         if (t32_misc(pc, upper, lower)) return 1;
-        /* DCP double-coprocessorbundle first (MCRR/MRRC/CDP/MRC shapes are
-         * disjoint from VFP's by lower[11:8]: 0x4 vs 0xA/B/F). */
+        /* RP2350 device coprocessors first (disjoint from VFP's by
+         * lower[11:8]: CP0 GPIOC=0x0, DCP=0x4/0x5, RCP=0x7 vs
+         * VFP=0xA/0xB). */
+        if (t32_gpioc(pc, upper, lower, 0)) return 1;
+        if (t32_rcp(pc, upper, lower, 0)) return 1;
+        /* DCP double-coprocessorbundle (MCRR/MRRC/CDP/MRC shapes). */
         if (t32_dcp(pc, upper, lower)) return 1;
+        /* Non-2 LDC/STC in the EC/ED area (present+enabled ->
+         * UNDEFINSTR, disabled/absent -> NOCP; CP10/11 VFP slices
+         * excluded). Must precede the EC VFP block below, which
+         * would otherwise swallow them as silent NOPs. */
+        if (t32_ldc_stc_non2(upper, lower)) return 1;
         /* VFP single/double-precision (M33 FPU): real execution via
          * t32_vfp; unrecognized coprocessor shapes stay NOP (previous
          * behavior: the blanket skip below also covered MVE etc.).
@@ -2887,14 +4290,34 @@ int thumb32_step(uint32_t pc, uint16_t upper, uint16_t lower) {
          * decodes below. t32_vfp returns 0 for non-VFP ED shapes so
          * they keep falling through to LDM/STM. */
         if ((upper & 0xFC00) == 0xEC00 || (upper & 0xFE00) == 0xEE00) {
+            /* Absent coprocessors (RP2350 implements only CP0/4/5/7
+             * + FPU CP10/11, SS3.6): NOCP fault per SS3.7.4.8.1
+             * instead of the historical silent NOP. CP10/11 shapes
+             * t32_vfp declines keep the NOP (unimplemented VFP/NEON
+             * encodings — different gap, documented in FEATURES). */
+            {
+                int ecp = (lower >> 8) & 0xF;
+                if (ecp != 0 && ecp != 4 && ecp != 5 && ecp != 7 &&
+                    ecp != 10 && ecp != 11) {
+                    if (coproc_absent_fault(ecp)) return 1;
+                }
+            }
             /* EC/EE = VFP (t32_dcp already ran above and declined, so
              * this is not a DCP MCRR/MRRC shape — run VFP
              * unconditionally). EE covers vmov.f32 immediate (EEB3)
-             * and the vcvt/arith/vsel DP shapes. */
+             * and the vcvt/arith/vsel DP shapes. CPACR (CP10/CP11,
+             * banked by world) gates execution; default allows. */
+            if (!cpacr_vfp_allowed()) return t32_cpacr_fault();
             t32_vfp(pc, upper, lower);
             return 1;
         }
         if ((upper & 0xFF00) == 0xED00) {
+            /* ED VFP load/store shapes carry sub==0xA/0xB in
+             * lower[11:8]; other ED shapes fall through below and
+             * must not be CPACR-gated. */
+            int ed_sub = (lower >> 8) & 0xF;
+            if ((ed_sub == 0xA || ed_sub == 0xB) && !cpacr_vfp_allowed())
+                return t32_cpacr_fault();
             if (t32_vfp(pc, upper, lower)) return 1;
             /* else fall through to TT / exclusives / LDM/STM below */
         }
@@ -2920,9 +4343,18 @@ int thumb32_step(uint32_t pc, uint16_t upper, uint16_t lower) {
          * upper = 0xE8C0|Rn (STREX) or 0xE8D0|Rn (LDAEX);
          * lower = Rt:1111:01sz:Rd for STREX, Rt:1111:11sz:1111 for LDAEX
          * (sz: 00=byte 01=half 10=word). */
+        /* Both bit[7] forms decode here: plain exclusive (bit7=0:
+         * STREXB/H, LDREXB/H) and release/acquire exclusive
+         * (bit7=1: STLEXB/H, LDAEXB/H, STLEX/LDAEX word — the SDK
+         * spin_lock_try_unsafe pair, e.g. STLEX E8C0 3FE1). The old
+         * equality guard rejected the bit7=1 stores and bit7=0 loads,
+         * falling into LDRD/STRD and corrupting the lock word
+         * (pico-snesPlus PSRAM GetInstance spinlock deadlock). Bit6=1
+         * keeps LDAB/STLB/LDAR/STLR (bit6=0, unconditional stores) with
+         * the block below — gating those on a reservation breaks STLB. */
         if (((upper & 0xFFF0) == 0xE8C0 || (upper & 0xFFF0) == 0xE8D0) &&
             (lower & 0x0F00) == 0x0F00 &&
-            (((upper & 0x0010) != 0) == ((lower & 0x0080) != 0))) {
+            ((lower & 0x0040) != 0) && (((lower >> 4) & 0x3) <= 2)) {
             int is_load = (upper & 0x0010) != 0;
             int sz = (lower >> 4) & 0x3;
             int Rn = upper & 0xF;
@@ -3098,6 +4530,11 @@ int thumb32_step(uint32_t pc, uint16_t upper, uint16_t lower) {
         if (t32_dcp2(pc, upper, lower)) return 1;
         /* VSEL.F32 (M33 FPU, FE uppers): select on APSR flags. Must
          * precede misc/ldst: as LDR.W it would corrupt memory. */
+        /* VSEL gated on its entry predicate so declined FE shapes
+         * still fall through ungated. */
+        if ((upper & 0xFF00) == 0xFE00 && ((lower >> 9) & 7) == 5 &&
+            !cpacr_vfp_allowed())
+            return t32_cpacr_fault();
         if (t32_vsel(pc, upper, lower)) return 1;
         /* Check misc 32-bit first (SDIV, UDIV, MUL, CLZ etc.) */
         if (t32_misc(pc, upper, lower)) return 1;

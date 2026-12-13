@@ -85,23 +85,39 @@ typedef struct {
 
 static int spimirror_frame_idx = 0;
 
+/* Firmware-provenance byte reversal (browser-pack SPI driver bit-
+ * reverses MOSI in software). OFF by default: the mirror is
+ * byte-verbatim. The runner enables it ONLY from explicit firmware
+ * provenance metadata (compile source == browser pack) via
+ * picoemu_spimirror_set_byte_reverse(); never heuristically, never
+ * globally. Cleared by spimirror_reset() on every firmware load. */
+static int spimirror_byte_reverse = 0;
+static uint8_t spimirror_rev8(uint8_t v) {
+    v = (uint8_t)(((v & 0x55u) << 1) | ((v >> 1) & 0x55u));
+    v = (uint8_t)(((v & 0x33u) << 2) | ((v >> 2) & 0x33u));
+    v = (uint8_t)((v << 4) | (v >> 4));
+    return v;
+}
+void picoemu_spimirror_set_byte_reverse(int en) { spimirror_byte_reverse = en ? 1 : 0; }
+int picoemu_spimirror_byte_reverse(void) { return spimirror_byte_reverse; }
+
 static uint8_t spimirror_spi_xfer(void *ctx, uint8_t mosi) {
     (void)ctx;
-    (void)ctx;
-    spimirror_push((uint16_t)mosi);
+    uint8_t m = spimirror_byte_reverse ? spimirror_rev8(mosi) : mosi;
+    spimirror_push((uint16_t)m);
     /* Synchronous JS model answer for THIS byte (when registered). The
      * ring entry above remains the observer/protocol-lane record; the
      * runner must not re-exchange drained bytes when the hook is live
      * (it checks its own registration flag). */
-    int jr = spimirror_js_xfer(mosi, spimirror_frame_idx++);
-    if (jr >= 0) return (uint8_t)jr;
-    if (spimirror_inj_tail != spimirror_inj_head) {
-        uint8_t v = spimirror_inject[spimirror_inj_tail %
-                                     SPIMIRROR_INJECT_SIZE];
+    int jr = spimirror_js_xfer(m, spimirror_frame_idx++);
+    uint8_t miso;
+    if (jr >= 0) miso = (uint8_t)jr;
+    else if (spimirror_inj_tail != spimirror_inj_head) {
+        miso = spimirror_inject[spimirror_inj_tail %
+                                SPIMIRROR_INJECT_SIZE];
         spimirror_inj_tail++;
-        return v;
-    }
-    return 0xFF;  /* idle bus pulls high (matches sdcard model) */
+    } else miso = 0xFF;  /* idle bus pulls high (matches sdcard model) */
+    return spimirror_byte_reverse ? spimirror_rev8(miso) : miso;
 }
 
 static void spimirror_spi_cs(void *ctx, int cs_active) {
@@ -127,6 +143,7 @@ void spimirror_reset(void) {
     spimirror_inj_head = spimirror_inj_tail = 0;
     spimirror_last_cs[0] = spimirror_last_cs[1] = -1;
     spimirror_frame_idx = 0;
+    spimirror_byte_reverse = 0; /* provenance is per-firmware-load */
 }
 
 int picoemu_spimirror_pending(void) {

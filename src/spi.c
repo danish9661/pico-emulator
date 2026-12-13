@@ -116,7 +116,20 @@ static void spi_execute_transfers(spi_state_t *s) {
                     rx_push(s, miso);
             }
         } else {
-            rx_push(s, 0);
+            /* No device attached: MISO reads 0 in this model, but
+             * DMA RX channels must still be fed so SPI DMA transfers
+             * complete (async_spi done-flag waits hang otherwise —
+             * observed on CircuitPython MacroPad RP2040 boot). */
+            if (wide) {
+                int fed_hi = dma_spi_rx_feed(spi_num, 0);
+                int fed_lo = dma_spi_rx_feed(spi_num, 0);
+                if (!fed_hi && !fed_lo) rx_push(s, 0);
+                else if (!fed_hi) rx_push(s, 0);
+                else if (!fed_lo) rx_push(s, 0);
+            } else {
+                if (!dma_spi_rx_feed(spi_num, 0))
+                    rx_push(s, 0);
+            }
         }
     }
 }
@@ -280,6 +293,16 @@ void spi_attach_device(int spi_num, spi_device_xfer_fn xfer,
     spi_state[spi_num].device.xfer = xfer;
     spi_state[spi_num].device.cs = cs;
     spi_state[spi_num].device.ctx = ctx;
+}
+
+void spi_detach_device_if(int spi_num, void *ctx) {
+    if (spi_num < 0 || spi_num > 1) return;
+    spi_state_t *s = &spi_state[spi_num];
+    if (s->device.ctx == ctx) {
+        s->device.xfer = NULL;
+        s->device.cs = NULL;
+        s->device.ctx = NULL;
+    }
 }
 
 void spi_detach_all_devices(void) {

@@ -135,9 +135,12 @@ int load_uf2(const char *filename) {
          * backing it wrote EF EF EF EF over real flash words, clobbering
          * the vector table (SP=0x20082000 read back as 0x10000111, so
          * boot jumped to +0x100 garbage instead of the reset vector).
-         * Skip them — the real arch blocks follow. */
+         * Skip ONLY that pad block: west/Zephyr UF2s mark every payload
+         * block Absolute (0xE48BFF57) at real flash addresses — those
+         * must load (arch then comes from the picobin IMAGE_TYPE). */
         if ((block.flags & UF2_FLAG_FAMILY_PRESENT) &&
-            block.file_size == UF2_FAMILY_RP2350_ABS) {
+            block.file_size == UF2_FAMILY_RP2350_ABS &&
+            block.target_addr == 0x10FFFF00u) {
             fprintf(stderr, "[LOADER] Skipping RP2350_ABS pad block %d\n",
                     blocks_total);
             continue;
@@ -177,9 +180,29 @@ int load_uf2(const char *filename) {
      * RISC-V blocks keep the family-derived arch. (ELF loads get
      * the same priority from e_machine in elf.c.) */
     if (blocks_loaded > 0) {
-        picobin_info_t pbi = picobin_scan(cpu.flash, 4096);
+        /* Two-phase scan: legacy 4 KiB chain window first, then —
+         * only if that window carried a PARTITION_TABLE — partition
+         * selection over the whole flash backing store, so a
+         * partitioned image whose bootable partition starts at
+         * sector >= 1 still determines the arch. cpu.flash is
+         * FLASH_SIZE_MAX bytes (uf2_block_flash_offset bounds every
+         * write likewise); images without a table return the
+         * legacy picobin_scan(…, 4096) result unchanged. */
+        picobin_info_t pbi = picobin_scan_arch_extended(cpu.flash,
+                                                        FLASH_SIZE_MAX,
+                                                        4096, -1);
         int picobin_arch = FW_ARCH_UNKNOWN;
-        if (pbi.has_riscv_block && !pbi.has_arm_block) {
+        if (pbi.selected_partition >= 0) {
+            /* Partition-selected block is authoritative: the legacy
+             * chain summary describes only the sector-0 blocks and
+             * may name the other arch (a chained legacy block must
+             * not outvote the partition that would actually boot). */
+            if (pbi.is_riscv) {
+                picobin_arch = FW_ARCH_RV32;
+            } else if (pbi.is_arm) {
+                picobin_arch = pbi.is_rp2350 ? FW_ARCH_ARM_M33 : FW_ARCH_ARM_M0P;
+            }
+        } else if (pbi.has_riscv_block && !pbi.has_arm_block) {
             picobin_arch = FW_ARCH_RV32;
         } else if (pbi.has_arm_block && !pbi.has_riscv_block) {
             picobin_arch = pbi.is_rp2350 ? FW_ARCH_ARM_M33 : FW_ARCH_ARM_M0P;

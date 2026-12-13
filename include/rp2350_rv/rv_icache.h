@@ -35,7 +35,11 @@ enum {
     RVCLS_OP_LUI, RVCLS_OP_AUIPC, RVCLS_OP_JAL, RVCLS_OP_JALR,
     RVCLS_OP_BRANCH, RVCLS_OP_LOAD, RVCLS_OP_STORE,
     RVCLS_OP_IMM, RVCLS_OP_REG,
+    RVCLS_OP_REGX,  /* OP with funct7 in {0x01 M-ext, 0x10 Zba, 0x05 Zbb min/max,
+                       0x04 Zbkb pack, 0x14/0x24/0x34 Zbs} (f7 in imm) */
+    RVCLS_OP_IMMX,  /* OP-IMM Zbb/Zbs shifts (funct7 in imm>>5) */
     RVCLS_SYSTEM,   /* CSR ops + ECALL/EBREAK/WFI/MRET (f3-discriminated) */
+    RVCLS_FENCE,    /* MISC-MEM: FENCE / FENCE.I (NOP in this model) */
     RVCLS_COUNT
 };
 
@@ -196,6 +200,8 @@ static inline void rv_icache_predecode(rv_icache_entry_t *e) {
                 e->cls = (e->rs2 == 0) ? RVCLS_C_JR : RVCLS_C_MV;
             } else if (e->rs2 != 0) {
                 e->cls = RVCLS_C_ADD;
+            } else if (e->rd != 0) {
+                e->cls = RVCLS_C_JALR; /* jalr x1, rs1(=rd field), 0 */
             }
         }
         return;
@@ -236,13 +242,27 @@ static inline void rv_icache_predecode(rv_icache_entry_t *e) {
         if (imm & (1 << 11)) imm |= (int32_t)0xFFFFF000;
         e->imm = imm; e->cls = RVCLS_OP_STORE; break;
     }
-    case 0x13: e->imm = (int32_t)ins >> 20; e->cls = RVCLS_OP_IMM; break;
+    case 0x13: {
+        int32_t imm = (int32_t)ins >> 20;
+        uint32_t f7 = (uint32_t)imm >> 5;
+        e->imm = imm;
+        e->cls = RVCLS_OP_IMM;
+        /* Zbb/Zbs shift forms (funct3 1/5) get their own class */
+        if ((e->f3 == 1 || e->f3 == 5) && f7 != 0 && f7 != 0x20)
+            e->cls = RVCLS_OP_IMMX;
+        break;
+    }
     case 0x33: {
         uint32_t f7 = (ins >> 25) & 0x7F;
         if (f7 == 0 || f7 == 0x20) { e->cls = RVCLS_OP_REG; e->imm = (int32_t)f7; }
+        else if (f7 == 0x01 || f7 == 0x10 || f7 == 0x05 || f7 == 0x04 ||
+                 f7 == 0x14 || f7 == 0x24 || f7 == 0x34) {
+            e->cls = RVCLS_OP_REGX; e->imm = (int32_t)f7;
+        }
         break;
     }
     case 0x73: e->imm = (int32_t)(ins >> 20); e->cls = RVCLS_SYSTEM; break;
+    case 0x0F: e->cls = RVCLS_FENCE; break; /* FENCE / FENCE.I: NOP here */
     default: break;
     }
 }

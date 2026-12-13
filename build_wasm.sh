@@ -36,7 +36,7 @@ SOURCES=(
   src/cpu.c src/instructions.c src/thumb32.c src/membus.c
   src/uf2.c src/elf.c src/gpio.c src/timer.c src/uart.c
   src/spi.c src/i2c.c src/pwm.c src/adc.c src/dma.c
-  src/pio.c src/nvic.c src/clocks.c src/usb.c src/usbdev.c src/savestate.c src/rtc.c
+  src/pio.c src/nvic.c src/clocks.c src/usb.c src/usbdev.c src/savestate.c src/secureboot.c src/qspidev.c src/swd.c src/rtc.c
   src/rom.c src/gdb.c src/storage.c src/sdcard.c src/emmc.c
   src/fatfs.c src/w5500.c src/w6300.c src/enc28j60.c src/bme280.c src/cyw43.c
   src/devtools.c src/vnet.c src/sdd.c src/sdd_thermo.c src/sdd_eeprom.c
@@ -55,24 +55,25 @@ EXPORTS='[
   "_picoemu_write_uart_port","_picoemu_write_usb",
   "_picoemu_uart_active","_picoemu_usb_active",
   "_picoemu_get_gpio","_picoemu_get_gpio_raw","_picoemu_get_gpio_out","_picoemu_get_gpio_oe","_picoemu_set_gpio","_picoemu_set_gpio_input",
-  "_picoemu_gpio_edge_pending","_picoemu_gpio_edge_pop","_picoemu_gpio_edge_mask","_picoemu_gpio_edge_high","_picoemu_gpio_edge_cycle","_picoemu_gpio_edge_drops","_picoemu_gpio_edge_kind","_gpio_edges_reset",
+  "_picoemu_gpio_edge_pending","_picoemu_gpio_edge_pop","_picoemu_gpio_edge_mask","_picoemu_gpio_edge_high","_picoemu_gpio_edge_cycle","_picoemu_gpio_edge_drops","_picoemu_gpio_edge_hi_pending","_picoemu_gpio_edge_hi_pop","_picoemu_gpio_edge_hi_mask","_picoemu_gpio_edge_hi_high","_picoemu_gpio_edge_hi_cycle","_picoemu_gpio_edge_hi_kind","_picoemu_gpio_edge_hi_drops","_picoemu_gpio_edge_kind","_gpio_edges_reset",
   "_picoemu_mem_read32","_picoemu_mem_write32",
   "_picoemu_is_halted","_picoemu_get_core_state","_picoemu_jit_stats","_picoemu_jit_fused_execs",
   "_picoemu_usb_state32",
   "_picoemu_get_flash_ptr","_picoemu_get_sram_ptr",
   "_picoemu_set_cores","_picoemu_get_cores","_picoemu_set_quantum",
   "_picoemu_set_jit","_picoemu_set_debug","_picoemu_set_semihosting",
+  "_picoemu_set_secure_boot","_picoemu_secure_boot_status","_picoemu_set_chip","_picoemu_psram_set_size","_picoemu_swd_attach",
   "_picoemu_flash_save","_picoemu_flash_load","_picoemu_flash_write",
   "_picoemu_sdcard_load","_picoemu_emmc_load",
   "_picoemu_net_enable","_picoemu_net_enable6300","_picoemu_sdd_add","_picoemu_sdd_add_keep","_picoemu_sdd_reset",  "_picoemu_eth_push_rx",
   "_picoemu_jsmirror_pending","_picoemu_jsmirror_drops","_picoemu_jsmirror_pop",
   "_picoemu_jsmirror_set_map","_picoemu_jsmirror_set_regmap",
   "_picoemu_spimirror_pending","_picoemu_spimirror_drops","_picoemu_spimirror_pop",
-  "_picoemu_spimirror_inject",
+  "_picoemu_spimirror_inject","_picoemu_spimirror_set_byte_reverse","_picoemu_spimirror_byte_reverse",
   "_picoemu_adc_set","_picoemu_adc_get","_picoemu_pwm_read","_picoemu_cycle_count","_picoemu_time_us",
   "_picoemu_pio_tx_push","_picoemu_pio_rx_pop","_picoemu_pio_state",
   "_picoemu_eth_pop_tx","_picoemu_eth_set_uplink","_picoemu_wifi_enable","_picoemu_board_eth","_picoemu_board_enc",
-  "_picoemu_bt_hci_enable","_picoemu_bt_hci_pop_tx","_picoemu_bt_hci_push_rx",
+  "_picoemu_bt_hci_enable","_picoemu_bt_hci_pop_tx","_picoemu_bt_hci_push_rx","_picoemu_cyw43_gpio_out",
   "_picoemu_gatt_register_attr",
   "_picoemu_gatt_register_attr128",
   "_picoemu_set_mac",

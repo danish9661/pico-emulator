@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "nvic.h"
 #include "emulator.h"
@@ -39,8 +40,18 @@ void nvic_init(void) {
 mpu_state_t mpu_state;
 sau_state_t sau_state;
 
+/* TZ fault plumbing (defined with the tz_* helpers below). Cleared on
+ * reset so a stale redirect/bypass can never leak into the next boot
+ * or test (reset_cpu() in the suite relies on this). */
+extern int tz_fault_redirect;
+extern int tz_force_secure_entry;
+extern int tz_bypass_depth;
+
 /* Reset NVIC to power-on defaults (both cores) */
 void nvic_reset(void) {
+    tz_fault_redirect = 0;
+    tz_force_secure_entry = 0;
+    tz_bypass_depth = 0;
     for (int c = 0; c < 2; c++) {
         memset(&nvic_states[c], 0, sizeof(nvic_state_t));
         nvic_states[c].enable[0] = 0x0;
@@ -55,6 +66,25 @@ void nvic_reset(void) {
         nvic_states[c].shpr2 = 0;
         nvic_states[c].shpr3 = 0;
         nvic_states[c].pendsv_pending = 0;
+        /* CPACR reset state for the emulator is the post-boot state a
+         * guest actually observes: the RP2350 bootrom enables CP7
+         * (RCP) at entry (bootrom rt0: CPACR = CP7_BITS, NSACR = CP7),
+         * and the pico-sdk runtime_init then RMWs in CP0 (GPIO
+         * coprocessor), CP4 (DCP) and CP10 (VFP). The emulator boots
+         * straight at the guest vector table, so model that combined
+         * state (present coprocessors enabled, 0b11 fields) instead
+         * of chip POR zeroes — otherwise every SDK guest would NOCP
+         * on its first coprocessor instruction before runtime_init
+         * runs. Explicit guest writes still gate (see
+         * nvic_coproc_enabled). CP5 (Non-secure DCP instance) is
+         * enabled alongside CP4. */
+        nvic_states[c].cpacr = (3u << 0) | (3u << 8) | (3u << 10) |
+                               (3u << 14) | (3u << 20) | (3u << 22);
+        nvic_states[c].nsacr = (1u << 7); /* bootrom: NS grant for CP7 */
+        /* NS bank default: FPU pair full-access + NSACR grants, so
+         * NS guests that never program CPACR_NS keep working VFP. */
+        nvic_states[c].cpacr_ns = CPACR_FPU_MASK;
+        nvic_states[c].nsacr |= NSACR_CP10 | NSACR_CP11;
         for (int i = 0; i < NUM_EXTERNAL_IRQS_M33; i++) {
             nvic_states[c].priority[i] = 0;
         }
@@ -234,6 +264,10 @@ void nvic_clear_pending(uint32_t irq) {
     if (irq < NUM_EXTERNAL_IRQS_M33) {
         nvic_state_t *ns = nvic_cur();
         nvic_bit_clear(ns->pending, irq);
+        /* Level lines (SIO FIFO/doorbell) re-assert immediately if
+         * their source condition still holds — this clear point is
+         * also the exception-entry/tail-chain clear in cpu.c. */
+        sio_repend_level_irqs(get_active_core());
         if (cpu.debug_enabled)
             printf("[NVIC] Core %d: Cleared pending IRQ %u (pending now=0x%X)\n",
                    get_active_core(), irq, ns->pending[0]);
@@ -413,6 +447,11 @@ uint32_t nvic_read_register(uint32_t addr) {
                     val |= ICSR_PENDSTSET;
                 if (ns->pendsv_pending)
                     val |= ICSR_PENDSVSET;
+                /* STTNS (bit 24, ARMv8-M): Security state of current
+                 * thread execution. Always 0 (Secure) unless TZ state
+                 * was actually entered, so default reads are unchanged. */
+                if (membus_rp2350_mode && tz_core_is_nonsecure())
+                    val |= (1u << 24);
                 return val;
             }
 
@@ -428,7 +467,7 @@ uint32_t nvic_read_register(uint32_t addr) {
          * VTOR — that path was verified returning cpu.vtor. */
 
         case SCB_AIRCR:
-            return 0x05FA0000;
+            return 0x05FA0000 | (ns->aircr_bfhfnmins ? SCB_AIRCR_BFHFNMINS : 0);
 
         case SCB_SCR:
             return 0;
@@ -466,6 +505,30 @@ uint32_t nvic_read_register(uint32_t addr) {
         case SCB_BFAR:
             if (!membus_rp2350_mode) return 0;
             return ns->bfar;
+
+        case SCB_SFSR:
+            if (!membus_rp2350_mode) return 0;
+            return ns->sfsr;
+
+        case SCB_SFAR:
+            if (!membus_rp2350_mode) return 0;
+            return ns->sfar;
+
+        case SCB_CPACR:
+            /* Banked by current world (ARMv8-M): Secure state reads
+             * CPACR_S, Non-secure state reads CPACR_NS. The world
+             * includes FORCE_CORE_NS (tz_core_is_nonsecure). */
+            if (!membus_rp2350_mode) return 0;
+            return tz_core_is_nonsecure() ? ns->cpacr_ns : ns->cpacr;
+
+        case SCB_CPACR_NS:
+            /* NS-alias instance (0xE002ED88): always the NS bank */
+            if (!membus_rp2350_mode) return 0;
+            return ns->cpacr_ns;
+
+        case SCB_NSACR:
+            if (!membus_rp2350_mode || tz_core_is_nonsecure()) return 0;
+            return ns->nsacr;
 
         case MPU_TYPE:
             /* DREGION=8, IREGION=0 (unified), SEPARATE=0. */
@@ -540,6 +603,8 @@ void nvic_write_register(uint32_t addr, uint32_t val) {
         /* SysTick registers */
         case SYST_CSR:
             st->csr = (st->csr & ~0x7) | (val & 0x7);
+            { static int sytr = -1; if (sytr < 0) sytr = getenv("PICOEMU_SYSTICK_TRACE") ? 1 : 0;
+              if (sytr) fprintf(stderr, "[SYSTICK-TRACE] CSR write core=%d val=0x%08x rvr=%u cvr=%u\n", get_active_core(), val, st->rvr, st->cvr); }
             if (cpu.debug_enabled) {
                 printf("[SYSTICK] Core %d: CSR = 0x%08X (EN=%d TICKINT=%d)\n",
                        get_active_core(), st->csr, (int)(val & 1), (int)((val >> 1) & 1));
@@ -548,6 +613,8 @@ void nvic_write_register(uint32_t addr, uint32_t val) {
         case SYST_RVR:
             st->rvr = val & 0x00FFFFFF;
             st->zero_fired = 0;  /* re-arm zero-reload firing */
+            { static int sytr = -1; if (sytr < 0) sytr = getenv("PICOEMU_SYSTICK_TRACE") ? 1 : 0;
+              if (sytr) fprintf(stderr, "[SYSTICK-TRACE] RVR write core=%d val=0x%08x csr=0x%08x cvr=%u\n", get_active_core(), val, st->csr, st->cvr); }
             break;
         case SYST_CVR:
             st->cvr = 0;
@@ -602,6 +669,9 @@ void nvic_write_register(uint32_t addr, uint32_t val) {
                 uint32_t grp = (addr - NVIC_ICPR) / 4;
                 if (grp < 2) {
                     ns->pending[grp] &= ~val;
+                    /* Clearing a level line's pending bit while its
+                     * condition holds re-asserts it (datasheet). */
+                    sio_repend_level_irqs(get_active_core());
                     if (cpu.debug_enabled)
                         printf("[NVIC] Core %d: Write ICPR%u: 0x%X, pending mask now=0x%X%08X\n",
                                get_active_core(), grp, val, ns->pending[1], ns->pending[0]);
@@ -675,10 +745,10 @@ void nvic_write_register(uint32_t addr, uint32_t val) {
              * enables (MEMFAULTENA/BUSFAULTENA/USGFAULTENA). M0+: stub
              * (PendSV/SysTick via ICSR only). */
             if (!membus_rp2350_mode) break;
-            /* Writable: bits 15 (SVCALLPENDED is RO-pend — accept set),
-             * 18/17/16 enables. Keep others read-only. */
+            /* Writable: bit 15 (SVCALLPENDED is RO-pend — accept set),
+             * 19/18/17/16 enables (incl. SECUREFAULTENA). Keep others RO. */
             if (val & (1u << 15)) ns->pendsv_pending = 1; /* SVCALLPENDED */
-            ns->shcsr = (ns->shcsr & ~0x00070000u) | (val & 0x00070000u);
+            ns->shcsr = (ns->shcsr & ~0x000F0000u) | (val & 0x000F0000u);
             break;
         }
 
@@ -699,6 +769,36 @@ void nvic_write_register(uint32_t addr, uint32_t val) {
                 if (addr == SCB_MMFAR) ns->mmfar = val;
                 else ns->bfar = val;
             }
+            break;
+
+        case SCB_SFSR:
+            /* W1C SecureFault status (M33 TZ). */
+            if (membus_rp2350_mode) ns->sfsr &= ~val;
+            break;
+
+        case SCB_SFAR:
+            /* SFAR is written by hardware on a SecureFault; firmware
+             * writes are stored (mirrors the MMFAR/BFAR treatment). */
+            if (membus_rp2350_mode) ns->sfar = val;
+            break;
+
+        case SCB_CPACR:
+            /* Banked write: hits the executing world's bank (incl.
+             * FORCE_CORE_NS). Reserved bits read zero (mask as on
+             * the Secure bank). */
+            if (membus_rp2350_mode) {
+                if (tz_core_is_nonsecure()) ns->cpacr_ns = val & 0x00F0FFFFu;
+                else ns->cpacr = val & 0x00F0FFFFu;
+            }
+            break;
+
+        case SCB_CPACR_NS:
+            /* NS-alias instance: always the NS bank */
+            if (membus_rp2350_mode) ns->cpacr_ns = val & 0x00F0FFFFu;
+            break;
+
+        case SCB_NSACR:
+            if (membus_rp2350_mode && !tz_core_is_nonsecure()) ns->nsacr = val;
             break;
 
         case MPU_CTRL:
@@ -749,7 +849,11 @@ void nvic_write_register(uint32_t addr, uint32_t val) {
             break;
         case SAU_RLAR:
             if (membus_rp2350_mode)
-                sau_state.rlar[sau_state.rnr & 7u] = val & 0xFFFFFFE3u;
+                /* LADDR[31:5] + ATTRIDX[4:2] (stored, no functional
+                 * effect here) + NSC[1] + ENABLE[0]: every bit is
+                 * defined, so the full word is kept. (The previous
+                 * 0xFFFFFFE3 mask silently dropped ATTRIDX.) */
+                sau_state.rlar[sau_state.rnr & 7u] = val;
             break;
 
         case SCB_SHPR2:
@@ -762,6 +866,7 @@ void nvic_write_register(uint32_t addr, uint32_t val) {
 
         case SCB_AIRCR:
             if ((val >> 16) == 0x05FA) {
+                ns->aircr_bfhfnmins = (val & SCB_AIRCR_BFHFNMINS) ? 1 : 0;
                 if (val & (1u << 2)) {
                     extern int watchdog_reboot_pending;
                     watchdog_reboot_pending = 1;
@@ -803,18 +908,44 @@ void nvic_signal_irq(uint32_t irq) {
     }
 }
 
+/* Core-local IRQ: pend only on the owning core (SIO FIFO IRQ is the OR
+ * of that core's FIFO_ST VLD/WOF/ROE; the doorbell IRQ is per-core).
+ * On RP2350 both cores use the same IRQ number (25 FIFO / 26 BELL) but
+ * the line itself is core-local — pending it on the other core would
+ * raise a spurious handler there. */
+void nvic_signal_irq_core(int core, uint32_t irq) {
+    if (core < 0 || core >= 2 || irq >= NUM_EXTERNAL_IRQS_M33) return;
+    nvic_bit_set(nvic_states[core].pending, irq);
+    corepool_wake_cores();
+}
+
 /* ========================================================================
  * M33 MPU / SAU / fault model (PMSAv8 + TrustZone attribution)
  *
- * Single Secure world: all emulated memory is Secure; SAU only affects
- * attribution answers (sau_attr / TT). MPU enforces region permissions
- * when MPU_CTRL.ENABLE is set; faults pend MemManage (or HardFault when
- * the MPU is off and the access hits PPB, matching silicon).
+ * MPU: region permissions consulted by TT (mpu_check); not wired into
+ * the load/store path (pre-existing state — see report).
+ * SAU: attribution (sau_attr) + IDAU fixed window; enforced on the
+ * membus data path and in cpu_step fetch for Non-secure accesses only
+ * (tz_data_blocked / tz_fetch_blocked_bits below). Secure accesses are
+ * never blocked, so the default Secure world is byte-identical to the
+ * pre-TZ emulator. Violations raise a SecureFault (SFSR/SFAR) that
+ * escalates to HardFault (or NMI with AIRCR.BFHFNMINS) exactly as
+ * ARMv8-M prescribes for faults taken from Non-secure state.
  * ======================================================================== */
 
 int sau_attr(uint32_t addr) {
     /* 0 = Secure, 1 = Non-secure, 2 = NSC */
     if (!membus_rp2350_mode) return 0;
+    /* RP2350 IDAU (fixed hardware attribution; overrides SAU, applies
+     * even with the SAU disabled): the bootrom Secure-Gateway image at
+     * the top of mask ROM is Non-secure Callable. Per the RP2350
+     * bootrom map (pico-bootrom-rp2350 README): 0x00007E00-0x00007FFF
+     * is IDAU-NSC; the rest of ROM is IDAU-Exempt (SAU-decided, handled
+     * by the path below). The 0x08000000 system alias of ROM carries
+     * the same window. */
+    if ((addr >= 0x00007E00u && addr < 0x00008000u) ||
+        (addr >= 0x08007E00u && addr < 0x08008000u))
+        return 2;
     if (!(sau_state.ctrl & SAU_CTRL_ENABLE)) {
         /* SAU disabled: ALLNS decides the whole map. */
         return (sau_state.ctrl & SAU_CTRL_ALLNS) ? 1 : 0;
@@ -910,12 +1041,144 @@ void nvic_raise_fault(uint32_t exc, uint32_t cfsr_bits) {
     ns->hfsr |= (1u << 30); /* FORCED: a configurable fault escalated */
     if (exc == EXC_MEMFAULT) {
         ns->cfsr |= cfsr_bits;
-        ns->shcsr |= (1u << 0); /* MEMFAULTPENDED */
+        ns->shcsr |= SHCSR_MEMFAULTPENDED; /* bit 13 (was bit 0 = MEMFAULTACT) */
     } else if (exc == EXC_BUSFAULT) {
         ns->cfsr |= cfsr_bits;
-        ns->shcsr |= (1u << 1); /* BUSFAULTPENDED */
+        ns->shcsr |= SHCSR_BUSFAULTPENDED; /* bit 14 */
     } else if (exc == EXC_USAGEFAULT) {
         ns->cfsr |= cfsr_bits;
-        ns->shcsr |= (1u << 2); /* USGFAULTPENDED */
+        ns->shcsr |= SHCSR_USGFAULTPENDED; /* bit 12 */
     }
+}
+
+/* ========================================================================
+ * TrustZone enforcement helpers (M33; RP2350 mode only)
+ *
+ * World model: cpu.is_nonsecure is the executing core's state (saved
+ * per-core across bind/unbind; ACCESSCTRL.FORCE_CORE_NS_CORE1 can force
+ * core 1's accesses Non-secure — see devtools.c). Rules (ARMv8-M):
+ *   - Secure state may access/fetch any attribution (no fault).
+ *   - Non-secure data access: Secure attribution faults (AUVIOL);
+ *     NS and NSC attributions are readable/writable as Non-secure.
+ *   - Non-secure instruction fetch: Secure attribution faults
+ *     (AUVIOL); NSC attribution faults (INVEP) except for the SG
+ *     veneer instruction itself (0xE97F 0xE97F), whose execution
+ *     transfers to Secure; NS attribution executes Non-secure.
+ * A fault taken from Non-secure state escalates: SecureFault is a
+ * Secure exception, so from NS it becomes HardFault (HFSR.FORCED),
+ * or NMI when AIRCR.BFHFNMINS=1. From Secure state with
+ * SHCSR.SECUREFAULTENA it stays the SecureFault exception (7).
+ * ======================================================================== */
+
+int tz_fault_redirect = 0;
+uint32_t tz_fault_handler_pc = 0;
+int tz_force_secure_entry = 0;
+int tz_bypass_depth = 0;
+static int tz_raising = 0;
+
+int tz_core_is_nonsecure(void) {
+    if (cpu.is_nonsecure) return 1;
+    if (membus_rp2350_mode && get_active_core() == 1 &&
+        accessctrl_force_core1_ns())
+        return 1;
+    return 0;
+}
+
+int tz_data_blocked(uint32_t addr) {
+    if (!membus_rp2350_mode || tz_bypass_depth > 0) return 0;
+    if (!tz_core_is_nonsecure()) return 0;
+    return sau_attr(addr) == 0; /* Secure attribution from NS state */
+}
+
+int tz_fetch_blocked_bits(uint32_t pc, uint16_t instr0, uint16_t instr1,
+                          uint32_t *sfsr_bits) {
+    if (!membus_rp2350_mode || tz_bypass_depth > 0) return 0;
+    if (!tz_core_is_nonsecure()) return 0;
+    int attr = sau_attr(pc);
+    if (attr == 0) {
+        *sfsr_bits = SFSR_AUVIOL;
+        return 1;
+    }
+    if (attr == 2) {
+        /* NSC: only the SG veneer instruction may be fetched by NS code */
+        if (instr0 == 0xE97Fu && instr1 == 0xE97Fu) return 0;
+        *sfsr_bits = SFSR_INVEP;
+        return 1;
+    }
+    return 0; /* Non-secure attribution: executes Non-secure */
+}
+
+void tz_raise_secure_fault(uint32_t addr, uint32_t sfsr_bits) {
+    nvic_state_t *ns = nvic_cur();
+    ns->sfsr |= (sfsr_bits | SFSR_SFARVALID);
+    ns->sfar = addr;
+    if (tz_raising || !membus_rp2350_mode) return;
+    int was_ns = tz_core_is_nonsecure();
+    uint32_t vec;
+    if (!was_ns && (ns->shcsr & SHCSR_SECUREFAULTENA))
+        vec = EXC_SECUREFAULT;
+    else if (ns->aircr_bfhfnmins)
+        vec = EXC_NMI;         /* escalated HardFault -> NMI (BFHFNMINS) */
+    else
+        vec = EXC_HARDFAULT;   /* escalated from NS (or disabled SecureFault) */
+    if (vec == EXC_SECUREFAULT)
+        ns->shcsr |= SHCSR_SECUREFAULTPENDED;
+    else if (vec == EXC_HARDFAULT) {
+        ns->shcsr |= SHCSR_HARDFAULTPENDED;
+        ns->hfsr |= (1u << 30); /* FORCED */
+    }
+    tz_raising = 1;
+    /* A SecureFault/escalated fault handler always runs Secure; the
+     * entry path restores the faulting world on exception return. */
+    tz_force_secure_entry = was_ns ? 1 : 0;
+    cpu_exception_entry(vec);
+    tz_raising = 0;
+    tz_fault_redirect = 1;
+    tz_fault_handler_pc = cpu.r[15];
+}
+
+int nvic_coproc_enabled(int cp) {
+    if (!membus_rp2350_mode) return 1; /* M0+: no CPACR gate (legacy paths) */
+    if (cp < 0 || cp > 11) return 0;
+    /* Banked by current world: Secure bank (cpacr) in Secure state,
+     * NS bank (cpacr_ns) in Non-secure state. The world is
+     * tz_core_is_nonsecure() (incl. ACCESSCTRL FORCE_CORE_NS on
+     * core 1), matching cpacr_vfp_allowed() below. */
+    nvic_state_t *ns = nvic_cur();
+    int eff_ns = tz_core_is_nonsecure();
+    uint32_t bank = eff_ns ? ns->cpacr_ns : ns->cpacr;
+    if (!((bank >> (2 * cp)) & 3u)) return 0;
+    /* Non-secure access to CP0..CP7 also requires the NSACR grant
+     * (datasheet SS3.6: "Before accessing from the Non-secure state,
+     * the corresponding bits in the NSACR and CPACR_NS registers must
+     * be set"; SS3.6.3.2 for CP7/RCP specifically). CP10/CP11 are
+     * enforced by cpacr_vfp_allowed() instead. */
+    if (eff_ns && cp <= 7 && !(ns->nsacr & (1u << cp))) return 0;
+    return 1;
+}
+
+/* CP10/CP11 (VFP) permission for the current world. M33 VFP requires
+ * BOTH fields enabled (the FPU is the CP10+CP11 pair). Field values
+ * (ARMv8-M CPACR): 00 = disabled, 01 = enabled, 11 = enabled — there
+ * is no privileged-only level in ARMv8-M (that encoding is v7-M).
+ * Evidence: Zephyr's Cortex-M crt0 drops privilege (CONTROL.nPRIV),
+ * writes CPACR CP10=CP11=01, then executes VMSR FPSCR — worked on
+ * silicon, NOCP-faulted here under the old priv-only reading
+ * (CircuitPython-on-Zephyr Pico 2 pre-banner halt). 10 is
+ * UNPREDICTABLE in the ARM and treated as enabled here. In
+ * Non-secure state the NS bank applies AND NSACR.CP10/CP11 must both
+ * be set (Secure firmware opens the FPU to NS threads via NSACR).
+ * Default reset state (both banks full, NSACR set) allows everything,
+ * so Secure-world and non-TZ behavior is unchanged. */
+int cpacr_vfp_allowed(void) {
+    if (!membus_rp2350_mode) return 1;
+    nvic_state_t *ns = nvic_cur();
+    int secure = !tz_core_is_nonsecure();
+    uint32_t cpacr = secure ? ns->cpacr : ns->cpacr_ns;
+    uint32_t f10 = (cpacr >> 20) & 3u; /* CP10 bits[21:20] */
+    uint32_t f11 = (cpacr >> 22) & 3u; /* CP11 bits[23:22] */
+    if (f10 == 0 || f11 == 0) return 0;
+    if (!secure && (ns->nsacr & (NSACR_CP10 | NSACR_CP11)) != (NSACR_CP10 | NSACR_CP11))
+        return 0;
+    return 1;
 }

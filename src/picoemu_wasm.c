@@ -39,6 +39,9 @@
 #include "rp2350_rv/rv_icache.h"
 #include "rp2350_rv/rp2350_memmap.h"
 #include "rp2350_rv/picobin.h"
+#include "secureboot.h"
+#include "qspidev.h"
+#include "swd.h"
 #include "rp2350_arm/m33_cpu.h"
 
 /* Cooperative corepool + net shims implemented in wasm_net.c */
@@ -102,6 +105,7 @@ static void reset_runtime_peripherals(void) {
     rom_init();
     uart_init();
     spi_init();
+    qdev_psram_spi_reattach(); /* spi_init cleared the device slots */
     i2c_init();
     pwm_init();
     dma_init();
@@ -183,18 +187,73 @@ int picoemu_init(int arch) {
     return 1;
 }
 
+/* Secure boot (opt-in): verify picobin HASH_DEF/SIGNATURE metadata
+ * after each load; a failed verification makes the load return -1.
+ * otp_hex may be NULL (no OTP pubkey-hash binding) or 64 hex chars. */
+EMSCRIPTEN_KEEPALIVE
+void picoemu_set_secure_boot(int enabled, const char *otp_hex) {
+    secureboot_set_enabled(enabled);
+    if (otp_hex && secureboot_set_otp_pubkey_hash_hex(otp_hex)) {
+        /* configured */
+    }
+}
+
+EMSCRIPTEN_KEEPALIVE
+int picoemu_secure_boot_status(void) { return secureboot_last_status(); }
+
+/* Chip variant: 0=rp2040 1=rp2350a 2=rp2350b 3=rp2354a 4=rp2354b.
+ * Affects SYSINFO PACKAGE_SEL/CHIP_ID and GPIO pin counts. */
+EMSCRIPTEN_KEEPALIVE
+void picoemu_set_chip(int variant) { pico_chip_set(variant); }
+
+/* SWD debug responder on SIO pins (clk,dio); -1 detaches. */
+EMSCRIPTEN_KEEPALIVE
+void picoemu_swd_attach(int clk_pin, int io_pin) {
+    if (clk_pin < 0 || io_pin < 0) swd_detach();
+    else swd_attach(clk_pin, io_pin);
+}
+
+/* Attach QSPI PSRAM (MB of backing RAM at XIP 0x11000000; 0 = none). */
+EMSCRIPTEN_KEEPALIVE
+int picoemu_psram_set_size(int mb) {
+    return qdev_psram_configure(mb > 0 ? (uint32_t)mb << 20 : 0);
+}
+
+static int wasm_secureboot_gate(void) {
+    char err[128];
+    qdev_detect_flash_size(cpu.flash, FLASH_SIZE_MAX);
+    if (secureboot_gate(cpu.flash, FLASH_SIZE_MAX, err, sizeof(err))) {
+        fprintf(stderr, "[SECBOOT] verification failed: %s (refusing boot)\n", err);
+        return -1;
+    }
+    return 0;
+}
+
 int picoemu_load_uf2(const uint8_t *data, int len) {
     FILE *f = fopen("/tmp/fw.uf2", "wb");
     if (!f) return 0;
     fwrite(data, 1, len, f);
     fclose(f);
     elf_entry_point_set(0); /* UF2 boots via picobin, not the ELF entry */
+    /* Snapshot flash when secure boot is armed: a refused image must
+     * not remain in flash (a following reset would boot it). */
+    uint8_t *bak = NULL;
+    if (secureboot_enabled()) {
+        bak = (uint8_t *)malloc(FLASH_SIZE_MAX);
+        if (bak) memcpy(bak, cpu.flash, FLASH_SIZE_MAX);
+    }
     int ret = load_uf2("/tmp/fw.uf2");
     /* load_uf2 sets detected_arch (picobin IMAGE_TYPE overrides the
      * UF2 family inside the loader); sync membus mode if RP2350. */
     if (loader_detected_arch() == FW_ARCH_RV32 ||
         loader_detected_arch() == FW_ARCH_ARM_M33)
         membus_rp2350_mode = 1;
+    if (ret > 0 && wasm_secureboot_gate() != 0) {
+        if (bak) memcpy(cpu.flash, bak, FLASH_SIZE_MAX);
+        free(bak);
+        return -1;
+    }
+    free(bak);
     return ret;
 }
 
@@ -203,12 +262,23 @@ int picoemu_load_elf(const uint8_t *data, int len) {
     if (!f) return 0;
     fwrite(data, 1, len, f);
     fclose(f);
+    uint8_t *bak = NULL;
+    if (secureboot_enabled()) {
+        bak = (uint8_t *)malloc(FLASH_SIZE_MAX);
+        if (bak) memcpy(bak, cpu.flash, FLASH_SIZE_MAX);
+    }
     int ret = load_elf("/tmp/fw.elf");
     /* load_elf sets detected_arch from e_machine (priority over any
      * UF2 family); sync membus mode if RP2350. */
     if (loader_detected_arch() == FW_ARCH_RV32 ||
         loader_detected_arch() == FW_ARCH_ARM_M33)
         membus_rp2350_mode = 1;
+    if (ret > 0 && wasm_secureboot_gate() != 0) {
+        if (bak) memcpy(cpu.flash, bak, FLASH_SIZE_MAX);
+        free(bak);
+        return -1;
+    }
+    free(bak);
     return ret;
 }
 
@@ -240,7 +310,14 @@ void picoemu_reset(void) {
          * belonging to .data/.bss: verified unnecessary — SDK
          * flash images self-copy via crt0, RAM images need only
          * their LOAD_MAP regions. */
-        picobin_info_t pbi = picobin_scan_arch(cpu.flash, 4096, 1);
+        /* Two-phase: 4 KiB chain window, then partition selection
+         * over the RV bus's flash view (FLASH_SIZE_MAX here) when the
+         * window carried a PARTITION_TABLE, so a bootable partition
+         * beyond 4 KiB drives ENTRY_POINT/LOAD_MAP/block_addr.
+         * No table -> legacy result unchanged. */
+        picobin_info_t pbi = picobin_scan_arch_extended(cpu.flash,
+                                                        rv_bus.flash_size,
+                                                        4096, 1);
         if (elf_entry_point_get()) {
             /* ELF-loaded RISC-V image: boot crt0 at ELF entry directly
              * (the picobin second stage in flash crashes without full
@@ -275,6 +352,28 @@ void picoemu_reset(void) {
     } else {
         cpu_reset_core(CORE0);
         cpu_reset_core(CORE1);
+        /* Partitioned M33 images: cpu_reset_core took SP/PC from the
+         * flash-base vector table (the sector-0 partition-table
+         * block). When extended partition selection picked a
+         * partition, boot it instead — LOAD_MAP applied, then
+         * ENTRY_POINT/VTOR from its IMAGE_DEF. Gated on
+         * selected_partition >= 0 so no-table images keep the
+         * legacy vector boot unchanged. */
+        if (current_arch == ARCH_M33) {
+            picobin_info_t pbi = picobin_scan_arch_extended(cpu.flash,
+                                                            FLASH_SIZE_MAX,
+                                                            4096, 0);
+            if (pbi.found && pbi.selected_partition >= 0 && pbi.entry_pc != 0) {
+                uint8_t *sram = rp2350_sram_ptr ? rp2350_sram_ptr : cpu.ram;
+                uint32_t sram_size = rp2350_sram_ptr ? 520 * 1024 : RAM_SIZE;
+                picobin_apply_load_map(&pbi, cpu.flash, FLASH_SIZE_MAX,
+                                       sram, sram_size);
+                cores[CORE0].r[13] = pbi.entry_sp ? pbi.entry_sp : cores[CORE0].r[13];
+                cores[CORE0].r[15] = pbi.entry_pc & ~1u;
+                if (pbi.vtor != 0)
+                    cores[CORE0].vtor = pbi.vtor & 0xFFFFFF80u;
+            }
+        }
     }
 }
 
@@ -440,6 +539,54 @@ void picoemu_mem_write32(uint32_t addr, uint32_t val) {
     mem_write32(addr, val);
 }
 
+/* Bootrom picobin re-entry after watchdog reset (mirrors the
+ * initial-boot blocks in picoemu_reset): partitioned ARM images
+ * re-apply LOAD_MAP + partition ENTRY_POINT/VTOR; RV images re-apply
+ * LOAD_MAP and boot at the picobin/ELF entry with a0/a1 handoff.
+ * A bare vector-table / PC=0 reset faults partitioned ARM images
+ * (PicoMite RP2350) and spins RV harts at PC=0. */
+static void wasm_bootrom_reapply_arm_partition(void) {
+    picobin_info_t pbi = picobin_scan_arch_extended(cpu.flash,
+                                                    FLASH_SIZE_MAX,
+                                                    4096, 0);
+    if (pbi.found && pbi.selected_partition >= 0 && pbi.entry_pc != 0) {
+        uint8_t *sram = rp2350_sram_ptr ? rp2350_sram_ptr : cpu.ram;
+        uint32_t sram_size = rp2350_sram_ptr ? 520 * 1024 : RAM_SIZE;
+        picobin_apply_load_map(&pbi, cpu.flash, FLASH_SIZE_MAX,
+                               sram, sram_size);
+        cores[CORE0].r[13] = pbi.entry_sp ? pbi.entry_sp : cores[CORE0].r[13];
+        cores[CORE0].r[15] = pbi.entry_pc & ~1u;
+        if (pbi.vtor != 0)
+            cores[CORE0].vtor = pbi.vtor & 0xFFFFFF80u;
+    }
+}
+
+static void wasm_bootrom_reapply_rv_entry(void) {
+    picobin_info_t pbi = picobin_scan_arch_extended(cpu.flash,
+                                                    rv_bus.flash_size,
+                                                    4096, 1);
+    if (elf_entry_point_get()) {
+        memcpy(rv_bus.sram, cpu.ram,
+               RAM_SIZE < RV_SRAM_SIZE ? RAM_SIZE : RV_SRAM_SIZE);
+        if (pbi.found)
+            picobin_apply_load_map(&pbi, cpu.flash, FLASH_SIZE_MAX,
+                                   rv_bus.sram, RV_SRAM_SIZE);
+        rv_cpu_reset(&rv_cores[0], elf_entry_point_get());
+        if (pbi.found && pbi.entry_sp != 0) rv_cores[0].x[2] = pbi.entry_sp;
+    } else if (pbi.found && pbi.entry_pc != 0) {
+        picobin_apply_load_map(&pbi, cpu.flash, FLASH_SIZE_MAX,
+                               rv_bus.sram, RV_SRAM_SIZE);
+        rv_cpu_reset(&rv_cores[0], pbi.entry_pc);
+        if (pbi.entry_sp != 0) rv_cores[0].x[2] = pbi.entry_sp;
+        rv_cores[0].x[10] = 0;                /* a0 = boot flags */
+        rv_cores[0].x[11] = pbi.block_addr;   /* a1 = picobin block */
+    } else {
+        rv_cpu_reset(&rv_cores[0], 0x00000000);
+    }
+    rv_cpu_reset(&rv_cores[1], 0x00000000);
+    rv_cores[1].is_halted = 1;
+}
+
 /* WASM watchdog reboot (mirrors main.c reboot_from_watchdog, minus CLI paths) */
 static void picoemu_watchdog_reboot(void) {
     /* Scratch+REASON survive a silicon watchdog reset (clocks_init in the
@@ -452,17 +599,22 @@ static void picoemu_watchdog_reboot(void) {
     clocks_state.wdog_ctrl &= ~(1u << 31);
     reset_runtime_peripherals();
     watchdog_restore(&wdog_snap);
+    /* As native: rom_init in the reset above restored the RP2040 ROM
+     * format; re-apply the RP2350 patch (mirrors initial boot). */
+    if (current_arch == ARCH_M33) {
+        m33_init_overlay();
+        rom_patch_rp2350_arm();
+    }
     w5500_board_reattach();  /* spi_init cleared slots; board keeps state */
     enc28j60_board_reattach();
     w6300_board_reattach();
     dual_core_init();
     if (current_arch == ARCH_RV32) {
-        rv_cpu_reset(&rv_cores[0], 0x00000000);
-        rv_cpu_reset(&rv_cores[1], 0x00000000);
-        rv_cores[1].is_halted = 1;
+        wasm_bootrom_reapply_rv_entry();
     } else {
         cpu_reset_core(CORE0);
         if (wasm_corepool_num_cores() > 1) cpu_reset_core(CORE1);
+        if (current_arch == ARCH_M33) wasm_bootrom_reapply_arm_partition();
     }
 }
 
@@ -627,6 +779,7 @@ int picoemu_step(int n_instructions) {
             pio_step();
             if ((total & 0x3F) == 0) {
                 usb_step();
+                rv_usb_irq_bridge(&rv_bus);
                 uart_tick();
             }
             /* Tick CLINT + TIMER0/TIMER1 by the cycles hart0 actually
@@ -1093,6 +1246,7 @@ static void sdd_reattach_boards(void) {
     if (enc28j60_board_enabled() &&
         spi_state[enc28j60_board_dev()->board_spi].device.xfer == NULL)
         enc28j60_board_reattach();
+    qdev_psram_spi_reattach_if_empty(); /* PL022 PSRAM (same pattern) */
 }
 
 /* Explicit clean slate: detaches every device (I2C + SPI) and the mirrors.
@@ -1218,6 +1372,10 @@ int picoemu_set_mac(const uint8_t *mac) {
 
 /* BLE HCI uplink for browsers (mirrors --bt-hci without sockets):
  * enable JS H4 ring, drain guest->controller packets, inject replies. */
+/* CYW43 chip-GPIO output state (WL_GPIO0 = Pico W onboard LED). */
+EMSCRIPTEN_KEEPALIVE
+uint32_t picoemu_cyw43_gpio_out(void) { return cyw43_chip_gpio_out_state(); }
+
 int picoemu_bt_hci_enable(int on) {
     wifi_ensure_init();
     cyw43_bt_hci_js_enable(on);

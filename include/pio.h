@@ -18,6 +18,10 @@
 
 #include <stdint.h>
 
+/* Chip-variant GPIO bound (membus.c; declared here to avoid pulling
+ * emulator.h into pio.c, whose static fifo helpers collide with it). */
+int pico_chip_gpio_count(void);
+
 /* ========================================================================
  * PIO Base Addresses
  * ======================================================================== */
@@ -63,7 +67,7 @@
 #define PIO_SM0_PINCTRL      0x0DC
 #define PIO_SM_STRIDE        0x018  /* 6 registers * 4 bytes */
 
-/* Interrupt registers */
+/* Interrupt registers (RP2040 map) */
 #define PIO_INTR            0x128
 #define PIO_IRQ0_INTE       0x12C
 #define PIO_IRQ0_INTF       0x130
@@ -71,6 +75,31 @@
 #define PIO_IRQ1_INTE       0x138
 #define PIO_IRQ1_INTF       0x13C
 #define PIO_IRQ1_INTS       0x140
+
+/* RP2350 (PIO version 1) additions: RX FIFO PUTGET storage registers sit
+ * at 0x128..0x167, GPIOBASE at 0x168, and the interrupt registers move. */
+#define PIO_RXF_PUTGET_BASE 0x128   /* 16 regs: SMx entry y at +x*0x10+y*4 */
+#define PIO_GPIOBASE        0x168
+#define PIO_INTR_RP2350     0x16C
+#define PIO_IRQ0_INTE_RP2350 0x170
+#define PIO_IRQ0_INTF_RP2350 0x174
+#define PIO_IRQ0_INTS_RP2350 0x178
+#define PIO_IRQ1_INTE_RP2350 0x17C
+#define PIO_IRQ1_INTF_RP2350 0x180
+#define PIO_IRQ1_INTS_RP2350 0x184
+
+/* CTRL bits (RP2350 NEXTPREV cross-block operations) */
+#define PIO_CTRL_PREV_PIO_MASK_SHIFT   16
+#define PIO_CTRL_NEXT_PIO_MASK_SHIFT   20
+#define PIO_CTRL_NEXTPREV_SM_ENABLE    (1u << 24)
+#define PIO_CTRL_NEXTPREV_SM_DISABLE   (1u << 25)
+#define PIO_CTRL_NEXTPREV_CLKDIV_RESTART (1u << 26)
+
+/* FDEBUG sticky flag shifts (per-SM bit = (1 << (shift+sm))) */
+#define PIO_FDEBUG_RXSTALL_SHIFT  0
+#define PIO_FDEBUG_RXUNDER_SHIFT  8
+#define PIO_FDEBUG_TXOVER_SHIFT   16
+#define PIO_FDEBUG_TXSTALL_SHIFT  24
 
 /* ========================================================================
  * CTRL bits
@@ -103,18 +132,24 @@
 #define PIO_OP_IRQ   6
 #define PIO_OP_SET   7
 
-/* FIFO depth per SM */
+/* FIFO depth per SM (unjoined). Joined FIFOs are 8 deep; see SHIFTCTRL
+ * FJOIN_TX/FJOIN_RX in pio.c -- storage is sized for the joined case. */
 #define PIO_FIFO_DEPTH  4
+#define PIO_FIFO_MAX_DEPTH 8
 
 /* ========================================================================
  * Per-SM FIFO
  * ======================================================================== */
 
 typedef struct {
-    uint32_t data[PIO_FIFO_DEPTH];
+    uint32_t data[PIO_FIFO_MAX_DEPTH];
     uint8_t  rd;
     uint8_t  wr;
     uint8_t  count;
+    /* Effective depth synced from SHIFTCTRL joins: -1 = unset (plain 4),
+     * 0 = FIFO disabled by a join (push always fails, pop always fails,
+     * reads as both full and empty), 8 = joined. */
+    int8_t   eff_depth;
 } pio_fifo_t;
 
 /* ========================================================================
@@ -139,8 +174,40 @@ typedef struct {
     uint8_t  osr_count;     /* Bits remaining in OSR */
     uint8_t  pc;             /* Program counter (0-31) */
     uint8_t  stalled;        /* SM is stalled (waiting) */
-    uint8_t  exec_pending;   /* Force-exec instruction pending */
+    uint8_t  exec_pending;   /* Force-exec instruction pending (mirror of latch kind 1) */
     uint8_t  delay_count;    /* Delay cycles remaining (delay/side-set field) */
+
+    /* Latched instruction (SM_INSTR writes and OUT/MOV EXEC executees share
+     * one latch on silicon; an SM_INSTR write overwrites an EXEC latch). */
+    uint16_t exec_latch_instr;
+    uint8_t  exec_latch_kind; /* 0=none, 1=SM_INSTR write (bypasses clkdiv/delay), 2=EXEC executee */
+
+    /* IRQ WAIT waiting state: once an IRQ WAIT instruction has set its flag
+     * and stalled, retries must not re-set it (datasheet 11.2.5/11.4.11). */
+    uint8_t  irq_wait_active;
+    uint8_t  irq_wait_pio;
+    uint8_t  irq_wait_flag;
+
+    /* RP2350 PUT/GET random-access RX FIFO storage (SHIFTCTRL
+     * FJOIN_RX_PUT/GET); exposed to the system via RXFx_PUTGETy regs. */
+    uint32_t rxfifo_putget[4];
+
+    /* Input synchronizer state (datasheet 11.5.6.3): two pipeline stages
+     * of pad levels sampled in PIO-internal pin space (bit i = internal
+     * pin i). Advanced once per instruction-execution cycle (including
+     * stall retries); the first advance after reset seeds both stages
+     * from the pads (flops assumed settled while the SM was set up).
+     * INPUT_SYNC_BYPASS bits (per system GPIO 0-31) skip the pipeline. */
+    uint32_t sync_stage1;
+    uint32_t sync_stage2;
+    uint8_t  sync_seeded;
+
+    /* OUT_STICKY: most recent OUT/SET PINS write, re-asserted every SM
+     * cycle (system-pin masks; pins 0-47, hi half in bits 32-63). */
+    uint64_t sticky_pins_mask;
+    uint64_t sticky_pins_data;
+    uint64_t sticky_pindirs_mask;
+    uint64_t sticky_pindirs_data;
 
     /* FIFOs */
     pio_fifo_t tx_fifo;     /* TX: CPU writes, SM pulls */
@@ -160,6 +227,7 @@ typedef struct {
     uint32_t irq;
     uint32_t irq_force;
     uint32_t input_sync_bypass;
+    uint32_t gpio_base;       /* RP2350 GPIOBASE: 0 or 16 (bit 4) */
 
     /* Instruction memory */
     uint32_t instr_mem[PIO_INSTR_MEM_SIZE];
@@ -198,5 +266,16 @@ int picoemu_pio_state(int block, int sm, uint32_t *pc, uint32_t *txlevel,
 
 /* Execute one PIO instruction on a specific SM */
 void     pio_sm_exec(int pio_num, int sm_num, uint16_t instr);
+
+/* RP2350 ACCESSCTRL security hook (datasheet 11.1.1): when installed,
+ * the callback reports whether PIO block `pio_num` must not observe or
+ * drive system GPIO `gpio` (1 = blocked: reads return 0, writes are
+ * dropped) -- i.e. the block is Non-secure-accessible (ACCESSCTRL
+ * endpoint NSP set) and the GPIO is Secure (not in GPIO_NSMASK).
+ * NULL (default) = no gating. The main tree installs its devtools.c
+ * ACCESSCTRL implementation through this setter; pio.c itself keeps no
+ * TrustZone state. See the integration note in pio.c. */
+typedef int (*pio_gpio_security_hook_t)(int pio_num, int gpio);
+void     pio_set_gpio_security_hook(pio_gpio_security_hook_t fn);
 
 #endif /* PIO_H */

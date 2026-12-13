@@ -84,7 +84,10 @@ set(EMU_SOURCES
     src/rp2350_rv/picobin.c
     src/rp2350_arm/m33_cpu.c
     src/savestate.c
+    src/secureboot.c
+    src/qspidev.c
     src/usbdev.c
+    src/swd.c
 )
 
 # ========================================================================

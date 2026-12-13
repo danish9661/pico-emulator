@@ -40,6 +40,59 @@
 #define SCB_HFSR                    (SCB_BASE + 0x2C)     /* HardFault Status (M33) */
 #define SCB_MMFAR                   (SCB_BASE + 0x34)     /* MemManage Fault Address (M33) */
 #define SCB_BFAR                    (SCB_BASE + 0x38)     /* BusFault Address (M33) */
+#define SCB_CPACR                   (SCB_BASE + 0x88)     /* Coprocessor Access Control (M33: CP0..CP7, CP10, CP11) */
+#define SCB_NSACR                   (SCB_BASE + 0x8C)     /* Non-secure Access Control (M33: CP0..CP7, CP10, CP11) */
+#define SCB_SFSR                    (SCB_BASE + 0xE4)     /* SecureFault Status (M33 TZ; also SAU+0x14) */
+#define SCB_SFAR                    (SCB_BASE + 0xE8)     /* SecureFault Address (M33 TZ; also SAU+0x18) */
+
+/* AIRCR bits (CMSIS core_cm33.h) */
+#define SCB_AIRCR_BFHFNMINS         (1u << 13)  /* Bus/HardFault escalates to NMI */
+#define SCB_AIRCR_PRIS              (1u << 14)
+
+/* CPACR / NSACR (ARMv8-M): ED88 is banked by current world
+ * (Secure: CPACR_S, Non-secure: CPACR_NS). Secure software reaches
+ * the NS instance explicitly via the Non-secure PPB alias
+ * 0xE002ED88 (SCB_NS->CPACR in the ARM docs); the E000ED98 offset
+ * sometimes quoted is MPU_RNR, not CPACR_NS. */
+#define SCB_CPACR                   (SCB_BASE + 0x88)  /* 0xE000ED88, banked */
+#define SCB_NSACR                   (SCB_BASE + 0x8C)  /* 0xE000ED8C */
+#define SCB_CPACR_NS                0xE002ED88u        /* NS alias of CPACR */
+#define CPACR_CP11_MASK             (3u << 20)         /* CP11 field [21:20] */
+#define CPACR_CP10_MASK             (3u << 22)         /* CP10 field [23:22] */
+#define CPACR_FPU_MASK              (CPACR_CP10_MASK | CPACR_CP11_MASK)
+#define NSACR_CP11                  (1u << 11)
+#define NSACR_CP10                  (1u << 10)
+#define NSACR_CP7                   (1u << 7)   /* RCP: enables Non-secure RCP access (datasheet SS3.6.3.2) */
+#define NSACR_CP5                   (1u << 5)   /* DCP Non-secure instance (Secure-only encoding, SS3.6.2) */
+#define NSACR_CP4                   (1u << 4)   /* DCP current-world instance */
+
+/* SHCSR bits (CMSIS core_cm33.h): ACT bits [11:0], PENDED [21:12]
+ * (partial), enables [19:16]. */
+#define SHCSR_MEMFAULTACT           (1u << 0)
+#define SHCSR_BUSFAULTACT           (1u << 1)
+#define SHCSR_HARDFAULTACT          (1u << 2)
+#define SHCSR_USGFAULTACT           (1u << 3)
+#define SHCSR_SECUREFAULTACT        (1u << 4)
+#define SHCSR_USGFAULTPENDED        (1u << 12)
+#define SHCSR_MEMFAULTPENDED        (1u << 13)
+#define SHCSR_BUSFAULTPENDED        (1u << 14)
+#define SHCSR_SVCALLPENDED          (1u << 15)
+#define SHCSR_MEMFAULTENA           (1u << 16)
+#define SHCSR_BUSFAULTENA           (1u << 17)
+#define SHCSR_USGFAULTENA           (1u << 18)
+#define SHCSR_SECUREFAULTENA        (1u << 19)
+#define SHCSR_SECUREFAULTPENDED     (1u << 20)
+#define SHCSR_HARDFAULTPENDED       (1u << 21)
+
+/* SFSR bits (CMSIS SAU_SFSR_*, core_cm33.h) */
+#define SFSR_LSERR                  (1u << 7)   /* Lazy state stacking error */
+#define SFSR_SFARVALID              (1u << 6)   /* SFAR holds a valid address */
+#define SFSR_LSPERR                 (1u << 5)   /* Lazy state preservation error */
+#define SFSR_INVTRAN                (1u << 4)   /* Invalid state transition (e.g. SG outside NSC) */
+#define SFSR_AUVIOL                 (1u << 3)   /* Attribution violation (SAU/ACCESSCTRL) */
+#define SFSR_INVER                  (1u << 2)   /* Invalid exception return */
+#define SFSR_INVIS                  (1u << 1)   /* Invalid integrity signal */
+#define SFSR_INVEP                  (1u << 0)   /* Invalid entry point (e.g. NSC fetch without SG) */
 
 /* MPU (M33, ARMv8-M, 8 regions; base 0xE000ED90) */
 #define MPU_BASE                    (NVIC_BASE + 0xD90)
@@ -74,11 +127,17 @@
 #define SAU_CTRL_ALLNS              (1u << 1)
 #define SAU_RLAR_ENABLE             (1u << 0)
 #define SAU_RLAR_NSC                (1u << 1)
+#define SAU_RLAR_ATTRIDX_MASK       (0x7u << 2)  /* ATTRIDX[4:2]: memory-attribute
+                                  * select on implementations that provide it
+                                  * (stored/read back here; generic CMSIS CM33
+                                  * RLAR has no ATTRIDX field — no functional
+                                  * effect in this model, like MPU MAIR storage) */
 
 /* M33 fault exceptions (enabled via SHCSR, pended in CFSR/HFSR) */
 #define EXC_MEMFAULT                4
 #define EXC_BUSFAULT                5
 #define EXC_USAGEFAULT              6
+#define EXC_SECUREFAULT             7   /* ARMv8-M SecureFault (TrustZone) */
 
 /* System Handlers (Exceptions 0-15) */
 #define EXC_RESET                   1
@@ -157,6 +216,7 @@
 #define RP2350_IRQ_IO_IRQ_BANK0     21
 #define RP2350_IRQ_IO_IRQ_QSPI      23
 #define RP2350_IRQ_SIO_IRQ_FIFO     25
+#define RP2350_IRQ_SIO_IRQ_BELL     26
 #define RP2350_IRQ_CLOCKS_IRQ       30
 #define RP2350_IRQ_SPI0_IRQ         31
 #define RP2350_IRQ_SPI1_IRQ         32
@@ -165,6 +225,12 @@
 #define RP2350_IRQ_ADC_IRQ_FIFO     35
 #define RP2350_IRQ_I2C0_IRQ         36
 #define RP2350_IRQ_I2C1_IRQ         37
+/* POWMAN has two IRQ outputs (datasheet §3.2.1 interrupt list;
+ * SDK intctrl.h POWMAN_IRQ_POW/TIMER): IRQ44 aggregates the power
+ * sources (INTR VREG_OUTPUT_LOW/STATE_REQ_IGNORED/PWRUP_WHILE_WAITING),
+ * IRQ45 is the AON TIMER alarm source (INTR.TIMER). */
+#define RP2350_IRQ_POWMAN_POW       44
+#define RP2350_IRQ_POWMAN_TIMER     45
 #define RP2350_IRQ_COUNT            52
 
 #define NUM_EXTERNAL_IRQS           32     /* 26 wired on RP2040 + user IRQs 26-31
@@ -223,6 +289,12 @@ typedef struct {
     uint32_t hfsr;                  /* HFSR: HardFault status incl. FORCED (M33) */
     uint32_t mmfar;                 /* MMFAR/BFAR fault addresses (M33) */
     uint32_t bfar;
+    uint32_t cpacr;                 /* CPACR Secure bank: per-coprocessor access fields (M33) */
+    uint32_t cpacr_ns;              /* CPACR_NS Non-secure bank (per-core; ED88 from NS state, or via E002ED88 alias) */
+    uint32_t nsacr;                 /* NSACR: Non-secure coprocessor grants (M33) */
+    uint32_t sfsr;                  /* SFSR: SecureFault status (M33 TZ) */
+    uint32_t sfar;                  /* SFAR: SecureFault address (M33 TZ) */
+    uint32_t aircr_bfhfnmins;       /* AIRCR.BFHFNMINS storage (0/1) */
 } nvic_state_t;
 
 /* M33 MPU state: 8 regions, PMSAv8 RBAR/RLAR encoding. */
@@ -235,8 +307,11 @@ typedef struct {
 } mpu_state_t;
 
 /* M33 SAU state: 8 regions, attribution only (Secure / Non-secure /
- * Non-secure-callable). The emulator runs one Secure world; SAU answers
- * TT and reports attribution without splitting memory. */
+ * Non-secure-callable). Single instance (not per-core banked, like the
+ * MPU state above): sau_attr() answers TT, and the membus/fetch gates
+ * enforce attribution for Non-secure accesses when SAU is enabled.
+ * Secure accesses are never blocked (ARMv8-M: Secure can access
+ * Non-secure memory; only NS->Secure crossings fault). */
 typedef struct {
     uint32_t ctrl;
     uint32_t rnr;
@@ -253,10 +328,43 @@ extern sau_state_t sau_state;
 int mpu_check(uint32_t addr, int is_write, int is_priv, int is_exec);
 /* SAU attribution: 0 = Secure, 1 = Non-secure, 2 = NSC. */
 int sau_attr(uint32_t addr);
+
+/* TrustZone state helpers (M33). The current world is cpu.is_nonsecure,
+ * optionally forced Non-secure for core 1 by ACCESSCTRL.FORCE_CORE_NS
+ * (devtools model; the single-core engine reads it via this helper). */
+int tz_core_is_nonsecure(void);
+/* Pure checks (no side effects); return 1 when the access must fault. */
+int tz_data_blocked(uint32_t addr);          /* SAU attribution for a data access */
+int tz_fetch_blocked_bits(uint32_t pc, uint16_t instr0, uint16_t instr1,
+                          uint32_t *sfsr_bits); /* instruction fetch (+SG peek) */
+/* Raise a SecureFault for addr: records SFSR/SFAR, picks SecureFault vs
+ * escalated HardFault/NMI (SHCSR.SECUREFAULTENA, faulting world,
+ * AIRCR.BFHFNMINS), enters the exception in the Secure world, and arms
+ * tz_fault_redirect so cpu_step does not clobber the handler PC. */
+void tz_raise_secure_fault(uint32_t addr, uint32_t sfsr_bits);
+/* CP10/CP11 (VFP) access permission for the current world/privilege:
+ * banked CPACR field (00=none, 01/10=privileged-only, 11=full; 10 is
+ * UNPREDICTABLE in the ARM and treated as 01) plus, in Non-secure
+ * state, NSACR.CP10/CP11. Default (reset-modeled) is full access in
+ * both banks so non-TZ firmware is byte-identical. */
+int cpacr_vfp_allowed(void);
+extern int tz_fault_redirect;        /* set by tz_raise_secure_fault, consumed by cpu_step */
+extern uint32_t tz_fault_handler_pc; /* handler PC captured at raise time */
+extern int tz_force_secure_entry;    /* consumed by cpu_exception_entry (cpu.c) */
+extern int tz_bypass_depth;          /* >0: TZ gates bypassed (exception entry/return) */
 /* TT answer word for a TT/TTT/TTE instruction (I/E/M bits). */
 uint32_t tt_answer(uint32_t addr, int alt);
 /* Raise an M33 fault: sets CFSR/HFSR bits, pends the exception. */
 void nvic_raise_fault(uint32_t exc, uint32_t cfsr_bits);
+/* CPACR field for coprocessor cp enabled (nonzero)? RP2350 mode only;
+ * callers treat disabled as the NOCP UsageFault case (datasheet
+ * SS3.7.4.8.1). 01=privileged-only and 11=priv+unpriv both count as
+ * enabled here (no privilege split in the coprocessor gate). In
+ * Non-secure state, cp 0..7 additionally require the NSACR.CP{cp} bit
+ * (datasheet SS3.6: "Before accessing from the Non-secure state, the
+ * corresponding bits in the NSACR and CPACR_NS registers must be
+ * set"); CP10/CP11 NSACR enforcement lives in cpacr_vfp_allowed(). */
+int nvic_coproc_enabled(int cp);
 
 /* CPUID value (set by architecture overlay) */
 extern uint32_t nvic_cpuid_value;
@@ -341,6 +449,9 @@ void nvic_write_register(uint32_t addr, uint32_t val);
 
 /* Signal from peripherals that interrupt occurred */
 void nvic_signal_irq(uint32_t irq);
+/* Pend an IRQ on ONE core only (core-local lines: SIO FIFO/doorbell).
+ * nvic_signal_irq() above pends both cores (shared peripheral lines). */
+void nvic_signal_irq_core(int core, uint32_t irq);
 
 /* Get effective priority of an exception vector number */
 uint8_t nvic_get_exception_priority(uint32_t vector_num);

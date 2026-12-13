@@ -31,6 +31,9 @@
 #include "rp2350_rv/rp2350_periph.h"
 #include "rp2350_rv/rp2350_memmap.h"
 #include "rp2350_rv/picobin.h"
+#include "secureboot.h"
+#include "qspidev.h"
+#include "swd.h"
 #include "rp2350_arm/m33_cpu.h"
 
 /* Architecture selection */
@@ -291,6 +294,7 @@ static void reset_runtime_peripherals(const char *tap_name) {
     rom_init();
     uart_init();
     spi_init();
+    qdev_psram_spi_reattach(); /* spi_init cleared the device slots */
     i2c_init();
     pwm_init();
     dma_init();
@@ -314,6 +318,71 @@ static void reset_runtime_peripherals(const char *tap_name) {
     }
 }
 
+/* Bootrom re-entry on watchdog reset (ARM): the bootrom re-parses
+ * the picobin every reset, so a partitioned image must re-apply its
+ * LOAD_MAP + partition ENTRY_POINT/VTOR. cpu_reset_core() alone takes
+ * SP/PC from the flash-base vector table, which for partitioned
+ * images is the sector-0 partition-table block (PicoMite RP2350
+ * intentional-reboot faulted at PC=0x10000110 / ASCII). Mirrors the
+ * initial-boot block in main(); no-op when no partition selected. */
+static void bootrom_reapply_arm_partition(void) {
+    picobin_info_t pbi = picobin_scan_arch_extended(cpu.flash,
+                                                    FLASH_SIZE_MAX,
+                                                    4096, 0);
+    if (pbi.found && pbi.selected_partition >= 0 && pbi.entry_pc != 0) {
+        uint8_t *sram = rp2350_sram_ptr ? rp2350_sram_ptr : cpu.ram;
+        uint32_t sram_size = rp2350_sram_ptr ? 520 * 1024 : RAM_SIZE;
+        picobin_apply_load_map(&pbi, cpu.flash, FLASH_SIZE_MAX,
+                               sram, sram_size);
+        cores[CORE0].r[13] = pbi.entry_sp ? pbi.entry_sp : cores[CORE0].r[13];
+        cores[CORE0].r[15] = pbi.entry_pc & ~1u; /* Thumb bit via xPSR.T */
+        if (pbi.vtor != 0)
+            cores[CORE0].vtor = pbi.vtor & 0xFFFFFF80u;
+        fprintf(stderr,
+                "[M33] Partition %d boot: PC=0x%08X SP=0x%08X VTOR=0x%08X (block at flash offset 0x%04X)\n",
+                pbi.selected_partition, cores[CORE0].r[15],
+                cores[CORE0].r[13], cores[CORE0].vtor, pbi.block_offset);
+    }
+}
+
+/* Bootrom re-entry on watchdog reset (RV32): re-apply the picobin
+ * LOAD_MAP and boot at the IMAGE_DEF entry with the bootrom handoff
+ * (a0=0 boot flags, a1=block address), mirroring initial RV boot.
+ * Resetting to PC=0 instead left the hart fetching ROM/null space
+ * (TinyOS RV watchdog reboot spun at PC=0x4). Raw-image boots have
+ * no picobin/ELF entry here and keep the legacy reset-to-0. */
+static void bootrom_reapply_rv_entry(void) {
+    picobin_info_t pbi = picobin_scan_arch_extended(cpu.flash,
+                                                    rv_bus.flash_size,
+                                                    4096, 1);
+    if (pbi.found && pbi.entry_pc != 0) {
+        picobin_apply_load_map(&pbi, cpu.flash, rv_bus.flash_size,
+                               rv_bus.sram, RV_SRAM_SIZE);
+        rv_cpu_reset(&rv_cores[0], pbi.entry_pc);
+        if (pbi.entry_sp != 0)
+            rv_cores[0].x[2] = pbi.entry_sp;  /* SP */
+        rv_cores[0].x[10] = 0;                /* a0 = boot flags */
+        rv_cores[0].x[11] = pbi.block_addr;   /* a1 = picobin block */
+        fprintf(stderr, "[RV] Picobin boot: PC=0x%08X SP=0x%08X (%s)\n",
+                pbi.entry_pc, pbi.entry_sp,
+                pbi.is_riscv ? "RISC-V" : "ARM");
+    } else if (elf_entry_point_get()) {
+        memcpy(rv_bus.sram, cpu.ram,
+               RAM_SIZE < RV_SRAM_SIZE ? RAM_SIZE : RV_SRAM_SIZE);
+        if (pbi.found)
+            picobin_apply_load_map(&pbi, cpu.flash, rv_bus.flash_size,
+                                   rv_bus.sram, RV_SRAM_SIZE);
+        rv_cpu_reset(&rv_cores[0], elf_entry_point_get());
+        if (pbi.found && pbi.entry_sp != 0)
+            rv_cores[0].x[2] = pbi.entry_sp;  /* SP */
+        fprintf(stderr, "[RV] ELF boot: PC=0x%08X\n", elf_entry_point_get());
+    } else {
+        rv_cpu_reset(&rv_cores[0], 0x00000000);
+    }
+    rv_cpu_reset(&rv_cores[1], 0x00000000);
+    rv_cores[1].is_halted = 1;
+}
+
 static void reboot_from_watchdog(const char *tap_name,
                                  sdcard_t *sdcard, const char *sdcard_path, int sdcard_spi,
                                  emmc_t *emmc_dev, const char *emmc_path, int emmc_spi) {
@@ -327,6 +396,16 @@ static void reboot_from_watchdog(const char *tap_name,
 
     reset_runtime_peripherals(tap_name);
     watchdog_restore(&wdog_snap);
+    /* reset_runtime_peripherals re-inits the ROM in RP2040 format
+     * (rom_init): on RP2350 the ROM header/lookup-fn pointers must be
+     * re-patched exactly as at initial boot, or SDK ROM trampolines
+     * branch to the RP2040 lookup stub (PicoMite RP2350 post-reboot
+     * HardFault). SRAM sizing persists (not re-allocated here), as on
+     * silicon the 520KB window survives a watchdog reset. */
+    if (membus_rp2350_mode) {
+        m33_init_overlay();
+        rom_patch_rp2350_arm();
+    }
     /* spi_init cleared the slots; the board keeps its state, storage
      * re-attaches explicitly below (explicit flags win on conflict). */
     w5500_board_reattach();
@@ -338,6 +417,7 @@ static void reboot_from_watchdog(const char *tap_name,
      * state. Firmware must re-launch Core 1 through the FIFO protocol. */
     dual_core_init();
     cpu_reset_core(CORE0);
+    bootrom_reapply_arm_partition();
 }
 
 /* ============================================================================
@@ -419,6 +499,11 @@ int main(int argc, char **argv) {
         fprintf(stderr, "  -no-boot2  Skip boot2 even if detected in firmware\n");
         fprintf(stderr, "  -debug-mem Log unmapped peripheral accesses\n");
         fprintf(stderr, "  -flash <path> Persistent flash storage (2MB file)\n");
+        fprintf(stderr, "  -secure-boot  Verify picobin HASH_DEF/SIGNATURE metadata; refuse boot on failure\n");
+        fprintf(stderr, "  -chip <rp2040|rp2350a|rp2350b|rp2354a|rp2354b>  Chip variant (SYSPACKAGE_SEL/GPIO count; default rp2350b in RP2350 mode)\n");
+        fprintf(stderr, "  -psram <MB>  Attach QSPI PSRAM at XIP 0x11000000 (MB of backing RAM; default none)\n");
+        fprintf(stderr, "  -swd [clk[,dio]]  Enable SWD debug responder on SIO pins (default 30,31)\n");
+        fprintf(stderr, "  -otp-pubkey-hash <hex64>  Expected SHA-256(public key) for secure boot (implies -secure-boot)\n");
         fprintf(stderr, "  -mount <dir>  Mount flash FAT filesystem via FUSE (requires -flash, may need sudo)\n");
         fprintf(stderr, "  -mount-offset <hex>  Flash offset of FAT region (default: auto-scan)\n");
         fprintf(stderr, "\nStorage:\n");
@@ -442,12 +527,15 @@ int main(int argc, char **argv) {
         fprintf(stderr, "  -wifi                       Enable CYW43 WiFi chip emulation\n");
         fprintf(stderr, "  -wifi-ap SSID[:auth[:ch[:pass]]]  Add a fake AP (auth 0=open,3=WPA2)\n");
         fprintf(stderr, "  -bond-file <path>             Persistent SMP bond store (or PICOEMU_BONDS env)\n");
-        fprintf(stderr, "  -load-state <path>            Restore save-state at boot (after firmware load)\n");
+        fprintf(stderr, "  -psram <MB>                 Attach QSPI PSRAM at XIP 0x11000000 (MB of backing RAM; default none; persisted in save-states)\n");
+        fprintf(stderr, "  -load-state <path>            Restore save-state at boot (after firmware load; PSRAM auto-configured from state if absent)\n");
         fprintf(stderr, "  -save-state <path>            Write save-state at exit                   \n");
         fprintf(stderr, "  -raw <path> <addr>            Load raw binary at addr (RV32 Linux Image)\n");
         fprintf(stderr, "  -dtb <path>                   Load DTB at 0x20080000, hand off in a1      \n");
         fprintf(stderr, "  -usb-keys <text>              HID keyboard keystrokes to guest device  \n");
-        fprintf(stderr, "  -usb-msc <file>               MSC bulk device backed by host file      \n");
+        fprintf(stderr, "  -usb-msc <file>               MSC device for guest-as-HOST fw: guest sends CBWs, sectors served from file\n");
+        fprintf(stderr, "  -usb-msc-host <file>          MSC host initiation vs guest-as-DEVICE (e.g. CircuitPython): emulator sends BOT CBWs, READs guest volume into file\n");
+        fprintf(stderr, "  -usb-msc-host-write <file>    like -usb-msc-host but WRITEs file blocks to the guest (synced + read back)\n");
         fprintf(stderr, "  -tap <ifname>               Bridge WiFi to TAP interface (implies -wifi, sudo)\n");
         fprintf(stderr, "  -nodhcp                     Bridge DHCP/DNS to vnet/TAP (gateway provides them)\n");
         fprintf(stderr, "  -mac AA:BB:CC:DD:EE:FF      Override CYW43 MAC (implies -wifi)\n");
@@ -622,6 +710,51 @@ int main(int argc, char **argv) {
             mem_debug_unmapped = 1;
         } else if (strcmp(argv[i], "-busfaults") == 0) {
             mem_busfault_enable = 1;
+        } else if (strcmp(argv[i], "-psram") == 0) {
+            if (i + 1 < argc) {
+                uint32_t mb = (uint32_t)strtoul(argv[++i], NULL, 0);
+                if (!qdev_psram_configure(mb << 20))
+                    fprintf(stderr, "[PSRAM] failed to allocate %u MB PSRAM\n", mb);
+                else if (mb)
+                    fprintf(stderr, "[PSRAM] %u MiB attached at XIP 0x%08X\n", mb, QDEV_PSRAM_XIP_BASE);
+            }
+        } else if (strcmp(argv[i], "-swd") == 0) {
+            int clk = 30, dio = 31;
+            if (i + 1 < argc && argv[i+1][0] != '-') {
+                const char *spec = argv[++i];
+                const char *comma = strchr(spec, ',');
+                clk = atoi(spec);
+                if (comma) dio = atoi(comma + 1);
+            }
+            swd_attach(clk, dio);
+            fprintf(stderr, "[SWD] responder attached: SWCLK=GP%d SWDIO=GP%d\n", clk, dio);
+        } else if (strcmp(argv[i], "-secure-boot") == 0) {
+            secureboot_set_enabled(1);
+        } else if (strcmp(argv[i], "-chip") == 0) {
+            if (i + 1 < argc) {
+                const char *cn = argv[++i];
+                int v = -1;
+                if (!strcmp(cn, "rp2040")) v = CHIP_RP2040;
+                else if (!strcmp(cn, "rp2350a")) v = CHIP_RP2350A;
+                else if (!strcmp(cn, "rp2350b")) v = CHIP_RP2350B;
+                else if (!strcmp(cn, "rp2354a")) v = CHIP_RP2354A;
+                else if (!strcmp(cn, "rp2354b")) v = CHIP_RP2354B;
+                if (v < 0) {
+                    fprintf(stderr, "[CHIP] unknown variant '%s' (rp2040|rp2350a|rp2350b|rp2354a|rp2354b)\n", cn);
+                    return EXIT_FAILURE;
+                }
+                pico_chip_set(v);
+                if (!arch_explicit)
+                    arch = (v == CHIP_RP2040) ? ARCH_M0PLUS : ARCH_M33;
+            }
+        } else if (strcmp(argv[i], "-otp-pubkey-hash") == 0) {
+            if (i + 1 < argc) {
+                if (!secureboot_set_otp_pubkey_hash_hex(argv[++i])) {
+                    fprintf(stderr, "[SECBOOT] -otp-pubkey-hash needs 64 hex chars\n");
+                    return EXIT_FAILURE;
+                }
+                secureboot_set_enabled(1);
+            }
         } else if (strcmp(argv[i], "-flash") == 0) {
             if (i + 1 < argc) {
                 flash_path = argv[++i];
@@ -723,6 +856,24 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "-usb-msc") == 0) {
             if (i + 1 < argc && !usbhost_open_msc(argv[++i]))
                 fprintf(stderr, "[USB] WARNING: -usb-msc file open failed\n");
+        } else if (strcmp(argv[i], "-psram") == 0) {
+            if (i + 1 < argc) {
+                uint32_t mb = (uint32_t)strtoul(argv[++i], NULL, 0);
+                if (!qdev_psram_configure(mb << 20))
+                    fprintf(stderr, "[PSRAM] failed to allocate %u MB PSRAM\n", mb);
+                else if (mb)
+                    fprintf(stderr, "[PSRAM] %u MiB attached at XIP 0x%08X\n", mb, QDEV_PSRAM_XIP_BASE);
+            }
+        } else if (strcmp(argv[i], "-usb-msc-host") == 0) {
+            /* guest-as-device: emulator is BOT host, reads guest MSC
+             * volume into the image (INQUIRY/TUR/READCAP/READ(10)) */
+            if (i + 1 < argc && !usbhost_open_msc_devhost(argv[++i], 0))
+                fprintf(stderr, "[USB] WARNING: -usb-msc-host file open failed\n");
+        } else if (strcmp(argv[i], "-usb-msc-host-write") == 0) {
+            /* guest-as-device: emulator is BOT host, WRITEs image
+             * blocks to the guest volume then reads them back */
+            if (i + 1 < argc && !usbhost_open_msc_devhost(argv[++i], 1))
+                fprintf(stderr, "[USB] WARNING: -usb-msc-host-write file open failed\n");
         } else if (strcmp(argv[i], "-load-state") == 0) {
             if (i + 1 < argc) load_state_path = argv[++i];
         } else if (strcmp(argv[i], "-save-state") == 0) {
@@ -1026,11 +1177,11 @@ int main(int argc, char **argv) {
     if (raw_path) {
         FILE *rf = fopen(raw_path, "rb");
         if (!rf) { perror("[RAW] open"); return EXIT_FAILURE; }
-        size_t rn = fread(cpu.flash, 1, FLASH_SIZE, rf);
+        size_t rn = fread(cpu.flash, 1, FLASH_SIZE_MAX, rf);
         fclose(rf);
         /* rebase: image loaded at raw_addr in flash window */
         uint32_t flash_off = raw_addr - FLASH_BASE;
-        if (raw_addr < FLASH_BASE || flash_off + rn > FLASH_SIZE) {
+        if (raw_addr < FLASH_BASE || flash_off + rn > FLASH_SIZE_MAX) {
             fprintf(stderr, "[RAW] image does not fit flash window\n");
             return EXIT_FAILURE;
         }
@@ -1048,7 +1199,29 @@ int main(int argc, char **argv) {
         return EXIT_FAILURE;
     }
 
+    /* Secure boot gate (opt-in): verify picobin HASH_DEF/SIGNATURE
+     * metadata over the loaded flash image, like the RP2350 bootrom. */
+    if (secureboot_enabled()) {
+        char sb_err[160];
+        if (secureboot_gate(cpu.flash, FLASH_SIZE_MAX, sb_err, sizeof(sb_err))) {
+            fprintf(stderr, "[SECBOOT] verification FAILED: %s (refusing boot)\n", sb_err);
+            return EXIT_FAILURE;
+        }
+        if (secureboot_last_status() == SB_OK)
+            fprintf(stderr, "[SECBOOT] signed metadata verified\n");
+        else
+            fprintf(stderr, "[SECBOOT] no signed metadata found (nothing to verify)\n");
+    }
+
+    /* QSPI flash sizing for JEDEC-ID responses (direct-mode). */
+    qdev_detect_flash_size(cpu.flash, FLASH_SIZE_MAX);
+
     fprintf(stderr,"[Init] Firmware loaded successfully\n");
+
+    /* QSPI flash sizing for JEDEC-ID responses (direct-mode). Runs
+     * before the -load-state restore below, so a PSRM chunk's saved
+     * flash size (if any) wins over the firmware-derived one. */
+    qdev_detect_flash_size(cpu.flash, FLASH_SIZE_MAX);
 
     /* Auto-detect architecture from firmware if user didn't specify -arch */
     if (!arch_explicit) {
@@ -1105,6 +1278,11 @@ int main(int argc, char **argv) {
         /* Enable write-through persistence */
         flash_persist_set_path(flash_path);
         flash_persist_open();
+        /* Re-detect flash size after restore: a guest-created FS
+         * beyond the UF2 image extent (e.g. CircuitPython pico2 FS
+         * at 0x100000) must count toward the JEDEC capacity or the
+         * guest rejects the FS as outside the flash. */
+        qdev_detect_flash_size(cpu.flash, FLASH_SIZE_MAX);
     }
 
     /* FUSE mount: expose flash filesystem as host directory.
@@ -1293,6 +1471,7 @@ skip_fuse:
     if (enc28j60_board_enabled() &&
         spi_state[enc28j60_board_dev()->board_spi].device.xfer == NULL)
         enc28j60_board_reattach();
+    qdev_psram_spi_reattach_if_empty(); /* PL022 PSRAM (same pattern) */
 
     /* SD card initialization */
     if (sdcard_path) {
@@ -1422,6 +1601,35 @@ skip_fuse:
         fprintf(stderr, "[M33] RP2350 peripherals enabled\n");
     }
 
+    /* Partitioned ARM images: cpu_reset_core() above took SP/PC
+     * from the flash-base vector table, which for a partitioned
+     * image points into the sector-0 partition-table block, not at
+     * executable code. When a PARTITION_TABLE selected a partition
+     * (possibly beyond the first 4 KiB), boot that partition
+     * instead: apply its LOAD_MAP and take ENTRY_POINT/VTOR from
+     * its IMAGE_DEF. Gated on selected_partition so images without
+     * a table (and tables with no qualifying partition) keep the
+     * legacy vector-table boot byte-identical. */
+    if (arch == ARCH_M33) {
+        picobin_info_t pbi = picobin_scan_arch_extended(cpu.flash,
+                                                        FLASH_SIZE_MAX,
+                                                        4096, 0);
+        if (pbi.found && pbi.selected_partition >= 0 && pbi.entry_pc != 0) {
+            uint8_t *sram = rp2350_sram_ptr ? rp2350_sram_ptr : cpu.ram;
+            uint32_t sram_size = rp2350_sram_ptr ? 520 * 1024 : RAM_SIZE;
+            picobin_apply_load_map(&pbi, cpu.flash, FLASH_SIZE_MAX,
+                                   sram, sram_size);
+            cores[CORE0].r[13] = pbi.entry_sp ? pbi.entry_sp : cores[CORE0].r[13];
+            cores[CORE0].r[15] = pbi.entry_pc & ~1u; /* Thumb bit via xPSR.T */
+            if (pbi.vtor != 0)
+                cores[CORE0].vtor = pbi.vtor & 0xFFFFFF80u;
+            fprintf(stderr,
+                    "[M33] Partition %d boot: PC=0x%08X SP=0x%08X VTOR=0x%08X (block at flash offset 0x%04X)\n",
+                    pbi.selected_partition, cores[CORE0].r[15],
+                    cores[CORE0].r[13], cores[CORE0].vtor, pbi.block_offset);
+        }
+    }
+
     /* RV32 mode also enables RP2350 in shared membus (for fallthrough reads) */
     if (arch == ARCH_RV32) {
         membus_rp2350_mode = 1;
@@ -1481,7 +1689,14 @@ skip_fuse:
          * bootrom handoff regs (a0=boot flags, a1=block address).
          * Replaces build24's blind 16KB flash->SRAM pre-copy (not
          * bootrom behavior; SDK flash images self-copy via crt0). */
-        picobin_info_t pbi = picobin_scan_arch(cpu.flash, 4096, 1);
+        /* Two-phase: 4 KiB chain window, then partition selection
+         * over the RV bus's flash view when the window carried a
+         * PARTITION_TABLE — a selected partition beyond 4 KiB now
+         * drives ENTRY_POINT/LOAD_MAP/block_addr here exactly as an
+         * in-window block did. No table -> legacy result. */
+        picobin_info_t pbi = picobin_scan_arch_extended(cpu.flash,
+                                                        rv_bus.flash_size,
+                                                        4096, 1);
         if (pbi.found && pbi.entry_pc != 0) {
             picobin_apply_load_map(&pbi, cpu.flash, rv_bus.flash_size,
                                    rv_bus.sram, RV_SRAM_SIZE);
@@ -1563,6 +1778,7 @@ skip_fuse:
             /* L40: RV firmware can use PIO/USB too — step them like the ARM loop */
             pio_step();
             usb_step();
+            rv_usb_irq_bridge(&rv_bus); /* USB IRQs land on ARM NVIC only otherwise */
             if (rv_bus.clint.cycle_accum == 0) {
                 /* A microsecond elapsed — tick the SDK-visible TIMER0 alias and TIMER1. */
                 uint32_t t0 = timer_state.intr;
@@ -1615,10 +1831,9 @@ skip_fuse:
             if (watchdog_reboot_pending) {
                 reboot_from_watchdog(tap_name, &sdcard, sdcard_path, sdcard_spi,
                                      &emmc_dev, emmc_path, emmc_spi);
-                /* re-init RV harts after reboot */
-                rv_cpu_reset(&rv_cores[0], 0x00000000);
-                rv_cpu_reset(&rv_cores[1], 0x00000000);
-                rv_cores[1].is_halted = 1;
+                /* re-init RV harts after reboot (bootrom picobin
+                 * re-entry, mirroring initial RV boot) */
+                bootrom_reapply_rv_entry();
             }
             fault_check(rv_cores[0].cycle_count);
             if ((step_count & 0x3FF) == 0) {

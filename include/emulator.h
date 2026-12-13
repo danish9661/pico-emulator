@@ -133,6 +133,30 @@ typedef struct {
     uint64_t dcp_x, dcp_y, dcp_ef;  /* DCP double-coprocessor operand state */
     uint8_t dcp_from_int;           /* last int write was WXUC/WXIC (RDDS=Id) */
     uint8_t dcp_rmode;              /* 0=truncate (NTDC), 1=round (NRDC) */
+    uint64_t dcp_wxms_lo;           /* WXMS-captured low 64 of a mul tail */
+    uint8_t dcp_wxms_seen;          /* WXMS preceded the pending WXMO */
+    uint8_t dcp_pending_valid;      /* WXMO tail result pending (RDDM reads it) */
+    uint64_t dcp_pending;           /* reconstructed packed-double tail result */
+
+    /* TrustZone state (M33): 1 = Non-secure world, mirrored to
+     * SCB_ICSR.STTNS on read. Reset (and the default for all pre-TZ
+     * firmware) is 0 = Secure, so enforcement is inert until firmware
+     * itself enters NS via BXNS/BLXNS, exception return, or SG.
+     * Appended at the end so savestate raw-layout loads of older
+     * files keep every pre-existing field at its old offset. */
+    uint32_t is_nonsecure;
+
+    /* RP2350 DCP Non-secure instance state (CP5), mirroring the Secure
+     * (CP4) fields above. Appended at the end (like is_nonsecure) so
+     * savestate raw-layout loads keep every pre-existing field at its
+     * old offset. */
+    uint64_t dcp_ns_x, dcp_ns_y, dcp_ns_ef;
+    uint8_t dcp_ns_from_int;           /* last int write was WXUC/WXIC */
+    uint8_t dcp_ns_rmode;              /* 0=truncate (NTDC), 1=round (NRDC) */
+    uint64_t dcp_ns_wxms_lo;           /* WXMS-captured low 64 of a mul tail */
+    uint8_t dcp_ns_wxms_seen;          /* WXMS preceded the pending WXMO */
+    uint8_t dcp_ns_pending_valid;      /* WXMO tail result pending */
+    uint64_t dcp_ns_pending;           /* reconstructed packed-double tail result */
 
 } cpu_state_t;
 
@@ -166,8 +190,12 @@ extern int num_active_cores;
 #define SHARED_RAM_BASE         0x20040000
 #define SHARED_RAM_SIZE         (64 * 1024)
 
-/* Multicore FIFO configuration */
+/* Multicore FIFO configuration. Storage capacity only: the hardware
+ * depth is 8 words on RP2040 and 4 words on RP2350 (datasheet §SIO
+ * FIFOs) — use sio_fifo_depth() for the live depth. */
 #define FIFO_DEPTH              32
+#define SIO_FIFO_DEPTH_RP2040   8
+#define SIO_FIFO_DEPTH_RP2350   4
 
 /* Exception nesting depth limit */
 #define MAX_EXCEPTION_DEPTH     8
@@ -216,6 +244,37 @@ typedef struct {
     uint32_t exception_sp;          /* Saved SP for exception handling */
     int in_handler_mode;            /* True if currently in ISR */
 
+    /* TrustZone per-core state (appended for savestate layout compat,
+     * see cpu_state_t): current world + world saved across exception
+     * nesting (parallel to exception_stack, restored on return). */
+    uint32_t is_nonsecure;
+    uint8_t tz_exc_ns[MAX_EXCEPTION_DEPTH];
+
+    /* Extended coprocessor state (appended at the end, same savestate
+     * compat rule as the fields above): VFP/MVE register file and the
+     * RP2350 DCP operand state (Secure + Non-secure instances),
+     * mirroring cpu_state_t. bind loads these into the global cpu,
+     * unbind stores them back here; without per-core storage the
+     * bind/unbind context switch discards every DCP/VFP write made
+     * while bound (see cpu_bind_core_context in src/cpu.c). */
+    uint32_t vfp_s[32];
+    uint32_t vfp_fpscr;
+    uint32_t mve_vpr;
+    uint64_t dcp_x, dcp_y, dcp_ef;
+    uint8_t dcp_from_int;
+    uint8_t dcp_rmode;
+    uint64_t dcp_wxms_lo;
+    uint8_t dcp_wxms_seen;
+    uint8_t dcp_pending_valid;
+    uint64_t dcp_pending;
+    uint64_t dcp_ns_x, dcp_ns_y, dcp_ns_ef;
+    uint8_t dcp_ns_from_int;
+    uint8_t dcp_ns_rmode;
+    uint64_t dcp_ns_wxms_lo;
+    uint8_t dcp_ns_wxms_seen;
+    uint8_t dcp_ns_pending_valid;
+    uint64_t dcp_ns_pending;
+
 } cpu_state_dual_t;
 
 extern cpu_state_dual_t cores[NUM_CORES];
@@ -241,11 +300,21 @@ int arm_excl_store(int core, uint32_t addr);
 void arm_excl_clear(int core);
 void arm_excl_observe_store(int core, uint32_t addr);
 
-/* Hardware FIFO addresses (RP2040) */
-#define FIFO0_WR        0xD0000050  /* Core 0 write, Core 1 reads */
-#define FIFO0_RD        0xD0000058
-#define FIFO1_WR        0xD0000054  /* Core 1 write, Core 0 reads */
-#define FIFO1_RD        0xD000005C
+/* Hardware FIFO addresses (SIO, both chips, core-local view) */
+#define SIO_FIFO_ST     0xD0000050
+#define SIO_FIFO_WR     0xD0000054  /* Write access to this core's TX FIFO */
+#define SIO_FIFO_RD     0xD0000058  /* Read access to this core's RX FIFO */
+
+/* Modelled bootrom core1-launch return address ("dead quiet" hang).
+ * Silicon RP2040/RP2350 bootroms launch core1 with `blx entry`, so LR
+ * points at the low-power hang after the blx (`cpsid i; 1: wfi; b 1b`
+ * on RP2350, `b _dead` on RP2040). Any core1 entry that returns normally
+ * (SDK core1_wrapper -> user entry; MicroPython core1_entry_wrapper ->
+ * thread entry) pops that LR as PC and must park here. The address is a
+ * hole at the top of the modelled ROM (rom_image is zero there; cpu_step
+ * intercepts it as a WFI park). sio_core1_bootrom_handle_fifo_write()
+ * installs it as core1's initial LR. */
+#define CORE1_BOOTROM_DEAD_PC   0x00003FF0u
 
 /* ========================================================================
  * Memory Bus Configuration
@@ -366,6 +435,7 @@ typedef struct {
     uint32_t primask;
     uint32_t faultmask;
     uint32_t control;
+    uint32_t is_nonsecure;
     uint8_t it_base;
     uint8_t it_mask;
     uint8_t it_pos;
@@ -377,6 +447,18 @@ typedef struct {
     uint64_t dcp_x, dcp_y, dcp_ef;
     uint8_t dcp_from_int;
     uint8_t dcp_rmode;
+    uint64_t dcp_wxms_lo;
+    uint8_t dcp_wxms_seen;
+    uint8_t dcp_pending_valid;
+    uint64_t dcp_pending;
+    /* DCP Non-secure instance (CP5), mirroring the fields above. */
+    uint64_t dcp_ns_x, dcp_ns_y, dcp_ns_ef;
+    uint8_t dcp_ns_from_int;
+    uint8_t dcp_ns_rmode;
+    uint64_t dcp_ns_wxms_lo;
+    uint8_t dcp_ns_wxms_seen;
+    uint8_t dcp_ns_pending_valid;
+    uint64_t dcp_ns_pending;
 } cpu_bind_context_t;
 
 /* Initialization */
@@ -398,6 +480,23 @@ void dual_core_step(void);
  * NULL = disabled (e.g. threaded mode polls from its main thread). */
 extern void (*picoemu_ff_poll_hook)(void);
 
+/* RP2350 redundancy coprocessor (RCP, CP7) state (src/thumb32.c).
+ * Single instance per core shared by Secure/Non-secure worlds
+ * (datasheet SS3.6.3); Non-secure accesses are masked/suppressed
+ * per SS3.6.3.2 when NSACR.CP7 + CPACR_NS.CP7 permit them.
+ * rcp_reset: chip power-on state (salt invalid on both cores).
+ * rcp_bootrom_init: post-bootrom state the emulator boots guests
+ * with (salt valid on both cores, deterministic value — the real
+ * bootrom seeds from TRNG; canary values only need get/check
+ * self-consistency inside one boot). */
+extern uint8_t rcp_nmi_pending[2];
+void rcp_reset(void);
+void rcp_bootrom_init(void);
+/* Extra cycles sampled by the last RCP instruction (0..127 for the
+ * delayed non-*2 forms, 0 for *2/random_byte): cleared by cpu_step
+ * before each Thumb-2 instruction and added to its cycle tick. */
+extern uint32_t rcp_delay_cycles;
+
 /* ND address-resolution wait window (wall ms, monotonic; 0 = inactive).
  * Armed by cyw43.c when guest transmits an ICMPv6 Neighbor Solicitation;
  * while now is below it, dual_core_step freezes WFE fast-forward (host
@@ -414,6 +513,36 @@ void sio_set_core1_reset(int assert_reset);
 void sio_set_core1_stall(int stall);
 int sio_core1_bootrom_handle_fifo_write(uint32_t val);
 void sio_bootrom_poll(void);
+/* Live inter-core FIFO depth (8 on RP2040, 4 on RP2350). */
+int sio_fifo_depth(void);
+/* RP2350 chip variants: package/flash distinction guests can observe
+ * via SYSINFO_PACKAGE_SEL, GPIO count and ADC channels. */
+enum {
+    CHIP_RP2040 = 0,
+    CHIP_RP2350A = 1,   /* QFN-60, 30 user GPIO, external flash */
+    CHIP_RP2350B = 2,   /* QFN-80, 48 GPIO, external flash */
+    CHIP_RP2354A = 3,   /* QFN-60, 30 user GPIO, 2MB stacked flash */
+    CHIP_RP2354B = 4    /* QFN-80, 48 GPIO, 2MB stacked flash */
+};
+extern int pico_chip_variant;
+void pico_chip_set(int variant);
+int pico_chip_get(void);
+int pico_chip_is_a(void);       /* QFN-60 package (2350A/2354A) */
+int pico_chip_has_flash(void);  /* 2354A/2354B stacked flash */
+/* GPIO pin-space bound for PIO internal mapping: RP2040 mode 30;
+ * RP2350 B 48; RP2350 A 38 (GPIO0-29 + QSPI pads 32-37). */
+int pico_chip_gpio_count(void);
+/* Pend the receiving core's SIO FIFO IRQ only (core-local line). */
+void sio_signal_fifo_irq(int core);
+/* Doorbell bits asserted on `core` (RP2350 SIO_DOORBELL_IN). */
+uint32_t sio_doorbell_state(int core);
+/* Advance a core's SIO cycle counter (divider compute window). */
+void sio_advance_cycles(int core, uint32_t cycles);
+/* Re-pend core-local SIO level IRQs (FIFO VLD/WOF/ROE, doorbell) on
+ * `core` whose condition still holds; called after NVIC pending
+ * clears (exception entry / ICPR) so level-triggered guests that
+ * don't ack the source re-fire per datasheet. */
+void sio_repend_level_irqs(int core);
 
 /* Boot2 detection */
 int cpu_has_boot2(void);

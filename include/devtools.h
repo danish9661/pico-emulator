@@ -557,6 +557,118 @@ void otp_reset(void);
 int  stubwin_match(uint32_t addr);
 uint32_t stubwin_read(uint32_t addr);
 void stubwin_write(uint32_t addr, uint32_t val);
+/* CoreSight SoC window (0x40140000) + trace FIFO (0x50700000) models
+ * live behind stubwin_match/read/write; ETM + per-core CTI live at
+ * core-private 0xE0041000/0xE0042000 behind etm_match/read/write. */
+void coresight_init(void);
+int  etm_match(uint32_t addr);
+uint32_t etm_read(uint32_t addr);
+void etm_write(uint32_t addr, uint32_t val);
+/* Trace-FIFO producer hook + test level readout. */
+void coresight_trace_push_word(uint32_t w);
+uint32_t coresight_trace_fifo_level(void);
+
+/* ETMv4 instruction-trace generation (devtools.c). Packets are emitted
+ * into the trace FIFO at 0x50700000 when a core's TRCPRGCTLR.EN is set.
+ * etm_trace_active is the single zero-cost gate consulted on the M33
+ * retirement path in cpu.c (1 = at least one core tracing); the
+ * observe_* calls below are only taken when it is set.
+ * etm_exc_seq is bumped by the exception entry/return observers so
+ * cpu_step can suppress a duplicate branch observation for an
+ * instruction that was taken over by an exception (SVC, fault entry,
+ * EXC_RETURN via BX/POP LR, tail-chaining). */
+extern int etm_trace_active;
+extern uint32_t etm_exc_seq;
+void etm_observe_retire(int core, uint32_t pc, uint32_t next_pc,
+                        uint32_t cycles, uint16_t instr, int is32,
+                        uint16_t instr2, int predicated_off);
+void etm_observe_exception_entry(int core, uint32_t vector_num,
+                                 uint32_t return_pc, uint32_t handler_pc);
+void etm_observe_exception_return(int core, uint32_t return_pc);
+/* RV32 (Hazard3) retirement observer, used by rv_cpu.c: branches are
+ * classified by the caller (cond_branch=1 for BEQ/BNE/... and
+ * C.BEQZ/C.BNEZ), taken discontinuities broadcast a Long Address +
+ * Atom E, not-taken conditional branches emit Atom N. Trap entry
+ * (ECALL/IRQ/fault) is packetised inside rv_trap_enter as an
+ * Exception packet and MRET inside rv_trap_return as an Exception
+ * Return packet, with the documented TYPE mapping there.
+ * etm_observe_rv_retire_ex additionally takes the branch kind
+ * (0=other, 1=conditional, 2=direct unconditional JAL/C.J,
+ * 3=indirect JALR/C.JR) so the TRCCONFIGR.BB=0 profile can omit
+ * address packets for direct taken branches and compress indirect
+ * targets (Short/Exact/Long); etm_observe_rv_retire is the legacy
+ * wrapper (cond -> 1, other -> 3). See the ETMv4 encoder comment
+ * in devtools.c for the BB/Atom-F2/periodic/funnel subset. */
+void etm_observe_rv_retire(int core, uint32_t pc, uint32_t next_pc,
+                           uint32_t cycles, int size, int cond_branch);
+void etm_observe_rv_retire_ex(int core, uint32_t pc, uint32_t next_pc,
+                              uint32_t cycles, int size, int kind);
+/* WFI fast-forward wake (dual_core_step): the cycle counter stops in
+ * low-power, so on wake a Cycle Count F1 U=1 (unknown) packet is
+ * emitted instead of the silently-dropped accumulated count. */
+void etm_observe_idle_wake(int core);
+/* Stall-on-FIFO-full (TRCSTALLCTLR.ISTALL): returns 1 when the calling
+ * core must not retire the next instruction yet (tested at the top of
+ * cpu_step / rv_cpu_step wrapper). etm_core_enabled reports whether
+ * the per-core TRCPRGCTLR.EN bit is set. */
+int etm_should_stall(int core);
+int etm_core_enabled(int core);
+
+/* ACCESSCTRL (RP2350, base 0x40060000) — M33 TrustZone peripheral gate.
+ * Register map + reset values follow pico-sdk hardware/regs/accessctrl.h
+ * (datasheet §ACCESSCTRL). Each endpoint register (low byte):
+ *   bit0 NSU, bit1 NSP, bit2 SU, bit3 SP,
+ *   bit4 CORE0_en, bit5 CORE1_en, bit6 DMA_en, bit7 DBG_en.
+ * Defaults: ROM/XIP_MAIN/SRAMn/SYSINFO = 0xFF (open); most APB/AHB
+ * peripherals = 0xFC (Secure-only: SP|SU set, NSP|NSU clear);
+ * CLOCKS/XOSC/PLL/TICKS/WATCHDOG/PSM/POWMAN/TRNG/SYSCFG/XIP_CTRL/QMI/
+ * CORESIGHT = 0xB8, SHA256/XIP_AUX = 0xF8.
+ * Violation behaviour (assumption, see devtools.c): a Non-secure core
+ * access that fails the check is suppressed (read 0 / write ignored)
+ * and raises a SecureFault via the membus TZ gate. */
+#define ACCESSCTRL_BASE_AC        0x40060000u
+#define ACCESSCTRL_LOCK_OFF       0x00u
+#define ACCESSCTRL_FORCE_NS_OFF   0x04u
+#define ACCESSCTRL_CFGRESET_OFF   0x08u
+#define ACCESSCTRL_GPIO_NSMASK0_OFF 0x0Cu
+#define ACCESSCTRL_GPIO_NSMASK1_OFF 0x10u
+#define ACCESSCTRL_ROM_OFF        0x14u
+#define ACCESSCTRL_XIP_MAIN_OFF   0x18u
+#define ACCESSCTRL_SRAM0_OFF      0x1Cu   /* SRAMn: +4 each, n=0..9 */
+#define ACCESSCTRL_DMA_OFF        0x44u
+#define ACCESSCTRL_USB_OFF        0x48u
+#define ACCESSCTRL_PIO0_OFF       0x4Cu
+#define ACCESSCTRL_PIO1_OFF       0x50u
+#define ACCESSCTRL_PIO2_OFF       0x54u
+#define ACCESSCTRL_SYSINFO_OFF    0x60u
+#define ACCESSCTRL_RESETS_OFF     0x64u
+#define ACCESSCTRL_IOBANK0_OFF    0x68u
+#define ACCESSCTRL_BUSCTRL_OFF    0x78u
+#define ACCESSCTRL_ADC_OFF        0x7Cu
+#define ACCESSCTRL_I2C0_OFF       0x84u
+#define ACCESSCTRL_I2C1_OFF       0x88u
+#define ACCESSCTRL_PWM_OFF        0x8Cu
+#define ACCESSCTRL_SPI0_OFF       0x90u
+#define ACCESSCTRL_SPI1_OFF       0x94u
+#define ACCESSCTRL_TIMER0_OFF     0x98u
+#define ACCESSCTRL_TIMER1_OFF     0x9Cu
+#define ACCESSCTRL_UART0_OFF      0xA0u
+#define ACCESSCTRL_UART1_OFF      0xA4u
+#define ACCESSCTRL_CLOCKS_OFF     0xC0u
+#define ACCESSCTRL_WATCHDOG_OFF   0xD8u
+#define AC_NSU  (1u << 0)
+#define AC_NSP  (1u << 1)
+#define AC_SU   (1u << 2)
+#define AC_SP   (1u << 3)
+#define AC_CORE0_EN (1u << 4)
+#define AC_CORE1_EN (1u << 5)
+void accessctrl_reset(void);
+int  accessctrl_match(uint32_t addr);
+uint32_t accessctrl_read32(uint32_t offset);   /* offset in [0,0x100), aliases stripped by caller */
+void accessctrl_write32(uint32_t offset, uint32_t val);
+int  accessctrl_blocked(uint32_t addr);        /* 1 = NS core access denied by an endpoint reg */
+int  accessctrl_endpoint_offset(uint32_t addr); /* ACCESSCTRL reg offset for addr, or -1 */
+int  accessctrl_force_core1_ns(void);          /* FORCE_CORE_NS.CORE1 */
 
 /* HSTX (High-Speed TX for DVI, ctrl base 0x400C0000, fifo 0x50600000):
  *   CTRL: CSR (CLKDIV[31:28] CLKPHASE[27:24] N_SHIFTS[20:16]

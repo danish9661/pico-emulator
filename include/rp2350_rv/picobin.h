@@ -44,8 +44,16 @@
 #define PICOBIN_ITEM_ENTRY_POINT  0x44
 #define PICOBIN_ITEM_VECTOR_TABLE 0x03
 #define PICOBIN_ITEM_LOAD_MAP     0x06
+#define PICOBIN_ITEM_HASH_DEF     0x47
+#define PICOBIN_ITEM_SIGNATURE    0x09
+#define PICOBIN_ITEM_HASH_VALUE   0x4B
+#define PICOBIN_ITEM_PARTITION_TABLE 0x0A
 #define PICOBIN_ITEM_LAST         0xFF
 #define PICOBIN_ITEM_IGNORED      0xFE
+
+/* HASH_DEF / SIGNATURE item payload types (boot/picobin.h) */
+#define PICOBIN_HASH_SHA256           0x01
+#define PICOBIN_SIGNATURE_SECP256K1   0x01
 
 /* IMAGE_TYPE flags */
 #define PICOBIN_IMAGE_TYPE_EXE     0x0001
@@ -54,6 +62,66 @@
 #define PICOBIN_EXE_CPU_RISCV      (1 << 8)
 #define PICOBIN_EXE_CHIP_RP2040    (0 << 12)
 #define PICOBIN_EXE_CHIP_RP2350    (1 << 12)
+/* IMAGE_TYPE EXE_SECURITY field bits[5:4] + EXTRA_SECURITY bit11
+ * (boot/picobin.h in pico-sdk). */
+#define PICOBIN_EXE_SECURITY_UNSPECIFIED  (0u << 4)
+#define PICOBIN_EXE_SECURITY_NS           (1u << 4)
+#define PICOBIN_EXE_SECURITY_S            (2u << 4)
+#define PICOBIN_EXE_SECURITY_MASK         0x0030u
+#define PICOBIN_EXE_EXTRA_SECURITY        0x0800u
+
+/* PARTITION_TABLE item (0x0A) per boot/picobin.h + picotool metadata:
+ * header byte3 = singleton<<7 | (partition_count & 0xF); next word is
+ * the unpartitioned-flags word; each partition then occupies
+ *   word0: permissions[31:26] | last_sector[25:13] | first_sector[12:0]
+ *   word1: permissions[31:26] (again) | flags[25:0]
+ *   [id_lo, id_hi]            if flags & HAS_ID
+ *   [extra_family x N]        N = ACCEPTS_NUM_EXTRA_FAMILIES
+ *   [name words]              if flags & HAS_NAME (first byte = length,
+ *                             then name bytes padded to a word boundary) */
+#define PICOBIN_PARTITION_PERMISSIONS_BITS   0xFC000000u
+#define PICOBIN_PARTITION_PERM_S_R           0x04000000u
+#define PICOBIN_PARTITION_PERM_S_W           0x08000000u
+#define PICOBIN_PARTITION_PERM_NS_R          0x10000000u
+#define PICOBIN_PARTITION_PERM_NS_W          0x20000000u
+#define PICOBIN_PARTITION_PERM_NSBOOT_R      0x40000000u
+#define PICOBIN_PARTITION_PERM_NSBOOT_W      0x80000000u
+#define PICOBIN_PARTITION_FLAGS_HAS_ID       0x00000001u
+#define PICOBIN_PARTITION_LINK_TYPE_MASK     0x00000006u /* bits[2:1] */
+#define PICOBIN_PARTITION_LINK_VALUE_MASK    0x00000078u /* bits[6:3] */
+#define PICOBIN_PARTITION_LINK_TYPE_NONE     0u
+#define PICOBIN_PARTITION_LINK_TYPE_A_PARTITION 1u
+#define PICOBIN_PARTITION_LINK_TYPE_OWNER_PARTITION 2u
+#define PICOBIN_PARTITION_FLAGS_ACCEPTS_NUM_EXTRA_FAMILIES_SHIFT 7
+#define PICOBIN_PARTITION_FLAGS_ACCEPTS_NUM_EXTRA_FAMILIES_MASK  0x00000180u
+#define PICOBIN_PARTITION_FLAGS_IGNORED_DURING_ARM_BOOT   0x00000200u
+#define PICOBIN_PARTITION_FLAGS_IGNORED_DURING_RISCV_BOOT 0x00000400u
+#define PICOBIN_PARTITION_FLAGS_UF2_AB_NON_BOOTABLE_OWNER 0x00000800u
+#define PICOBIN_PARTITION_FLAGS_HAS_NAME       0x00001000u
+#define PICOBIN_PARTITION_FLAGS_UF2_NO_REBOOT  0x00002000u
+#define PICOBIN_PARTITION_ACCEPTS_RP2040       0x00004000u
+#define PICOBIN_PARTITION_ACCEPTS_ABSOLUTE     0x00008000u
+#define PICOBIN_PARTITION_ACCEPTS_DATA         0x00010000u
+#define PICOBIN_PARTITION_ACCEPTS_RP2350_ARM_S  0x00020000u
+#define PICOBIN_PARTITION_ACCEPTS_RP2350_RISCV  0x00040000u
+#define PICOBIN_PARTITION_ACCEPTS_RP2350_ARM_NS 0x00080000u
+#define PICOBIN_PARTITION_ACCEPTS_DEFAULT_FAMILIES_MASK 0x000FC000u
+/* Partition sector size in bytes (flash erase sector). */
+#define PICOBIN_PARTITION_SECTOR_SIZE 4096u
+
+/* Parsed PARTITION_TABLE entry (variable-length on flash; fixed here). */
+#define PICOBIN_MAX_PARTITIONS 8
+typedef struct {
+    uint32_t permissions;    /* top-6-bit field, already shifted up */
+    uint32_t flags;          /* word1 low 26 bits */
+    uint16_t first_sector;
+    uint16_t last_sector;
+    uint32_t link_type;      /* PICOBIN_PARTITION_LINK_TYPE_* */
+    uint32_t link_value;     /* linked partition index (A/owner affinity) */
+    int has_id;
+    uint64_t id;
+    int num_extra_families;
+} picobin_partition_t;
 
 /* Max IMAGE_DEF block is 0x180 bytes; a LOAD_MAP-only block fits
  * (0x180/4 - overhead)/3 ≈ 14 entries. */
@@ -84,6 +152,34 @@ typedef struct {
     int has_arm_block;
     uint32_t rv_entry_pc, rv_entry_sp;   /* first RISC-V EXE block */
     uint32_t arm_entry_pc, arm_entry_sp; /* first ARM EXE block */
+    /* Secure-boot items of THIS block (HASH_DEF / SIGNATURE /
+     * HASH_VALUE), as written by picotool seal. Raw payloads are
+     * copied verbatim from flash: pubkey = X||Y (64B BE), signature
+     * = r||s (64B BE), hash = SHA-256 digest (32B). */
+    int has_hash_def;
+    uint32_t hash_type;              /* PICOBIN_HASH_SHA256 */
+    uint32_t block_words_to_hash;    /* stored HASH_DEF value (0 = default) */
+    uint32_t hash_def_end_words;     /* words from block start to end of HASH_DEF item */
+    int has_signature;
+    uint32_t sig_type;               /* PICOBIN_SIGNATURE_SECP256K1 */
+    uint8_t pubkey[64];
+    uint8_t signature[64];
+    int has_hash_value;
+    uint8_t hash_value[32];
+    uint16_t image_type_flags;       /* raw IMAGE_TYPE flags (TBYB = 0x8000) */
+    /* Byte offset of this block within the scanned flash buffer. */
+    uint32_t block_offset;
+    /* PARTITION_TABLE summary (from the first table found in the
+     * scanned block chain; empty when the image has no table).
+     * selected_partition: index chosen by partition-aware selection
+     * in picobin_scan_arch, or -1 for the legacy block-loop result. */
+    int has_partition_table;
+    int partition_singleton;
+    uint32_t partition_unpartitioned_flags;
+    uint32_t partition_table_offset; /* flash offset of the table block */
+    int partition_count;
+    picobin_partition_t partitions[PICOBIN_MAX_PARTITIONS];
+    int selected_partition;
 } picobin_info_t;
 
 /* Scan the first 4KB of flash for a picobin IMAGE_DEF block.
@@ -94,9 +190,53 @@ picobin_info_t picobin_scan(const uint8_t *flash, uint32_t scan_size);
 
 /* Like picobin_scan, but selects the first EXE block for the wanted CPU
  * (want_riscv=1: RISC-V, 0: ARM, -1: any/first). Entry/load-map fields
- * describe the selected block; loop-wide flags describe all blocks. */
+ * describe the selected block; loop-wide flags describe all blocks.
+ *
+ * Partition-aware selection: if a block in the chain carries a
+ * PARTITION_TABLE item, partitions are tried in table order (the
+ * bootrom boots the first partition that can boot) — skipping those
+ * ignored for the wanted arch, not accepting the wanted arch's
+ * default family, or whose IMAGE_DEF at the partition start does not
+ * match the wanted CPU/chip (and, for ARM, whose NS security marking
+ * the partition does not accept). The first qualifying partition's
+ * IMAGE_DEF becomes the selected block (selected_partition = index).
+ * A/B link affinity (link_type/link_value) is parsed and reported but
+ * does not reorder selection, matching the bootrom. If no partition
+ * qualifies (or no table is present), the result is exactly the
+ * legacy first-match block-loop selection (selected_partition = -1);
+ * for images without a partition table this is byte-identical to the
+ * pre-partition behaviour. Partition IMAGE_DEF blocks are only
+ * considered inside the caller's scan window. */
 picobin_info_t picobin_scan_arch(const uint8_t *flash, uint32_t scan_size,
                                  int want_riscv);
+
+/* Two-phase partition-aware scan for callers that hold the whole flash
+ * image in memory but historically only scanned the first 4 KiB:
+ *
+ *   phase 1 — picobin_scan_arch over the legacy chain window
+ *             (chain_scan_size bytes; 0 selects the 4096-byte first
+ *             sector), clipped to buffer_size;
+ *   phase 2 — only if phase 1 found a PARTITION_TABLE, partition
+ *             selection is re-run over the full buffer_size (the
+ *             caller-owned flash buffer; never read beyond it),
+ *             trying partitions in table order with the same gates
+ *             as picobin_scan_arch. The first partition whose
+ *             IMAGE_DEF qualifies anywhere in the buffer wins, so
+ *             partition images at/after 4 KiB (sector >= 1) become
+ *             selectable.
+ *
+ * When phase 1 finds no table (or no partition qualifies in the
+ * buffer), the result is exactly the phase-1 legacy result — for
+ * images without a partition table byte-identical to
+ * picobin_scan_arch(flash, chain window, want_riscv). Malformed
+ * tables (sectors beyond the buffer, inverted ranges) degrade to
+ * the same legacy result; loop-wide summary fields
+ * (has_riscv_block/arm_entry_*) still describe only the phase-1
+ * chain. picobin_scan/picobin_scan_arch semantics are unchanged. */
+picobin_info_t picobin_scan_arch_extended(const uint8_t *flash,
+                                          uint32_t buffer_size,
+                                          uint32_t chain_scan_size,
+                                          int want_riscv);
 
 /* Emulate the bootrom LOAD_MAP processing for a selected block:
  * copy each entry storage->runtime and clear storage==0 regions.
@@ -107,5 +247,13 @@ picobin_info_t picobin_scan_arch(const uint8_t *flash, uint32_t scan_size,
 int picobin_apply_load_map(const picobin_info_t *info, const uint8_t *flash,
                            uint32_t flash_size, uint8_t *sram,
                            uint32_t sram_size);
+
+/* Scan the whole buffer for picobin blocks (word-aligned marker
+ * search, each candidate fully parsed), collecting up to max_blocks
+ * parsed blocks into out[]. Returns the number collected. Used by
+ * secure-boot verification, whose signed block may sit at the end
+ * of the image rather than in the first 4KB. */
+int picobin_scan_all(const uint8_t *flash, uint32_t scan_size,
+                     picobin_info_t *out, int max_blocks);
 
 #endif /* PICOBIN_H */

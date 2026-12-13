@@ -119,6 +119,32 @@ void rv_clint_timer_fired(rv_clint_state_t *clint, int timer_no) {
     clint->ext_enable[1] |= bit;
 }
 
+uint32_t rv_eirq_priority(const rv_cpu_state_t *hart, uint32_t irq_num) {
+    uint32_t win = irq_num / 4;
+    if (!hart || win >= 128) return 0;
+    return (hart->meipra_windows[win] >> (4 * (irq_num % 4))) & 0xFu;
+}
+
+int rv_eirq_candidate(const rv_clint_state_t *clint, const rv_cpu_state_t *hart,
+                      uint32_t threshold, uint32_t *irq_out, uint32_t *prio_out) {
+    if (!clint || !hart || hart->hart_id < 0 || hart->hart_id > 1) return 0;
+    int h = hart->hart_id;
+    uint64_t pend = (clint->ext_pending | clint->ext_force[h]) &
+                    clint->ext_enable[h];
+    int best = -1;
+    uint32_t best_prio = 0;
+    for (uint32_t i = 0; i < 64; i++) {
+        if (!(pend & (1ULL << i))) continue;
+        uint32_t prio = rv_eirq_priority(hart, i);
+        if (prio < threshold) continue;
+        if (best < 0 || prio > best_prio) { best = (int)i; best_prio = prio; }
+    }
+    if (best < 0) return 0;
+    if (irq_out) *irq_out = (uint32_t)best;
+    if (prio_out) *prio_out = best_prio;
+    return 1;
+}
+
 /* ========================================================================
  * Interrupt Delivery
  *
@@ -142,10 +168,14 @@ int rv_clint_check_interrupts(rv_clint_state_t *clint, rv_cpu_state_t *hart) {
     if (hart_id < 2 && clint->msip[hart_id])
         mip |= MIP_MSIP;
 
-    /* External interrupt: any enabled external IRQ pending for this hart */
+    /* External interrupt: Xh3irq mip.meip asserts only for an enabled+
+     * pending IRQ at or above meicontext.preempt. After meinext.update
+     * raises preempt past the sampled IRQ, that still-pending level IRQ
+     * must not re-trap inside its own dispatch loop. */
     if (hart_id < 2) {
-        uint64_t active = clint->ext_pending & clint->ext_enable[hart_id];
-        if (active)
+        uint32_t cand_irq, cand_prio;
+        if (rv_eirq_candidate(clint, hart, hart->eirq_preempt,
+                              &cand_irq, &cand_prio))
             mip |= MIP_MEIP;
     }
 

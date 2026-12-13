@@ -23,6 +23,7 @@
 #include "corepool.h"
 #include "devtools.h"
 #include "rp2350_rv/rp2350_periph.h"
+#include "qspidev.h"
 #include "rp2350_rv/rp2350_memmap.h"
 
 /* ========================================================================
@@ -170,7 +171,7 @@ static inline uint16_t cpu_fetch16_fast(uint32_t pc) {
         return val;
     }
 
-    if (pc >= FLASH_BASE && pc + 1 < FLASH_BASE + FLASH_SIZE) {
+    if (pc >= FLASH_BASE && pc + 1 < FLASH_BASE + qdev_flash_window_size()) {
         uint16_t val;
         memcpy(&val, &cpu.flash[pc - FLASH_BASE], 2);
         return val;
@@ -490,7 +491,7 @@ static inline void jit_commit_nzcv(uint32_t f) {
 /* Fetch one candidate loop insn: must be 16-bit and in ROM/flash. */
 static int jit_fetch_loop_insn(uint32_t pc, uint16_t *out) {
     if (!((pc < ROM_SIZE) ||
-          (pc >= FLASH_BASE && pc < FLASH_BASE + FLASH_SIZE)))
+          (pc >= FLASH_BASE && pc < FLASH_BASE + qdev_flash_window_size())))
         return 0;
     uint16_t w = cpu_fetch16_fast(pc);
     if ((w >> 11) >= 0x1D) return 0; /* 32-bit insn: bail */
@@ -768,7 +769,7 @@ static int jit_cond_true(uint32_t cond, uint32_t flags) {
  * Returns the block, or NULL if compilation not possible. */
 static jit_block_t *jit_compile(uint32_t pc) {
     /* Only compile flash and ROM code (immutable) */
-    if (!(pc >= FLASH_BASE && pc < FLASH_BASE + FLASH_SIZE) &&
+    if (!(pc >= FLASH_BASE && pc < FLASH_BASE + qdev_flash_window_size()) &&
         !(pc < ROM_SIZE)) {
         return NULL;
     }
@@ -784,7 +785,7 @@ static jit_block_t *jit_compile(uint32_t pc) {
     for (int i = 0; i < JIT_BLOCK_MAX_INSN; i++) {
         /* Bounds check: PC must be in flash or ROM range */
         if (!(cur_pc < ROM_SIZE ||
-              (cur_pc >= FLASH_BASE && cur_pc < FLASH_BASE + FLASH_SIZE)))
+              (cur_pc >= FLASH_BASE && cur_pc < FLASH_BASE + qdev_flash_window_size())))
             break;
 
         uint16_t instr = cpu_fetch16_fast(cur_pc);
@@ -1357,7 +1358,7 @@ void jit_invalidate_addr(uint32_t addr) {
      * (blocks exist only at flash/ROM PCs) — gating the 16K-entry
      * scan to those windows avoids a full-cache sweep per MMIO
      * store (measured ~100x slowdown on the W6300 guest in WASM). */
-    if (!((addr >= FLASH_BASE && addr < FLASH_BASE + FLASH_SIZE) ||
+    if (!((addr >= FLASH_BASE && addr < FLASH_BASE + qdev_flash_window_size()) ||
           addr < ROM_SIZE))
         return;
     /* Rare: flash/ROM write (e.g. ROM flash_range_program) */
@@ -1373,8 +1374,8 @@ void jit_invalidate_addr(uint32_t addr) {
 void jit_invalidate_range(uint32_t addr, uint32_t size) {
     if (!jit_enabled) return;
     if (addr >= RAM_BASE && addr < RAM_TOP) return;
-    if (!((addr >= FLASH_BASE && addr < FLASH_BASE + FLASH_SIZE) ||
-          (addr + size >= FLASH_BASE && addr < FLASH_BASE + FLASH_SIZE) ||
+    if (!((addr >= FLASH_BASE && addr < FLASH_BASE + qdev_flash_window_size()) ||
+          (addr + size >= FLASH_BASE && addr < FLASH_BASE + qdev_flash_window_size()) ||
           addr < ROM_SIZE))
         return;
     for (int i = 0; i < JIT_CACHE_BLOCKS; i++) {
@@ -1702,6 +1703,7 @@ void cpu_init(void) {
     cpu.current_irq = 0xFFFFFFFF;
     cpu.primask = 0;
     cpu.control = 0;
+    cpu.is_nonsecure = 0; /* TrustZone: reset enters Secure state */
     cpu.it_base = 0;
     cpu.it_mask = 0;
     cpu.it_pos = 0;
@@ -1715,6 +1717,18 @@ void cpu_init(void) {
     cpu.dcp_ef = 0;
     cpu.dcp_from_int = 0;
     cpu.dcp_rmode = 0;
+    cpu.dcp_ns_x = 0;
+    cpu.dcp_ns_y = 0;
+    cpu.dcp_ns_ef = 0;
+    cpu.dcp_ns_from_int = 0;
+    cpu.dcp_ns_rmode = 0;
+    cpu.dcp_ns_wxms_lo = 0;
+    cpu.dcp_ns_wxms_seen = 0;
+    cpu.dcp_ns_pending_valid = 0;
+    cpu.dcp_ns_pending = 0;
+    /* Emulator boots at the guest vector table, i.e. after the real
+     * bootrom has seeded both RCP salts (SS3.6.3.1). */
+    rcp_bootrom_init();
     cpu.vtor = 0x10000100;
 
     /* Initialize memory bus to use cpu.ram */
@@ -1764,6 +1778,7 @@ void cpu_reset_from_flash(void) {
     cpu.r[15] = reset_vector & ~1u;
     cpu.r[14] = 0xFFFFFFFF;
     cpu.xpsr = 0x01000000;
+    cpu.is_nonsecure = 0; /* reset always enters Secure state */
 
     fprintf(stderr, "[Boot] Reset complete:\n");
     fprintf(stderr, "[Boot] VTOR = 0x%08X\n", cpu.vtor);
@@ -1786,7 +1801,7 @@ int cpu_is_halted(void) {
     }
 
     /* Execute from flash */
-    if (pc >= FLASH_BASE && pc < FLASH_BASE + FLASH_SIZE) {
+    if (pc >= FLASH_BASE && pc < FLASH_BASE + qdev_flash_window_size()) {
         return 0;
     }
 
@@ -1885,8 +1900,21 @@ static uint32_t exc_callee_vec[2][MAX_EXCEPTION_DEPTH];
 
 void cpu_exception_entry(uint32_t vector_num) {
     int ac = get_active_core();
+    uint32_t etm_ret_pc = cpu.r[15]; /* ETM: preferred exception return PC */
     uint32_t *exception_stack = cores[ac].exception_stack;
     int *p_exception_depth = &cores[ac].exception_depth;
+    /* TrustZone: save the interrupted world (restored by
+     * cpu_exception_return from tz_exc_ns[slot]). A SecureFault /
+     * escalated fault taken from Non-secure state enters its handler
+     * in the Secure world (tz_force_secure_entry, set by
+     * tz_raise_secure_fault); all other entries keep the interrupted
+     * world. The vector fetch + stacking below run with the gates
+     * bypassed in Secure state so they cannot themselves fault. */
+    uint32_t tz_saved_ns = cpu.is_nonsecure;
+    uint32_t tz_target_ns = tz_force_secure_entry ? 0 : tz_saved_ns;
+    tz_force_secure_entry = 0;
+    cpu.is_nonsecure = 0;
+    tz_bypass_depth++;
     uint32_t vector_offset = vector_num * 4;
     uint32_t handler_addr = mem_read32(cpu.vtor + vector_offset);
 
@@ -1928,6 +1956,8 @@ void cpu_exception_entry(uint32_t vector_num) {
             fclose(f);
           } }
         cpu.r[15] = 0xFFFFFFFF;
+        tz_bypass_depth--;
+        cpu.is_nonsecure = tz_target_ns;
         return;
     }
 
@@ -1940,6 +1970,7 @@ void cpu_exception_entry(uint32_t vector_num) {
     /* Push previous exception onto nesting stack */
     if (*p_exception_depth < MAX_EXCEPTION_DEPTH) {
         exception_stack[*p_exception_depth] = cpu.current_irq;
+        cores[ac].tz_exc_ns[*p_exception_depth] = (uint8_t)tz_saved_ns;
         cores[ac].it_stack[*p_exception_depth] =
             (uint32_t)cpu.it_base | ((uint32_t)cpu.it_mask << 4) |
             ((uint32_t)cpu.it_pos << 8) | ((uint32_t)cpu.it_len << 12);
@@ -2037,6 +2068,10 @@ void cpu_exception_entry(uint32_t vector_num) {
     cpu.r[15] = handler_addr & ~1u;
     cpu.r[14] = 0xFFFFFFF9;
 
+    /* Entry sequence done: apply the handler's world (see head note). */
+    tz_bypass_depth--;
+    cpu.is_nonsecure = tz_target_ns;
+
     /* IRQ latency profiling: record handler entry time */
     if (__builtin_expect(irq_latency_enabled, 0) && vector_num >= 16) {
         irq_latency_enter(vector_num - 16);
@@ -2057,6 +2092,11 @@ void cpu_exception_entry(uint32_t vector_num) {
             exc_callee_vec[ac][slot] = vector_num;
         }
     }
+
+    /* ETM: exception entry packet (vector_num is final after any
+     * late-arriving switch; handler is cpu.r[15]). */
+    if (__builtin_expect(etm_trace_active, 0))
+        etm_observe_exception_entry(ac, vector_num, etm_ret_pc, cpu.r[15]);
 }
 
 void cpu_exception_return(uint32_t lr_value) {
@@ -2064,6 +2104,14 @@ void cpu_exception_return(uint32_t lr_value) {
     uint32_t *exception_stack = cores[ac].exception_stack;
     int *p_exception_depth = &cores[ac].exception_depth;
     uint32_t return_mode = lr_value & 0x0F;
+
+    /* TrustZone: unstacking below must not fault (the frame may sit in
+     * memory attributed to the other world); run it bypassed/Secure,
+     * then restore the world saved at exception entry (tz_exc_ns).
+     * Tail-chaining keeps the current handler world (saved_ns). */
+    uint32_t tz_handler_ns = cpu.is_nonsecure;
+    tz_bypass_depth++;
+    cpu.is_nonsecure = 0;
 
     if (cpu.debug_enabled) {
         printf("[CPU] >>> EXCEPTION RETURN START: LR=0x%08X mode=0x%X SP=0x%08X\n",
@@ -2134,6 +2182,14 @@ void cpu_exception_return(uint32_t lr_value) {
                 if (cpu.debug_enabled)
                     printf("[CPU] TAIL-CHAIN: vec %u → vec %u (skip unstack/restack)\n",
                            cur_vec, tail_vector);
+                /* ETM: tail-chained entry (no exception-return element);
+                 * stacked PC at SP+24 is the preferred return address. */
+                if (__builtin_expect(etm_trace_active, 0))
+                    etm_observe_exception_entry(ac, tail_vector,
+                                                mem_read32(cpu.r[13] + 24),
+                                                cpu.r[15]);
+                tz_bypass_depth--;
+                cpu.is_nonsecure = tz_handler_ns;
                 return;
             }
         }
@@ -2212,8 +2268,11 @@ void cpu_exception_return(uint32_t lr_value) {
                 cpu.it_mask = (it >> 4) & 0xF;
                 cpu.it_pos = (it >> 8) & 0xF;
                 cpu.it_len = (it >> 12) & 0xF;
+                /* Restore the world the interrupted context ran in. */
+                cpu.is_nonsecure = cores[ac].tz_exc_ns[*p_exception_depth];
             } else {
                 cpu.current_irq = 0xFFFFFFFF;
+                cpu.is_nonsecure = 0;
             }
 
             if (cpu.debug_enabled) {
@@ -2228,11 +2287,17 @@ void cpu_exception_return(uint32_t lr_value) {
         if (cpu.debug_enabled) {
             printf("[CPU] <<< EXCEPTION RETURN COMPLETE\n");
         }
+        /* ETM: exception return packet + resumed PC (cpu.r[15]). */
+        if (__builtin_expect(etm_trace_active, 0))
+            etm_observe_exception_return(ac, cpu.r[15]);
+        tz_bypass_depth--;
 
     } else {
         if (cpu.debug_enabled)
             printf("[CPU] ERROR: Unsupported EXC_RETURN mode 0x%X (expected 0x9 or 0x1)\n",
                    return_mode);
+        tz_bypass_depth--;
+        cpu.is_nonsecure = tz_handler_ns;
     }
 }
 
@@ -2279,6 +2344,8 @@ static void __attribute__((hot)) timing_tick(uint32_t cycles) {
     }
     /* SysTick counts in CPU cycles, not microseconds (per-core on real RP2040) */
     systick_tick(cycles);
+    /* SIO divider compute window counts executing-core cycles. */
+    sio_advance_cycles(owner_core, cycles);
 }
 
 /* ========================================================================
@@ -2289,6 +2356,31 @@ __attribute__((hot)) void cpu_step(void) {
     uint32_t pc = cpu.r[15];
     int in_it_block = 0;
 
+    /* Bootrom dead-quiet hang (CORE1_BOOTROM_DEAD_PC): a returned core1
+     * entry lands here via its launch LR. Silicon executes
+     * `cpsid i; 1: wfi; b 1b` (RP2350 varm_dead_quiet): mask IRQs and
+     * park in WFI, keeping PC here so any wake re-parks. The modelled
+     * ROM hole holds zeros, so this must intercept before fetch (a plain
+     * ROM fetch would NOP-slide out of the hole). Relaunch via the SIO
+     * FIFO handshake resets LR/SP/PC and clears is_wfi. */
+    if (__builtin_expect(pc == CORE1_BOOTROM_DEAD_PC, 0)) {
+        int ac = get_active_core();
+        if (ac < NUM_CORES) {
+            cores[ac].is_wfi = 1;
+        }
+        cpu.primask = 1; /* cpsid i in varm_dead_quiet */
+        timing_tick(1);
+        return;
+    }
+
+    /* ETM stall-on-FIFO-full (TRCSTALLCTLR.ISTALL): do not retire the
+     * next instruction while the trace FIFO is at/over the stall
+     * level. PC and timers do not advance; execution resumes once
+     * the FIFO is drained below the level (host or another master). */
+    if (__builtin_expect(etm_trace_active, 0) &&
+        etm_should_stall(get_active_core()))
+        return;
+
     /* Fast path: most PCs are in flash (0x10000000-0x101FFFFF) */
     if (__builtin_expect(pc - FLASH_BASE < FLASH_SIZE, 1)) {
         goto pc_valid;
@@ -2296,8 +2388,16 @@ __attribute__((hot)) void cpu_step(void) {
 
     /* Secondary paths: ROM, RAM, or invalid */
     if (pc < ROM_SIZE) {
-        /* ROM function interception (float/double/flash) */
+        /* ROM function interception (float/double/flash). Traced like
+         * any other retirement when ETM is on: the intercept returns
+         * via LR, so the observer sees the taken discontinuity. */
+        uint16_t etm_iw = 0;
+        if (__builtin_expect(etm_trace_active, 0))
+            etm_iw = cpu_fetch16_fast(pc);
         if (rom_intercept(pc)) {
+            if (__builtin_expect(etm_trace_active, 0))
+                etm_observe_retire(get_active_core(), pc, cpu.r[15], 4,
+                                   etm_iw, 0, 0, 0);
             timing_tick(4);
             return;
         }
@@ -2305,7 +2405,13 @@ __attribute__((hot)) void cpu_step(void) {
     }
     /* RP2350 ROM alias at 0x08000000 (Cortex-M33 system address space) */
     if (membus_rp2350_mode && pc >= 0x08000000 && pc < 0x08000000 + ROM_SIZE) {
+        uint16_t etm_iw = 0;
+        if (__builtin_expect(etm_trace_active, 0))
+            etm_iw = cpu_fetch16_fast(pc);
         if (rom_intercept(pc - 0x08000000)) {
+            if (__builtin_expect(etm_trace_active, 0))
+                etm_observe_retire(get_active_core(), pc, cpu.r[15], 4,
+                                   etm_iw, 0, 0, 0);
             timing_tick(4);
             return;
         }
@@ -2332,6 +2438,17 @@ __attribute__((hot)) void cpu_step(void) {
     }
 
 pc_valid:
+    /* RCP fault NMI (RP2350): asserted on both cores by an RCP fault
+     * (SS3.6.3.4); taken here for the core that did not raise it
+     * (the faulting core also lands here on its next step, which
+     * models abandoning the stalled coprocessor access). NMI ignores
+     * PRIMASK/FAULTMASK. Flag is only ever set by the RCP model. */
+    if (__builtin_expect(rcp_nmi_pending[get_active_core()], 0)) {
+        rcp_nmi_pending[get_active_core()] = 0;
+        cpu_exception_entry(EXC_NMI);
+        timing_tick(1);
+        return;
+    }
     /* Check for pending interrupts (only if PRIMASK allows) */
     /* FAULTMASK blocks everything except NMI; PRIMASK blocks configurable exceptions */
     if (!cpu.primask && !cpu.faultmask) {
@@ -2391,6 +2508,24 @@ pc_valid:
         }
     }
 
+    /* TrustZone instruction-fetch attribution (M33, RP2350 mode):
+     * Non-secure fetch from a Secure region faults; Non-secure fetch
+     * from an NSC region faults except the SG veneer pair. Checked
+     * before IT predication/JIT/icache so no cached path can bypass
+     * it. Secure execution is never gated (byte-identical default).
+     * The SG peek uses the raw fetch helper (internal, ungated). */
+    if (__builtin_expect(membus_rp2350_mode && tz_core_is_nonsecure(), 0)) {
+        uint32_t sf_bits = 0;
+        uint16_t i0 = cpu_fetch16_fast(pc);
+        uint16_t i1 = (i0 == 0xE97Fu) ? cpu_fetch16_fast(pc + 2) : 0;
+        if (tz_fetch_blocked_bits(pc, i0, i1, &sf_bits)) {
+            tz_raise_secure_fault(pc, sf_bits);
+            tz_fault_redirect = 0; /* entry already set PC; nothing to restore */
+            timing_tick(1);
+            return;
+        }
+    }
+
     /* IT-block predication. MUST run AFTER the pending-interrupt check:
      * it_check_skip consumes one IT slot, and an exception taken after the
      * slot was consumed but before the follower executed would save the
@@ -2401,9 +2536,17 @@ pc_valid:
      * Capture block membership BEFORE it_check_skip consumes a slot: the
      * last follower clears it_len but still executes predicated. */
     in_it_block = (cpu.it_len != 0);
+    /* ETM: snapshot the exception-event sequence so a mid-instruction
+     * exception entry/return (already packetised by its observer)
+     * suppresses a duplicate branch observation at retire below.
+     * Zero-cost when ETM is disabled: one predictable branch. */
+    uint32_t etm_exc0 = 0;
+    if (__builtin_expect(etm_trace_active, 0)) etm_exc0 = etm_exc_seq;
     if (__builtin_expect(in_it_block, 0) && it_check_skip(pc)) {
         uint16_t iw = cpu_fetch16_fast(pc);
         cpu.r[15] = pc + (((iw >> 11) >= 0x1D) ? 4 : 2);
+        if (__builtin_expect(etm_trace_active, 0))
+            etm_observe_retire(get_active_core(), pc, cpu.r[15], 1, iw, 0, 0, 1);
         timing_tick(1);
         return;
     }
@@ -2414,8 +2557,11 @@ pc_valid:
      * 16-bit Thumb-1 straight-line blocks, but M33 code is Thumb-2-heavy
      * (32-bit encodings, IT-block predication the JIT fast path does not
      * honor, ROM-alias intercepts at 0x08000000) — with the JIT on, the
-     * RP2350 bootROM derails and the guest produces no output at all. */
-    if (jit_enabled && !cpu.debug_enabled && !membus_rp2350_mode) {
+     * RP2350 bootROM derails and the guest produces no output at all.
+     * Also bypassed while ETM tracing is active: JIT blocks retire
+     * many instructions per cpu_step and would bypass per-instruction
+     * trace observation. */
+    if (jit_enabled && !etm_trace_active && !cpu.debug_enabled && !membus_rp2350_mode) {
         uint32_t jit_idx = (pc >> 1) & JIT_CACHE_BMASK;
         jit_block_t *block = &jit_cache[jit_idx];
         if (block->start_pc == pc && block->length > 1) {
@@ -2423,7 +2569,7 @@ pc_valid:
             return;
         }
         /* Try to compile a new block for this PC */
-        if ((pc >= FLASH_BASE && pc < FLASH_BASE + FLASH_SIZE) ||
+        if ((pc >= FLASH_BASE && pc < FLASH_BASE + qdev_flash_window_size()) ||
             (pc < ROM_SIZE)) {
             block = jit_compile(pc);
             if (block) {
@@ -2460,6 +2606,8 @@ pc_valid:
     /* NOP: all-zero halfword */
     if (instr == 0x0000) {
         cpu.r[15] = pc + 2;
+        if (__builtin_expect(etm_trace_active, 0))
+            etm_observe_retire(get_active_core(), pc, cpu.r[15], 1, instr, 0, 0, 0);
         timing_tick(1);
         return;
     }
@@ -2469,6 +2617,7 @@ pc_valid:
     if (top5 >= 0x1D) {  /* 0xE800+ is a 32-bit instruction */
         uint16_t instr2 = cpu_fetch16_fast(pc + 2);
         pc_updated = 0;
+        rcp_delay_cycles = 0; /* sampled by t32_rcp for delayed forms */
         if (!thumb32_step(pc, instr, instr2)) {
             /* Unhandled 32-bit instruction -> HardFault */
             if (cpu.debug_enabled)
@@ -2476,8 +2625,21 @@ pc_valid:
                        instr, instr2, pc);
             cpu_exception_entry(EXC_HARDFAULT);
         }
+        /* A TZ fault raised mid-instruction (membus gate) has already
+         * entered its handler; don't let the handler's PC be
+         * clobbered by this instruction's completion. */
+        if (__builtin_expect(tz_fault_redirect, 0)) {
+            tz_fault_redirect = 0;
+            cpu.r[15] = tz_fault_handler_pc;
+        }
         if (__builtin_expect(trace_enabled, 0))     trace_record(pc, instr, 0);
-        timing_tick(timing_instruction_cycles_32(instr, instr2));
+        {
+            uint32_t cyc32 = timing_instruction_cycles_32(instr, instr2) + rcp_delay_cycles;
+            if (__builtin_expect(etm_trace_active, 0) && etm_exc_seq == etm_exc0)
+                etm_observe_retire(get_active_core(), pc, cpu.r[15], cyc32,
+                                   instr, 1, instr2, 0);
+            timing_tick(cyc32);
+        }
         return;
     }
 
@@ -2510,6 +2672,14 @@ pc_valid:
         cpu.xpsr = (cpu.xpsr & ~0xF0000000u) | saved_nzcv;
     cpu.it_suppress = 0;
 
+    /* TZ fault entered mid-instruction (membus gate): PC is already
+     * the handler; suppress the normal pc+2 advance below. */
+    if (__builtin_expect(tz_fault_redirect, 0)) {
+        tz_fault_redirect = 0;
+        cpu.r[15] = tz_fault_handler_pc;
+        pc_updated = 1;
+    }
+
     if (!pc_updated) {
         cpu.r[15] = pc + 2;
     }
@@ -2518,6 +2688,10 @@ pc_valid:
     int branch_taken = (cpu.r[15] != pc + 2);
     uint32_t cycles = timing_instruction_cycles(instr, branch_taken);
     timing_tick(cycles);
+
+    /* ETM observation (single predictable branch when disabled) */
+    if (__builtin_expect(etm_trace_active, 0) && etm_exc_seq == etm_exc0)
+        etm_observe_retire(get_active_core(), pc, cpu.r[15], cycles, instr, 0, 0, 0);
 
     /* Developer tools: coverage, hotspots, trace, profile, heatmap (gated by global flags) */
     if (__builtin_expect(coverage_enabled, 0))  coverage_record(pc);
@@ -2651,8 +2825,11 @@ void dual_core_init(void) {
     memset(spinlocks, 0, sizeof(spinlocks));
     memset(shared_ram, 0, sizeof(shared_ram));
 
-    /* Reset Core 1 bootrom launch state machine */
-    core1_bootrom.waiting_for_launch = 0;
+    /* Reset Core 1 bootrom launch state machine. Silicon power-on
+     * state: core 1 leaves PSM reset into the bootrom launch-wait
+     * loop, so firmware may multicore_launch_core1() directly
+     * without multicore_reset_core1() first (PocketPico does). */
+    core1_bootrom.waiting_for_launch = 1;
     core1_bootrom.launch_count = 0;
 
     /* Initialize dispatch table if needed */
@@ -2688,6 +2865,7 @@ int cpu_bind_core_context(int core_id, cpu_bind_context_t *ctx) {
     ctx->primask = cpu.primask;
     ctx->faultmask = cpu.faultmask;
     ctx->control = cpu.control;
+    ctx->is_nonsecure = cpu.is_nonsecure;
     ctx->it_base = cpu.it_base;
     ctx->it_mask = cpu.it_mask;
     ctx->it_pos = cpu.it_pos;
@@ -2698,6 +2876,12 @@ int cpu_bind_core_context(int core_id, cpu_bind_context_t *ctx) {
     ctx->mve_vpr = cpu.mve_vpr;
     ctx->dcp_x = cpu.dcp_x; ctx->dcp_y = cpu.dcp_y; ctx->dcp_ef = cpu.dcp_ef;
     ctx->dcp_from_int = cpu.dcp_from_int; ctx->dcp_rmode = cpu.dcp_rmode;
+    ctx->dcp_wxms_lo = cpu.dcp_wxms_lo; ctx->dcp_wxms_seen = cpu.dcp_wxms_seen;
+    ctx->dcp_pending_valid = cpu.dcp_pending_valid; ctx->dcp_pending = cpu.dcp_pending;
+    ctx->dcp_ns_x = cpu.dcp_ns_x; ctx->dcp_ns_y = cpu.dcp_ns_y; ctx->dcp_ns_ef = cpu.dcp_ns_ef;
+    ctx->dcp_ns_from_int = cpu.dcp_ns_from_int; ctx->dcp_ns_rmode = cpu.dcp_ns_rmode;
+    ctx->dcp_ns_wxms_lo = cpu.dcp_ns_wxms_lo; ctx->dcp_ns_wxms_seen = cpu.dcp_ns_wxms_seen;
+    ctx->dcp_ns_pending_valid = cpu.dcp_ns_pending_valid; ctx->dcp_ns_pending = cpu.dcp_ns_pending;
 
     memcpy(cpu.r, cores[core_id].r, sizeof(cpu.r));
     cpu.xpsr          = cores[core_id].xpsr;
@@ -2709,10 +2893,36 @@ int cpu_bind_core_context(int core_id, cpu_bind_context_t *ctx) {
     cpu.primask       = cores[core_id].primask;
     cpu.faultmask     = cores[core_id].faultmask;
     cpu.control       = cores[core_id].control;
+    cpu.is_nonsecure  = cores[core_id].is_nonsecure;
     cpu.it_base       = cores[core_id].it_base;
     cpu.it_mask       = cores[core_id].it_mask;
     cpu.it_pos        = cores[core_id].it_pos;
     cpu.it_len        = cores[core_id].it_len;
+    /* Extended coprocessor state is per-core too: load this core's
+     * VFP/MVE/DCP state (stored by unbind). Without this the bound
+     * core inherits the global cpu's stale extended state and every
+     * write it makes is discarded at unbind (ctx restore below),
+     * which breaks multi-instruction DCP canned sequences when the
+     * quantum is one instruction (cooperative dual_core_step). */
+    memcpy(cpu.vfp_s, cores[core_id].vfp_s, sizeof(cpu.vfp_s));
+    cpu.vfp_fpscr = cores[core_id].vfp_fpscr;
+    cpu.mve_vpr = cores[core_id].mve_vpr;
+    cpu.dcp_x = cores[core_id].dcp_x; cpu.dcp_y = cores[core_id].dcp_y;
+    cpu.dcp_ef = cores[core_id].dcp_ef;
+    cpu.dcp_from_int = cores[core_id].dcp_from_int;
+    cpu.dcp_rmode = cores[core_id].dcp_rmode;
+    cpu.dcp_wxms_lo = cores[core_id].dcp_wxms_lo;
+    cpu.dcp_wxms_seen = cores[core_id].dcp_wxms_seen;
+    cpu.dcp_pending_valid = cores[core_id].dcp_pending_valid;
+    cpu.dcp_pending = cores[core_id].dcp_pending;
+    cpu.dcp_ns_x = cores[core_id].dcp_ns_x; cpu.dcp_ns_y = cores[core_id].dcp_ns_y;
+    cpu.dcp_ns_ef = cores[core_id].dcp_ns_ef;
+    cpu.dcp_ns_from_int = cores[core_id].dcp_ns_from_int;
+    cpu.dcp_ns_rmode = cores[core_id].dcp_ns_rmode;
+    cpu.dcp_ns_wxms_lo = cores[core_id].dcp_ns_wxms_lo;
+    cpu.dcp_ns_wxms_seen = cores[core_id].dcp_ns_wxms_seen;
+    cpu.dcp_ns_pending_valid = cores[core_id].dcp_ns_pending_valid;
+    cpu.dcp_ns_pending = cores[core_id].dcp_ns_pending;
 
     /* Use RP2350 SRAM if in RP2350 mode, otherwise RP2040 SRAM */
     if (membus_rp2350_mode && rp2350_sram_ptr) {
@@ -2739,11 +2949,33 @@ void cpu_unbind_core_context(int core_id, const cpu_bind_context_t *ctx) {
     cores[core_id].primask       = cpu.primask;
     cores[core_id].faultmask     = cpu.faultmask;
     cores[core_id].control       = cpu.control;
+    cores[core_id].is_nonsecure  = cpu.is_nonsecure;
     cores[core_id].it_base       = cpu.it_base;
     cores[core_id].it_mask       = cpu.it_mask;
     cores[core_id].it_pos        = cpu.it_pos;
     cores[core_id].it_len        = cpu.it_len;
     cores[core_id].is_halted     = (cpu.r[15] == 0xFFFFFFFF);
+    /* Store this core's extended state back before restoring the
+     * global cpu's saved state from ctx (see bind). */
+    memcpy(cores[core_id].vfp_s, cpu.vfp_s, sizeof(cpu.vfp_s));
+    cores[core_id].vfp_fpscr = cpu.vfp_fpscr;
+    cores[core_id].mve_vpr = cpu.mve_vpr;
+    cores[core_id].dcp_x = cpu.dcp_x; cores[core_id].dcp_y = cpu.dcp_y;
+    cores[core_id].dcp_ef = cpu.dcp_ef;
+    cores[core_id].dcp_from_int = cpu.dcp_from_int;
+    cores[core_id].dcp_rmode = cpu.dcp_rmode;
+    cores[core_id].dcp_wxms_lo = cpu.dcp_wxms_lo;
+    cores[core_id].dcp_wxms_seen = cpu.dcp_wxms_seen;
+    cores[core_id].dcp_pending_valid = cpu.dcp_pending_valid;
+    cores[core_id].dcp_pending = cpu.dcp_pending;
+    cores[core_id].dcp_ns_x = cpu.dcp_ns_x; cores[core_id].dcp_ns_y = cpu.dcp_ns_y;
+    cores[core_id].dcp_ns_ef = cpu.dcp_ns_ef;
+    cores[core_id].dcp_ns_from_int = cpu.dcp_ns_from_int;
+    cores[core_id].dcp_ns_rmode = cpu.dcp_ns_rmode;
+    cores[core_id].dcp_ns_wxms_lo = cpu.dcp_ns_wxms_lo;
+    cores[core_id].dcp_ns_wxms_seen = cpu.dcp_ns_wxms_seen;
+    cores[core_id].dcp_ns_pending_valid = cpu.dcp_ns_pending_valid;
+    cores[core_id].dcp_ns_pending = cpu.dcp_ns_pending;
 
     memcpy(cpu.r, ctx->r, sizeof(cpu.r));
     cpu.xpsr = ctx->xpsr;
@@ -2755,6 +2987,7 @@ void cpu_unbind_core_context(int core_id, const cpu_bind_context_t *ctx) {
     cpu.primask = ctx->primask;
     cpu.faultmask = ctx->faultmask;
     cpu.control = ctx->control;
+    cpu.is_nonsecure = ctx->is_nonsecure;
     cpu.it_base = ctx->it_base;
     cpu.it_mask = ctx->it_mask;
     cpu.it_pos = ctx->it_pos;
@@ -2764,6 +2997,12 @@ void cpu_unbind_core_context(int core_id, const cpu_bind_context_t *ctx) {
     cpu.mve_vpr = ctx->mve_vpr;
     cpu.dcp_x = ctx->dcp_x; cpu.dcp_y = ctx->dcp_y; cpu.dcp_ef = ctx->dcp_ef;
     cpu.dcp_from_int = ctx->dcp_from_int; cpu.dcp_rmode = ctx->dcp_rmode;
+    cpu.dcp_wxms_lo = ctx->dcp_wxms_lo; cpu.dcp_wxms_seen = ctx->dcp_wxms_seen;
+    cpu.dcp_pending_valid = ctx->dcp_pending_valid; cpu.dcp_pending = ctx->dcp_pending;
+    cpu.dcp_ns_x = ctx->dcp_ns_x; cpu.dcp_ns_y = ctx->dcp_ns_y; cpu.dcp_ns_ef = ctx->dcp_ns_ef;
+    cpu.dcp_ns_from_int = ctx->dcp_ns_from_int; cpu.dcp_ns_rmode = ctx->dcp_ns_rmode;
+    cpu.dcp_ns_wxms_lo = ctx->dcp_ns_wxms_lo; cpu.dcp_ns_wxms_seen = ctx->dcp_ns_wxms_seen;
+    cpu.dcp_ns_pending_valid = ctx->dcp_ns_pending_valid; cpu.dcp_ns_pending = ctx->dcp_ns_pending;
 
     if (membus_rp2350_mode && rp2350_sram_ptr) {
         mem_set_ram_ptr(rp2350_sram_ptr, 0x20000000, 520 * 1024);
@@ -2791,12 +3030,19 @@ void cpu_step_core(int core_id) {
     uint32_t saved_primask = cpu.primask;
     uint32_t saved_faultmask = cpu.faultmask;
     uint32_t saved_control = cpu.control;
+    uint32_t saved_ns = cpu.is_nonsecure;
     uint32_t saved_vfp_s[32];
     memcpy(saved_vfp_s, cpu.vfp_s, sizeof(saved_vfp_s));
     uint32_t saved_fpscr = cpu.vfp_fpscr;
     uint32_t saved_vpr = cpu.mve_vpr;
     uint64_t saved_dx = cpu.dcp_x, saved_dy = cpu.dcp_y, saved_def = cpu.dcp_ef;
     uint8_t saved_dfi = cpu.dcp_from_int, saved_drm = cpu.dcp_rmode;
+    uint64_t saved_dwl = cpu.dcp_wxms_lo, saved_dpd = cpu.dcp_pending;
+    uint8_t saved_dws = cpu.dcp_wxms_seen, saved_dpv = cpu.dcp_pending_valid;
+    uint64_t saved_ndx = cpu.dcp_ns_x, saved_ndy = cpu.dcp_ns_y, saved_ndef = cpu.dcp_ns_ef;
+    uint8_t saved_ndfi = cpu.dcp_ns_from_int, saved_ndrm = cpu.dcp_ns_rmode;
+    uint64_t saved_ndwl = cpu.dcp_ns_wxms_lo, saved_ndpd = cpu.dcp_ns_pending;
+    uint8_t saved_ndws = cpu.dcp_ns_wxms_seen, saved_ndpv = cpu.dcp_ns_pending_valid;
     uint32_t saved_it = (uint32_t)cpu.it_base | ((uint32_t)cpu.it_mask << 4) |
                         ((uint32_t)cpu.it_pos << 8) | ((uint32_t)cpu.it_len << 12);
 
@@ -2810,10 +3056,31 @@ void cpu_step_core(int core_id) {
     cpu.primask = cores[core_id].primask;
     cpu.faultmask = cores[core_id].faultmask;
     cpu.control = cores[core_id].control;
+    cpu.is_nonsecure = cores[core_id].is_nonsecure;
     cpu.it_base = cores[core_id].it_base;
     cpu.it_mask = cores[core_id].it_mask;
     cpu.it_pos = cores[core_id].it_pos;
     cpu.it_len = cores[core_id].it_len;
+    /* Load this core's extended state (see cpu_bind_core_context). */
+    memcpy(cpu.vfp_s, cores[core_id].vfp_s, sizeof(cpu.vfp_s));
+    cpu.vfp_fpscr = cores[core_id].vfp_fpscr;
+    cpu.mve_vpr = cores[core_id].mve_vpr;
+    cpu.dcp_x = cores[core_id].dcp_x; cpu.dcp_y = cores[core_id].dcp_y;
+    cpu.dcp_ef = cores[core_id].dcp_ef;
+    cpu.dcp_from_int = cores[core_id].dcp_from_int;
+    cpu.dcp_rmode = cores[core_id].dcp_rmode;
+    cpu.dcp_wxms_lo = cores[core_id].dcp_wxms_lo;
+    cpu.dcp_wxms_seen = cores[core_id].dcp_wxms_seen;
+    cpu.dcp_pending_valid = cores[core_id].dcp_pending_valid;
+    cpu.dcp_pending = cores[core_id].dcp_pending;
+    cpu.dcp_ns_x = cores[core_id].dcp_ns_x; cpu.dcp_ns_y = cores[core_id].dcp_ns_y;
+    cpu.dcp_ns_ef = cores[core_id].dcp_ns_ef;
+    cpu.dcp_ns_from_int = cores[core_id].dcp_ns_from_int;
+    cpu.dcp_ns_rmode = cores[core_id].dcp_ns_rmode;
+    cpu.dcp_ns_wxms_lo = cores[core_id].dcp_ns_wxms_lo;
+    cpu.dcp_ns_wxms_seen = cores[core_id].dcp_ns_wxms_seen;
+    cpu.dcp_ns_pending_valid = cores[core_id].dcp_ns_pending_valid;
+    cpu.dcp_ns_pending = cores[core_id].dcp_ns_pending;
 
     if (membus_rp2350_mode && rp2350_sram_ptr) {
         mem_set_ram_ptr(rp2350_sram_ptr, 0x20000000, 520 * 1024);
@@ -2832,10 +3099,31 @@ void cpu_step_core(int core_id) {
     cores[core_id].primask = cpu.primask;
     cores[core_id].faultmask = cpu.faultmask;
     cores[core_id].control = cpu.control;
+    cores[core_id].is_nonsecure = cpu.is_nonsecure;
     cores[core_id].it_base = cpu.it_base;
     cores[core_id].it_mask = cpu.it_mask;
     cores[core_id].it_pos = cpu.it_pos;
     cores[core_id].it_len = cpu.it_len;
+    /* Store this core's extended state back (see unbind). */
+    memcpy(cores[core_id].vfp_s, cpu.vfp_s, sizeof(cpu.vfp_s));
+    cores[core_id].vfp_fpscr = cpu.vfp_fpscr;
+    cores[core_id].mve_vpr = cpu.mve_vpr;
+    cores[core_id].dcp_x = cpu.dcp_x; cores[core_id].dcp_y = cpu.dcp_y;
+    cores[core_id].dcp_ef = cpu.dcp_ef;
+    cores[core_id].dcp_from_int = cpu.dcp_from_int;
+    cores[core_id].dcp_rmode = cpu.dcp_rmode;
+    cores[core_id].dcp_wxms_lo = cpu.dcp_wxms_lo;
+    cores[core_id].dcp_wxms_seen = cpu.dcp_wxms_seen;
+    cores[core_id].dcp_pending_valid = cpu.dcp_pending_valid;
+    cores[core_id].dcp_pending = cpu.dcp_pending;
+    cores[core_id].dcp_ns_x = cpu.dcp_ns_x; cores[core_id].dcp_ns_y = cpu.dcp_ns_y;
+    cores[core_id].dcp_ns_ef = cpu.dcp_ns_ef;
+    cores[core_id].dcp_ns_from_int = cpu.dcp_ns_from_int;
+    cores[core_id].dcp_ns_rmode = cpu.dcp_ns_rmode;
+    cores[core_id].dcp_ns_wxms_lo = cpu.dcp_ns_wxms_lo;
+    cores[core_id].dcp_ns_wxms_seen = cpu.dcp_ns_wxms_seen;
+    cores[core_id].dcp_ns_pending_valid = cpu.dcp_ns_pending_valid;
+    cores[core_id].dcp_ns_pending = cpu.dcp_ns_pending;
 
     if (cpu.r[15] == 0xFFFFFFFF) {
         cores[core_id].is_halted = 1;
@@ -2851,11 +3139,18 @@ void cpu_step_core(int core_id) {
     cpu.primask = saved_primask;
     cpu.faultmask = saved_faultmask;
     cpu.control = saved_control;
+    cpu.is_nonsecure = saved_ns;
     memcpy(cpu.vfp_s, saved_vfp_s, sizeof(cpu.vfp_s));
     cpu.vfp_fpscr = saved_fpscr;
     cpu.mve_vpr = saved_vpr;
     cpu.dcp_x = saved_dx; cpu.dcp_y = saved_dy; cpu.dcp_ef = saved_def;
     cpu.dcp_from_int = saved_dfi; cpu.dcp_rmode = saved_drm;
+    cpu.dcp_wxms_lo = saved_dwl; cpu.dcp_wxms_seen = saved_dws;
+    cpu.dcp_pending_valid = saved_dpv; cpu.dcp_pending = saved_dpd;
+    cpu.dcp_ns_x = saved_ndx; cpu.dcp_ns_y = saved_ndy; cpu.dcp_ns_ef = saved_ndef;
+    cpu.dcp_ns_from_int = saved_ndfi; cpu.dcp_ns_rmode = saved_ndrm;
+    cpu.dcp_ns_wxms_lo = saved_ndwl; cpu.dcp_ns_wxms_seen = saved_ndws;
+    cpu.dcp_ns_pending_valid = saved_ndpv; cpu.dcp_ns_pending = saved_ndpd;
     cpu.it_base = saved_it & 0xF;
     cpu.it_mask = (saved_it >> 4) & 0xF;
     cpu.it_pos = (saved_it >> 8) & 0xF;
@@ -2955,6 +3250,12 @@ void dual_core_step(void) {
             }
             if (!wake) continue;
             cores[c].is_wfi = 0;  /* Wake up */
+            /* WFI fast-forward elapsed time above is low-power time:
+             * the ETM cycle counter stops there, so route the wake
+             * through the observer (emits a U=1 cycle-count packet
+             * when CCI is on) instead of skipping it silently. */
+            if (ff_us > 0 && __builtin_expect(etm_trace_active, 0))
+                etm_observe_idle_wake(c);
         }
 
         /* Use bind/unbind to avoid double save/restore overhead of cpu_step_core */
@@ -3039,8 +3340,22 @@ void cpu_reset_core(int core_id) {
     c->it_pos = 0;
     c->it_len = 0;
     c->exception_depth = 0;
+    c->is_nonsecure = 0; /* reset enters Secure state */
+    memset(c->tz_exc_ns, 0, sizeof(c->tz_exc_ns));
     memset(c->exception_stack, 0, sizeof(c->exception_stack));
     memset(c->it_stack, 0, sizeof(c->it_stack));
+    /* Extended coprocessor state resets with the core (POR: zero). */
+    memset(c->vfp_s, 0, sizeof(c->vfp_s));
+    c->vfp_fpscr = 0;
+    c->mve_vpr = 0;
+    c->dcp_x = 0; c->dcp_y = 0; c->dcp_ef = 0;
+    c->dcp_from_int = 0; c->dcp_rmode = 0;
+    c->dcp_wxms_lo = 0; c->dcp_wxms_seen = 0;
+    c->dcp_pending_valid = 0; c->dcp_pending = 0;
+    c->dcp_ns_x = 0; c->dcp_ns_y = 0; c->dcp_ns_ef = 0;
+    c->dcp_ns_from_int = 0; c->dcp_ns_rmode = 0;
+    c->dcp_ns_wxms_lo = 0; c->dcp_ns_wxms_seen = 0;
+    c->dcp_ns_pending_valid = 0; c->dcp_ns_pending = 0;
 
     if (core_id == CORE0) {
         if (boot2_detected) {
@@ -3102,6 +3417,7 @@ void cpu_exception_entry_dual(int core_id, uint32_t vector_num) {
                core_id, vector_num, handler_addr);
     }
 
+    uint32_t etm_ret_pc = c->r[15];
     uint32_t sp = c->r[13];
 
     sp -= 4; mem_write32_dual(core_id, sp, c->xpsr);
@@ -3121,6 +3437,9 @@ void cpu_exception_entry_dual(int core_id, uint32_t vector_num) {
     c->it_mask = 0;
     c->it_pos = 0;
     c->it_len = 0;
+
+    if (__builtin_expect(etm_trace_active, 0))
+        etm_observe_exception_entry(core_id, vector_num, etm_ret_pc, c->r[15]);
 }
 
 void cpu_exception_return_dual(int core_id, uint32_t lr_value) {
@@ -3156,6 +3475,9 @@ void cpu_exception_return_dual(int core_id, uint32_t lr_value) {
     if (c->debug_enabled) {
         printf("[CORE%d] Exception return to PC=0x%08X\n", core_id, c->r[15]);
     }
+
+    if (__builtin_expect(etm_trace_active, 0))
+        etm_observe_exception_return(core_id, c->r[15]);
 }
 
 int any_core_running(void) {
@@ -3225,10 +3547,21 @@ int sio_core1_bootrom_handle_fifo_write(uint32_t val) {
         cores[CORE1].vtor = core1_bootrom.launch_words[3];
         cores[CORE1].r[13] = core1_bootrom.launch_words[4];
         cores[CORE1].r[15] = core1_bootrom.launch_words[5] & ~1u;
+        /* Bootrom launches with `blx entry`: LR = return address into the
+         * bootrom dead-quiet hang (see CORE1_BOOTROM_DEAD_PC). Leaving LR=0
+         * (memset above) made returning entries pop PC=0 and execute the
+         * modelled ROM at 0 as a NOP slide back into the trampoline with
+         * SP climbing +0x80/iteration until a heap/core0-stack word became
+         * PC and faulted (MicroPython _thread exit: PC=0x20009830
+         * LR=0x1000BB9D SP=0x20081AC0). A fresh launch also clears any
+         * WFI park left by the previous incarnation. */
+        cores[CORE1].r[14] = CORE1_BOOTROM_DEAD_PC | 1u;
+        cores[CORE1].is_wfi = 0;
         cores[CORE1].xpsr = 0x01000000;
         cores[CORE1].current_irq = 0xFFFFFFFF;
         cores[CORE1].primask = 0;
         cores[CORE1].control = 0;
+        cores[CORE1].is_nonsecure = 0;
         cores[CORE1].is_halted = 0;
         core1_bootrom.waiting_for_launch = 0;
         core1_bootrom.launch_count = 0;
@@ -3286,6 +3619,29 @@ void spinlock_release(uint32_t lock_num) {
  * Multicore FIFO Operations
  * ======================================================================== */
 
+/* Hardware depth: 8 words (RP2040) / 4 words (RP2350). The circular
+ * storage is FIFO_DEPTH entries; only the first sio_fifo_depth()
+ * slots are usable, which is what FIFO_ST.RDY/WOF observe. */
+int sio_fifo_depth(void) {
+    return membus_rp2350_mode ? SIO_FIFO_DEPTH_RP2350 : SIO_FIFO_DEPTH_RP2040;
+}
+
+/* Pend the RECEIVING core's FIFO IRQ (core-local line — datasheet: the
+ * SIO IRQ for each core is the OR of its FIFO_ST VLD/WOF/ROE). RP2040
+ * uses distinct numbers per core (15 = PROC0, 16 = PROC1); RP2350
+ * uses one core-local line (25 = SIO_IRQ_FIFO) on both cores. The old
+ * nvic_signal_rp2350_irq() call both pended both NVICs and, on RP2350,
+ * translated core1's FIFO IRQ to 26 (the doorbell line). */
+void sio_signal_fifo_irq(int core) {
+    if (core < 0 || core >= NUM_CORES) return;
+    uint32_t irq;
+    if (membus_rp2350_mode)
+        irq = RP2350_IRQ_SIO_IRQ_FIFO;
+    else
+        irq = (core == CORE0) ? IRQ_SIO_IRQ_PROC0 : IRQ_SIO_IRQ_PROC1;
+    nvic_signal_irq_core(core, irq);
+}
+
 int fifo_is_empty(int core_id) {
     if (core_id >= NUM_CORES) return 1;
     return fifo[core_id].count == 0;
@@ -3293,7 +3649,7 @@ int fifo_is_empty(int core_id) {
 
 int fifo_is_full(int core_id) {
     if (core_id >= NUM_CORES) return 1;
-    return fifo[core_id].count >= FIFO_DEPTH;
+    return fifo[core_id].count >= (uint32_t)sio_fifo_depth();
 }
 
 uint32_t fifo_pop(int core_id) {
@@ -3305,6 +3661,7 @@ uint32_t fifo_pop(int core_id) {
         return 0;
     }
 
+
     uint32_t val = fifo[core_id].messages[fifo[core_id].read_ptr];
     fifo[core_id].read_ptr = (fifo[core_id].read_ptr + 1) % FIFO_DEPTH;
     fifo[core_id].count--;
@@ -3315,7 +3672,7 @@ uint32_t fifo_pop(int core_id) {
 void fifo_push(int core_id, uint32_t val) {
     if (core_id >= NUM_CORES) return;
 
-    if (fifo[core_id].count >= FIFO_DEPTH) {
+    if (fifo_is_full(core_id)) {
         if (cpu.debug_enabled)
             printf("[FIFO] WARNING: Push on full FIFO for core %d, dropping\n", core_id);
         return;
@@ -3343,7 +3700,7 @@ int fifo_try_pop(int core_id, uint32_t *val) {
 int fifo_try_push(int core_id, uint32_t val) {
     if (core_id >= NUM_CORES) return 0;
 
-    if (fifo[core_id].count >= FIFO_DEPTH) {
+    if (fifo_is_full(core_id)) {
         return 0;
     }
 
@@ -3351,8 +3708,8 @@ int fifo_try_push(int core_id, uint32_t val) {
     fifo[core_id].write_ptr = (fifo[core_id].write_ptr + 1) % FIFO_DEPTH;
     fifo[core_id].count++;
 
-    /* Signal SIO IRQ for the receiving core */
-    nvic_signal_rp2350_irq(core_id == CORE0 ? IRQ_SIO_IRQ_PROC0 : IRQ_SIO_IRQ_PROC1);
+    /* Signal SIO IRQ for the receiving core (core-local line) */
+    sio_signal_fifo_irq(core_id);
 
     return 1;
 }

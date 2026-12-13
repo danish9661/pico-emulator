@@ -41,15 +41,16 @@
 #define CSR_MIMPID      0xF13
 #define CSR_MHARTID     0xF14
 
-/* Hazard3-specific CSRs for external interrupt routing */
-#define CSR_MEIE0       0xBE0  /* External IRQ enable bits [31:0] */
-#define CSR_MEIE1       0xBE1  /* External IRQ enable bits [51:32] */
-#define CSR_MEIP0       0xFE0  /* External IRQ pending bits [31:0] (read-only) */
-#define CSR_MEIP1       0xFE1  /* External IRQ pending bits [51:32] (read-only) */
-#define CSR_MLEI        0xFE2  /* Lowest enabled pending IRQ number (read-only) */
-#define CSR_MEIEA       0xBE2  /* External IRQ array enable access */
-#define CSR_MEIPA       0xFE4  /* External IRQ array pending access */
-#define CSR_MEIFA       0xBE4  /* External IRQ array force */
+/* Hazard3-specific CSRs for external interrupt routing (Xh3irq,
+ * SDK rvcsr.h): windowed 16-bit array accesses. WINDOW[31:16] is the
+ * window data; INDEX of the same instruction's source operand
+ * (wdata_raw) selects the window: [4:0] for MEIEA/MEIPA/MEIFA,
+ * [6:0] for MEIPRA; 0 when the instruction does not write. */
+#define CSR_MEIEA       0xBE0  /* External IRQ enable array */
+#define CSR_MEIPA       0xBE1  /* External IRQ pending array (RO) */
+#define CSR_MEIFA       0xBE2  /* External IRQ force array */
+#define CSR_MEIPRA      0xBE3  /* External IRQ priority array */
+#define CSR_MEINEXT     0xBE4  /* Next IRQ index <<2 (RO; MSB = none) */
 #define CSR_MEICONTEXT  0xBE5  /* EIC context (NOIRQ bit 15; reset 0x8000) */
 
 /* Hazard3 stack protection CSRs */
@@ -160,6 +161,35 @@ typedef struct {
 
     /* Instruction cache pointer (rv_icache_t*, optional) */
     void *icache;
+
+    /* Xh3irq window index for MEIEA/MEIPA/MEIFA/MEIPRA accesses:
+     * set from the write data of the current CSR instruction before
+     * the read (see rv_csr_read). */
+    uint32_t meiea_index;
+    /* MEIPRA priority windows: 128 windows x 16 bits (4 priorities ea).
+     * Window index is 7 bits (irq/4, up to 512 IRQs) — wider than the
+     * 5-bit MEIEA/MEIPA/MEIFA window index. */
+    uint16_t meipra_windows[128];
+
+    /* Xh3irq preemption stack (MEICONTEXT): preempt is 5-bit (0..16,
+     * 16 = nothing preempts), ppreempt/pppreempt 4-bit. mip.meip only
+     * asserts for IRQs with priority >= preempt; meinext only samples
+     * IRQs with priority >= ppreempt. Without this the SDK MEI dispatch
+     * loop (csrrsi meinext,update; csrsi mstatus) re-traps on the still-
+     * pending level IRQ before its handler ever runs. */
+    uint32_t eirq_preempt;
+    uint32_t eirq_ppreempt;
+    uint32_t eirq_pppreempt;
+    uint32_t eirq_ctx_irq;    /* stored meicontext.irq (meinext.update) */
+    uint32_t eirq_ctx_noirq;  /* stored meicontext.noirq (reset 1) */
+    uint32_t eirq_mreteirq;
+    /* Last MEINEXT read sample, for the update write in the same CSR
+     * instruction (csrrsi meinext,1): the read clears a forced IRQ bit,
+     * so the write must use the sampled values, not a recompute. */
+    uint32_t meinext_sample_irq;
+    uint32_t meinext_sample_prio;
+    uint32_t meinext_sample_noirq;
+    uint32_t meinext_sample_valid;
 } rv_cpu_state_t;
 
 /* ========================================================================

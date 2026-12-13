@@ -106,6 +106,13 @@ void gpio_write32(uint32_t addr, uint32_t val);
 /* GPIO pin operations */
 void gpio_set_pin(uint8_t pin, uint8_t value);
 uint8_t gpio_get_pin(uint8_t pin);
+/* Non-destructive read of the latched GPIO INTR edge bit for a pin
+ * (rising=1: EDGE_HIGH latch, 0: EDGE_LOW latch). POWMAN uses this
+ * as sub-tick pwrup evidence: the INTR latch is set on every
+ * effective-pin transition (gpio_detect_events / hi detect), so a
+ * pulse that rises and falls between POWMAN ticks is still visible.
+ * The latch is NOT cleared here (it belongs to the GPIO IRQ path). */
+uint8_t gpio_pin_edge_latched(uint8_t pin, uint8_t rising);
 void gpio_set_input_pin(uint8_t pin, uint8_t value);
 void gpio_set_direction(uint8_t pin, uint8_t output);
 void gpio_set_function(uint8_t pin, uint8_t func);
@@ -121,6 +128,16 @@ void gpio_unmark_driven(uint8_t pin);
  * a slave can never fight W5500 INTn / CYW43 HOST_WAKE. */
 void gpio_inject_level(uint8_t pin, uint8_t value);
 
+/* RP2350 GPIO coprocessor (CP0) accessors, used by the Thumb-2
+ * coprocessor decode in thumb32.c. group: 0=GPIO_OUT, 1=GPIO_OE,
+ * 2=GPIO_IN (reads only). hi: 0=low 32 pins, 1=high pins 32..47.
+ * op (writes): 0=put, 1=xor, 2=set, 3=clr. These route through the
+ * normal SIO register read/write paths (RP2350 interleaved map
+ * included) so edge recording, IN mirroring and board watches all
+ * behave exactly as for MMIO accesses. */
+void gpio_coproc_mask_write(int group, int hi, int op, uint32_t mask);
+uint32_t gpio_coproc_read(int group, int hi);
+
 /* Guest output edge ring (wasm surface): every transition of
  * (gpio_out & gpio_oe) with its engine cycle stamp, so sub-tick pulse
  * protocols survive the host's coarse step budget. */
@@ -132,6 +149,15 @@ uint32_t picoemu_gpio_edge_kind(void); /* 0=normal, 1=OE-release restore edge */
 uint32_t picoemu_gpio_edge_high(void);
 double   picoemu_gpio_edge_cycle(void);
 uint32_t picoemu_gpio_edge_drops(void);
+/* Hi companion ring (pins 32-47 as bits 0-15); same pop/publish
+ * semantics as the low ring. Low-ring ABI above is unchanged. */
+int  picoemu_gpio_edge_hi_pending(void);
+int  picoemu_gpio_edge_hi_pop(void);
+uint32_t picoemu_gpio_edge_hi_mask(void);
+uint32_t picoemu_gpio_edge_hi_high(void);
+double   picoemu_gpio_edge_hi_cycle(void);
+uint32_t picoemu_gpio_edge_hi_kind(void);
+uint32_t picoemu_gpio_edge_hi_drops(void);
 
 /* External state */
 extern gpio_state_t gpio_state;

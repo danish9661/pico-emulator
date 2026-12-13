@@ -11,6 +11,7 @@
 #include <unistd.h>
 #include "emulator.h"
 #include "devtools.h"
+#include "pio.h"
 #include "nvic.h"
 #include "timer.h"
 
@@ -1583,53 +1584,32 @@ void hstx_init(void) {
 }
 
 /* DVI TMDS encode of one 8-bit payload (10-bit symbol, running
- * disparity kept across calls like silicon). q_m + disparity choice
- * per DVI 1.0 §3.2. */
+ * disparity kept across calls like silicon), per DVI 1.0 §3.2
+ * Fig.3-5 — same algorithm as the SIO encoder in membus.c. (The
+ * previous HSTX-local version inverted bit9 in every branch and
+ * flipped bit8 on same-sign disparity; a Python transpile of it
+ * differed from the standard encoder on 256/256 inputs at disp=0,
+ * hence the replacement.) */
 static int hstx_tmds_disp = 0;
 static uint16_t hstx_tmds_encode(uint8_t d) {
     int n1 = __builtin_popcount(d);
-    uint8_t q_m = 0;
-    if (n1 > 4 || (n1 == 4 && !(d & 1))) {
-        /* XNOR chain, bit8=0 */
-        q_m = d ^ 0xFF; /* placeholder replaced below */
-        uint8_t q = d;
-        q_m = 0;
-        uint8_t prev = q & 1;
-        q_m |= prev;
-        for (int i = 1; i < 8; i++) {
-            uint8_t bit = (q >> i) & 1;
-            prev = !(prev ^ bit);
-            q_m |= (uint8_t)(prev << i);
-        }
-        /* bit8 = 0 for XNOR */
-    } else {
-        /* XOR chain, bit8=1 */
-        uint8_t prev = d & 1;
-        q_m = prev;
-        for (int i = 1; i < 8; i++) {
-            uint8_t bit = (d >> i) & 1;
-            prev ^= bit;
-            q_m |= (uint8_t)(prev << i);
-        }
-        q_m |= 0x100;
+    int use_xor = !(n1 > 4 || (n1 == 4 && !(d & 1u)));
+    uint8_t q_m = (uint8_t)(d & 1u);
+    uint8_t prev = q_m;
+    for (int i = 1; i < 8; i++) {
+        uint8_t bit = (uint8_t)((d >> i) & 1u);
+        prev = use_xor ? (uint8_t)(prev ^ bit) : (uint8_t)(~(prev ^ bit) & 1u);
+        q_m |= (uint8_t)(prev << i);
     }
-    int n1q = __builtin_popcount(q_m & 0xFF);
-    int balance = 2 * n1q - 8;
-    uint16_t sym;
-    if (hstx_tmds_disp == 0 || balance == 0) {
-        if (q_m & 0x100) { sym = (uint16_t)(0x200 | q_m); hstx_tmds_disp += balance; }
-        else { sym = (uint16_t)(0x100 | (q_m ^ 0xFF)); hstx_tmds_disp -= balance; }
-        if (balance == 0 && !(q_m & 0x100)) hstx_tmds_disp = -hstx_tmds_disp;
-    } else if ((hstx_tmds_disp > 0) == (balance > 0)) {
-        sym = (uint16_t)(0x200 | ((~q_m) & 0x1FF));
-        hstx_tmds_disp += (q_m & 0x100) ? -balance : balance;
-        if (q_m & 0x100) hstx_tmds_disp += 2; else hstx_tmds_disp -= 2;
-    } else {
-        sym = (uint16_t)(q_m & 0x1FF);
-        hstx_tmds_disp += (q_m & 0x100) ? balance : -balance;
-        if (!(q_m & 0x100)) hstx_tmds_disp += 2; else hstx_tmds_disp -= 2;
-    }
-    return sym & 0x3FF;
+    int balance = 2 * __builtin_popcount((unsigned)q_m) - 8;
+    int inv = (hstx_tmds_disp == 0 || balance == 0)
+                  ? !use_xor
+                  : ((hstx_tmds_disp > 0 && balance > 0) ||
+                     (hstx_tmds_disp < 0 && balance < 0));
+    uint16_t sym = (uint16_t)((inv << 9) | (use_xor << 8) |
+                              (inv ? (uint8_t)~q_m : q_m));
+    hstx_tmds_disp += 2 * __builtin_popcount((unsigned)sym) - 10;
+    return sym;
 }
 
 static void hstx_tx_push_byte(uint8_t b) {
@@ -1757,43 +1737,1712 @@ void hstx_fifo_write(uint32_t offset, uint32_t val) {
     }
 }
 
-/* Stub-window register models (RP2350): ACCESSCTRL, GLITCH_DETECTOR,
- * CORESIGHT peripherals. Full functional models are large; these keep
- * reset values + write readback so probe sequences (unlock, enable,
- * status poll) behave, instead of the membus discard stub.
- * ACCESSCTRL (0x40060000): CTRL_SPINLOCK + doorbell area; modelled as
- * readback storage with SPINLOCK bit. GLITCH (0x40158000): CTRL
- * (readback) + STATUS (INJECTED bits read 0). CORESIGHT (0x40140000):
- * IDR/CIDR readback storage (trace disabled by reset value 0). */
+/* Stub-window register models (RP2350): ACCESSCTRL, GLITCH_DETECTOR
+ * (simple readback storage, as before), plus register-level
+ * CoreSight models below. Sources, in decreasing authority for each
+ * value: RP2350 datasheet (DS-2) §3.5 debug topology + trace FIFO
+ * registers and §3.7 M33 ETM/CTI tables (reset values quoted inline);
+ * Pico SDK addressmap (CORESIGHT_*_BASE) and Linux CoreSight drivers
+ * (coresight-funnel.c FUNCTL/PRICLT, coresight-tpiu.c SSPSR..FFCR,
+ * coresight-cti.h offsets); czietz/etm-trace-rp2350 trace.gdb for
+ * RP2350-silicon-proven programming sequences (timestamp-gen
+ * 0x40146000 CNTCR/CNT, funnel port bits, TPIU CSPSR=0x80000000,
+ * ETM at core-private 0xE0041000). PIDR part numbers for the SoC-600
+ * funnel/TPIU/timestamp/AP blocks are NOT verified against silicon
+ * (datasheet defers them to the SoC-600M TRM); those read designer
+ * ARM (JEDEC 0x43B) with part 0 and are flagged "UNVERIFIED" at use.
+ * The ROM-table CIDR/PIDR previously returned here (0x0B0B0B0B /
+ * 0x0E00C00C / 0 / 0x0D) fails the ARM valid-CIDR check
+ * (assembled & ~class == 0xB105000D, OpenOCD arm_coresight.h) and is
+ * replaced with spec values. */
 static uint32_t stubwin_regs[3][16];
 
+/* ---- CoreSight SoC window (0x40140000) + trace FIFO (0x50700000) -- */
+#define CS_BASE        0x40140000u
+#define CS_TRACE_BASE  0x50700000u
+/* generic storage per 4K subwindow, offsets <0x100 */
+static uint32_t cs_store[16][64];
+static uint8_t cs_locked[16]; /* LAR/LSR lock state per subwindow */
+/* timestamp generator state */
+static uint32_t ts_cntcr;
+static uint64_t ts_cnt_latch, ts_cnt_last_us;
+static int ts_inited;
+/* CTI instances: slot 0 = SoC CTI (0x40149000), 1..2 = per-core CTI */
+typedef struct {
+    uint32_t app, gate, inen[8], outen[8];
+    uint32_t trigin, trigout_latched, chout, chin_it, trigout_it;
+    uint32_t claimset;
+    int locked;
+} cti_state_t;
+static cti_state_t cti_st[3];
+/* trace capture FIFO (0x50700000): CTRL_STATUS + 8x32 FIFO */
+static uint32_t cs_trace_ctrl = 1; /* FLUSH reset = 1 (datasheet T.96) */
+static uint32_t cs_trace_fifo[8];
+static int cs_trace_wr, cs_trace_rd, cs_trace_n;
+/* ETM (per M33 core, 0xE0041000) + per-core CTI (0xE0042000) */
+static uint32_t etm_regs[2][1024];
+static uint8_t etm_locked[2];
+static int cs_reset_done;
+/* ETM trace encoder state (full comment at the encoder below). */
+int etm_trace_active;
+uint32_t etm_exc_seq;
+typedef struct {
+    uint32_t cc_accum;
+    int need_addr;
+    /* Address-compression queue (IHI0064 §6.4.12): the three most
+     * recently emitted addresses (IS1 in this model; queue reset by
+     * every Trace Info packet to addr=0/IS0). Only consulted for
+     * branch-target address elements when TRCCONFIGR.BB=0. */
+    uint32_t addr_q[3];
+    uint8_t addr_q_is[3];
+    uint32_t sync_bytes; /* TRCSYNCPR.PERIOD byte counter */
+    int pend_atom;       /* held Atom (Atom F2 batching): -1 none, 0=N, 1=E */
+} etm_enc_t;
+static etm_enc_t etm_enc[2];
+static int etm_on[2];
+static int etm_overflow_pending;
+static uint32_t etm_word;
+static int etm_word_n;
+/* Funnel staging (dual-core only): when both ETMs are on, generated
+ * bytes are staged per core and released to the FIFO word packer by
+ * etm_funnel_drain() one packet at a time (ATB-funnel-style
+ * arbitration; see the encoder comment). Single-core generation
+ * bypasses staging entirely and is byte-identical to the pre-funnel
+ * model. */
+#define ETM_STAGE_SIZE 512
+static uint8_t etm_stage[2][ETM_STAGE_SIZE];
+static int etm_stage_len[2];
+static int etm_funnel_last; /* last core drained, -1 = none */
+static int etm_funnel_hold; /* packets drained from etm_funnel_last in a row */
+static int etm_out_core;    /* last core whose bytes entered the word packer */
+static int etm_atom_guard;  /* !=0 while emitting a held Atom (reentrancy) */
+
+static void cti_recompute(cti_state_t *c) {
+    uint32_t chan = c->app;
+    for (int n = 0; n < 8; n++)
+        if ((c->trigin >> n) & 1u) chan |= c->inen[n];
+    chan |= c->chin_it;
+    chan &= c->gate & 0xFu;
+    c->chout = chan;
+    uint32_t out = c->trigout_latched | c->trigout_it;
+    for (int n = 0; n < 8; n++)
+        if (c->outen[n] & chan) out |= 1u << n;
+    c->trigout_latched = out;
+}
+
+void coresight_init(void) {
+    memset(cs_store, 0, sizeof(cs_store));
+    memset(cs_locked, 0, sizeof(cs_locked));
+    memset(&cti_st, 0, sizeof(cti_st));
+    for (int i = 0; i < 3; i++) cti_st[i].gate = 0xFu; /* CTIGATE reset */
+    cs_store[7][0] = 0x700u; /* FUNCTL HOLDTIME=7 reset (Linux funnel) */
+    memset(etm_regs, 0, sizeof(etm_regs));
+    memset(etm_locked, 0, sizeof(etm_locked));
+    etm_regs[0][0xFA0 / 4] = etm_regs[1][0xFA0 / 4] = 0xFu; /* CLAIMSET */
+    ts_cntcr = 0; ts_cnt_latch = 0; ts_cnt_last_us = timer_state.time_us;
+    ts_inited = 1;
+    cs_trace_ctrl = 1;
+    cs_trace_wr = cs_trace_rd = cs_trace_n = 0;
+    memset(cs_trace_fifo, 0, sizeof(cs_trace_fifo));
+    memset(etm_enc, 0, sizeof(etm_enc));
+    etm_enc[0].pend_atom = etm_enc[1].pend_atom = -1;
+    etm_regs[0][0x034 / 4] = etm_regs[1][0x034 / 4] = 0x0Au; /* TRCSYNCPR reset (datasheet RO value, see etm_write) */
+    etm_on[0] = etm_on[1] = 0;
+    etm_trace_active = 0;
+    etm_overflow_pending = 0;
+    etm_word = 0;
+    etm_word_n = 0;
+    etm_stage_len[0] = etm_stage_len[1] = 0;
+    etm_funnel_last = -1;
+    etm_funnel_hold = 0;
+    etm_out_core = -1;
+    etm_atom_guard = 0;
+    etm_exc_seq = 0;
+    cs_reset_done = 1;
+}
+static void cs_ensure_init(void) { if (!cs_reset_done) coresight_init(); }
+
+void coresight_trace_push_word(uint32_t w) {
+    cs_ensure_init();
+    if (cs_trace_ctrl & 1u) return; /* FLUSH held: drop, no overflow */
+    if (cs_trace_n >= 8) { cs_trace_ctrl |= 2u; return; } /* OVERFLOW */
+    cs_trace_fifo[cs_trace_wr] = w;
+    cs_trace_wr = (cs_trace_wr + 1) & 7;
+    cs_trace_n++;
+}
+uint32_t coresight_trace_fifo_level(void) {
+    cs_ensure_init();
+    return (uint32_t)cs_trace_n;
+}
+
+/* ========================================================================
+ * ETMv4 instruction trace generation (subset)
+ *
+ * Packet formats follow the ARM Embedded Trace Macrocell Architecture
+ * Specification ETMv4 (ARM IHI0064): A-Sync (extension packet 0x00 0x00
+ * + ten 0x00 payload bytes + 0x80), Trace Info (0x01; PLCTL INFO|CYCT,
+ * INFO bit0 = cycle counting enabled, CYCT = TRCCCCTLR threshold as a
+ * continuation field), Long Address IS1 (0x9B; IS1 = Thumb-2, payload
+ * addr[7:1], addr[15:8], addr[23:16], addr[31:24]), Atom Format 1
+ * (0xF6 = N, 0xF7 = E), Exception (0x06; TYPE[4:0] in bits[5:1],
+ * [E1:E0]=01 in bits[6]/[0] meaning an address indicating the
+ * preferred exception return address follows, extended byte when
+ * TYPE>31), Exception Return (0x07), Cycle Count Format 1 (0x0E,
+ * COMMOPT=1 per TRCIDR0 0x280006E1 so no COMMIT field; COUNT is a
+ * continuation field holding accumulated-minus-threshold; the U=1
+ * variant of the same packet is header 0x0F with no payload),
+ * Timestamp (0x02/0x03), Overflow/Discard extension packets
+ * (0x00 0x05 / 0x00 0x03).
+ *
+ * Subset decisions (internally consistent, decodable):
+ * - Address elements follow TRCCONFIGR.BB (bit3; a RW field because
+ *   TRCIDR0.TRCBB=1 in the 0x280006E1 readback -- IHI0064 TRCCONFIGR:
+ *   "BB, bit[3] When TRCIDR0.TRCBB == 1: 0 = disabled, 1 = enabled").
+ *   BB=1 (the pre-existing tests' programming): taken targets are
+ *   broadcast as Long Address packets, byte-identical to the earlier
+ *   model. BB=0: a taken DIRECT branch (B/Bcond/BL/BLX-imm/CBZ/CBNZ
+ *   on M33; cond/JAL on RV32) emits no address packet (the decoder
+ *   derives the target from the binary -- that is what BB=0 means),
+ *   and a taken INDIRECT branch (BX/MOV-PC/LDR-PC/POP-PC/... on M33;
+ *   JALR/other discontinuities on RV32, see etm_observe_rv_retire_ex)
+ *   emits a compressed address: Exact Match (IHI0064 §6.4.12, header
+ *   0b1001000x/0b10010010 = 0x90|QE for queue entry QE of the three
+ *   most recent addresses, queue reset by Trace Info) when the
+ *   target matches a queue entry, else Short Address IS1 (header
+ *   0x96; payload byte0 = C:A[7:1] with C=bit7, optional byte1 =
+ *   A[15:8] carrying bits[15:1] over address_regs[0]) when bits
+ *   above 15 match address_regs[0], else Long Address IS1 (0x9B).
+ *   The initial/resume address after a sync and exception-entry/
+ *   -return addresses stay Long in both modes (required address
+ *   elements; the Exception packet's addr-interp field selects the
+ *   following Long form in this subset). Not-taken outcomes are
+ *   Atom N only, as before.
+ * - Atom Format 1 per branch by default; Atom Format 2 batching
+ *   (IHI0064 §6.4.13, header 0b110110xx = 0xD8|A with A0 = oldest
+ *   atom, 1=E/0=N) is used only in the non-broadcast (BB=0) profile
+ *   for consecutive atoms with no intervening packet: the first
+ *   such atom is held pending and paired with the next. The spec
+ *   defines no configuration bit for atom packet format -- the
+ *   format choice is the trace unit's (formats F1-F6 are all legal
+ *   encodings of the same element sequence) -- so the gate chosen
+ *   here is BB itself: BB=1 streams (addresses between atoms) stay
+ *   byte-identical F1, BB=0 direct-branch streams batch. A held
+ *   atom is flushed as F1 before any intervening packet (address,
+ *   cycle-count, timestamp, Trace Info, sync, exception, disable),
+ *   so the decoded E/N sequence is unchanged. No TRCVICTLR bit is
+ *   (ab)used: TRCVICTLR is the ViewInst control register, unrelated
+ *   to atom encoding (ETM-M33 TRM register map).
+ * - Cycle counting only when TRCCONFIGR.CCI (bit4) is set: accumulated
+ *   per-instruction cycles are flushed as a Format-1 packet after a
+ *   branch/exception event once the accumulator reaches the
+ *   TRCCCCTLR threshold (and forcibly before the field would exceed
+ *   3 continuation bytes). After a FIFO overflow the resync emits a
+ *   Cycle Count Format 1 packet with U=1 (header 0x0F, COUNT field
+ *   absent; IHI0064 §6.4 Cycle Count Format 1: U bit is header[1],
+ *   COMMOPT=1 means no COMMIT section, so the packet is one byte)
+ *   before the accumulator restarts, and a WFI fast-forward wake
+ *   emits the same U=1 packet (the cycle counter stops in WFI).
+ * - A-Sync + Trace Info at enable, on disable a Discard packet, and
+ *   at the next observation after a FIFO overflow/FLUSH drop (once
+ *   the FIFO has room again) an Overflow (0x00 0x05) + Discard
+ *   (0x00 0x03) extension pair then A-Sync + Trace Info. The
+ *   conditional-flush (F) element the brief asks about IS spec'd
+ *   on this path, but as an element implied by decoding the
+ *   extension packets, not as extra wire bytes: IHI0064
+ *   OverflowPacket() = "emit(overflow_element());
+ *   emit(discard_element()); emit(conditional_flush_element())"
+ *   and DiscardPacket() = "emit(discard_element());
+ *   emit(conditional_flush_element())", so the 00 05 / 00 03 pair
+ *   already encodes Overflow+Discard+F; there is no separate 0x43
+ *   Conditional Flush packet on the wire for this (and the ETM-M33
+ *   TRM §1.2.3.5 states conditional tracing packets are not
+ *   supported by this macrocell at all). The separate Discard
+ *   extension after Overflow is retained from the earlier model
+ *   (harmless duplicate Discard+F decode) to keep the stream
+ *   byte-identical for existing decoders.
+ * - Periodic synchronisation (TRCSYNCPR, IHI0064 §7.3.73: PERIOD
+ *   bits[4:0], 0 = disabled, 8..20 = sync request after 2^PERIOD
+ *   bytes of trace, other values reserved): generated bytes per
+ *   core are counted since the last sync; at an observe/exception
+ *   packet boundary past the threshold a periodic sync (A-Sync +
+ *   Trace Info, preceded by FSYNC+TraceID when the formatter is
+ *   on) is emitted and the counter restarts. Like the overflow
+ *   resync, a periodic sync restarts the cycle-count accumulator
+ *   and reports the discarded remainder as a U=1 packet (documented
+ *   model choice: the remainder below threshold is not carried
+ *   across a TraceInfo). RP2350 silicon value: the datasheet tables
+ *   TRCSYNCPR as RO 0x0A (1024 bytes); this model resets to 0x0A
+ *   but accepts writes of spec-valid encodings (0, 8..20) --
+ *   documented deviation, IHI0064 permits RW PERIOD when
+ *   TRCIDR3.SYNCPR=0 -- so the period is programmable in tests.
+ *   Reserved encodings (1..7, 21..31) are ignored on write
+ *   (previous PERIOD retained; stricter than the spec's
+ *   CONSTRAINED UNPREDICTABLE options for reserved PERIOD).
+ * - Trace Info re-emission: IHI0064 requires TRCCONFIGR/TRCCCCTLR be
+ *   programmed while the trace unit is disabled. This model instead
+ *   re-emits a Trace Info packet when TRCCONFIGR changes, or
+ *   TRCCCCTLR changes while CCI is set, with TRCPRGCTLR.EN=1 already
+ *   set -- a documented deviation so a decoder's threshold/CC-enable
+ *   state tracks the new values mid-stream.
+ * - Funnel/TPIU: when only one core traces, packets go directly to
+ *   the trace FIFO (bytes packed little-endian into 32-bit words;
+ *   partial word at disable/resync zero-padded) -- byte-identical
+ *   to the earlier model. When BOTH cores trace, generated bytes
+ *   are staged per core and released by etm_funnel_drain() one
+ *   whole packet at a time under ATB-funnel arbitration
+ *   (CoreSight SoC funnel TRM, Arbitration: round-robin between
+ *   equal-priority ports, fixed priority by FUNCTL/PRICLT
+ *   otherwise -- PRICLT level 0 highest, hold time = FUNCTL
+ *   HOLDTIME+1 transactions; here a transaction is one ETM packet,
+ *   per the brief's packet-boundary rule rather than ATB words).
+ *   Port enables are honoured only when FUNCTL.EnS is programmed
+ *   nonzero (the model's reset FUNCTL=0x700 has no enables set and
+ *   the historical stub ignored the funnel, so zero keeps the
+ *   both-ports-enabled behaviour existing streams assume). This
+ *   emulator generates the two sources sequentially, so a source
+ *   that has data pending while the other is generated is drained
+ *   round-robin packet-by-packet; a source generated while the
+ *   other queue is empty is not artificially delayed (what
+ *   hardware would do with no competing ATVALID). When the
+ *   formatter is on, a source switch inserts that source's
+ *   TraceID word (word-aligned, zero-padded flush first) so a
+ *   decoder can demultiplex -- software must program distinct
+ *   TRCTRACEIDR values per core for this to distinguish sources.
+ *   Formatter subset (only when TPIU FFCR.EnFmt=1): at each A-Sync
+ *   boundary a 32-bit-aligned FSYNC word (0x7FFFFFFF, bytes
+ *   FF FF FF 7F) is inserted before the A-Sync, at an overflow
+ *   resync an HSYNC word (0x7FFF7FFF, two halfword syncs 0x7FFF =
+ *   bytes FF 7F) precedes the resync, and after the FSYNC a Trace ID
+ *   word ((TRCTRACEIDR<<1)|1 in the low byte, zero above) is
+ *   inserted when TRCTRACEIDR is programmed nonzero. These are the
+ *   IHI0029 (CoreSight Architecture, Trace Formatter) sync patterns
+ *   as recognised by the OpenCSD deformatter
+ *   (FSYNC_PATTERN 0x7FFFFFFF, HSYNC_PATTERN 0x7FFF), but emitted as
+ *   aligned marker words in the unframed packet stream. Alignment
+ *   note: IHI0029 D4.2.2 requires only that "Frame synchronization
+ *   packets and frame data are always multiples of 32-bits" (they
+ *   "do not always start on a 32-bit boundary" once halfword syncs
+ *   occur) -- there is no 64-bit alignment mandate in D4, so the
+ *   flush-to-32-bit-word alignment used here is the spec'd
+ *   granularity for this 32-bit-word FIFO model. NOT implemented,
+ *   with reasons: (a) the full 16-byte formatter framing of
+ *   IHI0029 D4.2 (7 data bytes + 8 mixed ID/data bytes + 1 aux
+ *   byte per frame) -- the FIFO here is the RP2350 trace-FIFO
+ *   register capture (0x50700000), whose established contract
+ *   (etm/etm2 tests) is the unframed packet stream with aligned
+ *   marker words; reframing every byte would break that contract
+ *   and is a sink-side (TPIU pin) transform, not a FIFO transform;
+ *   (b) CSPSR width repacking -- TPIU_CSPSR.CWIDTH[m] selects a
+ *   parallel trace-port width of m+1 wires (1/2/4/... bit symbols
+ *   with control), which has no meaning for a 32-bit-word FIFO
+ *   capture with no pins to serialise onto; the register remains
+ *   storage/readback in the TPIU window; (c) TPIU FSCR frame-count
+ *   periodic FSYNC -- with no 16-byte frames there is nothing to
+ *   count; periodic FSYNC here rides the TRCSYNCPR periodic
+ *   A-Sync above, which is the ETM-side periodic mechanism.
+ * - Timestamps: emitted when TRCCONFIGR.TS (bit11) is set,
+ *   TRCTSCTLR.EVENT (TYPE bit7 / SEL bits[4:0]) is programmed
+ *   nonzero, and the SoC timestamp generator is enabled (CNTCR
+ *   bit0 at 0x40146000). Format is IHI0064 §6.4 Timestamp packet,
+ *   header 0x02 (N=0) / 0x03 (N=1, cycle-count bytes present;
+ *   note 0x10-0x1F is Cycle Count Format 3, not timestamp), TS in
+ *   7-bit continuation groups (9th group is the full TS[63:56]
+ *   byte), emitted up to the highest set bit -- a decoder replaces
+ *   the low bits received and keeps the rest, resetting to zero at
+ *   Trace Info. COUNT (only with CCI) is the raw accumulated cycle
+ *   count, not threshold-offset and not subtracted from the
+ *   cumulative total (IHI0064 note). Emission points in this
+ *   subset: after the Trace Info at enable/resync, and after an
+ *   exception-entry / exception-return packet. Resource-selector
+ *   programming (TRCRSCTLR) behind TRCTSCTLR.EVENT is not modelled;
+ *   any nonzero EVENT field counts as enabled.
+ * - Stall-on-FIFO-full: when TRCSTALLCTLR.ISTALL (bit8) is set the
+ *   retirement hooks are gated by etm_should_stall() before the
+ *   next instruction executes (cpu_step top, rv_cpu_step wrapper),
+ *   so the core stops retiring instead of overflowing the FIFO and
+ *   resumes when the host/another master drains it. LEVEL
+ *   (bits[3:2]) maps to a reserve of 3+LEVEL FIFO words (spec
+ *   leaves the thresholds implementation-defined; higher LEVEL is
+ *   more invasive/earlier). A single observation can still burst
+ *   past the reserve (e.g. an exception packet sequence); that
+ *   residual overflow takes the normal resync path.
+ * - RV32 cores are traced through etm_observe_rv_retire() (see
+ *   devtools.h); rv_trap_enter maps a RISC-V trap to an Exception
+ *   packet with TYPE = exception code, or 16+code for interrupts
+ *   (bit31 of mcause set), and rv_trap_return (MRET) to an
+ *   Exception Return packet. RISC-V has no exception-return atom
+ *   equivalence and no Thumb IS1; the Long Address IS1 encoding is
+ *   reused for RV addresses (2-byte aligned, bit0 always 0).
+ * - Not traced / not implemented: JIT blocks (disabled while ETM
+ *   is active, see cpu.c), IT-block-internal branches
+ *   (unpredictable on M33), data trace, context/context-ID
+ *   packets, event packets, Q packets, conditional-instruction
+ *   packets (incl. standalone Conditional Flush 0x43 -- see the
+ *   overflow note above; ETM-M33 TRM §1.2.3.5 lists conditional
+ *   tracing packets as unsupported), speculation/Cancel/Commit
+ *   packets (TRCIDR8.MAXSPEC reads 0 in this model, in-order
+ *   commit), Atom Formats 3-6 (F2 pairing only, BB=0 profile),
+ *   Short/Exact compression for exception-entry/return and
+ *   sync-resume addresses (always Long, see above), IS0/64-bit
+ *   address forms (this model is IS1/32-bit only), and the full
+ *   16-byte formatter framing / CSPSR repacking (see funnel note).
+ * ======================================================================== */
+#define ETM_CC_FIELD_MAX 0x1FFFFFu /* 3 continuation bytes (Format 1) */
+
+static int etm_cci(int core) {
+    return (etm_regs[core][0x010 / 4] >> 4) & 1u;
+}
+static uint32_t etm_cc_threshold(int core) {
+    return etm_regs[core][0x038 / 4] & 0xFFFu;
+}
+
+static int etm_bb(int core) {
+    return (etm_regs[core][0x010 / 4] >> 3) & 1u; /* CONFIGR.BB */
+}
+static int etm_staging_active(void) {
+    return etm_on[0] && etm_on[1];
+}
+
+/* Low-level output: pack one generated byte into the 32-bit FIFO
+ * word stream (the pre-funnel direct path). */
+static void etm_out_byte(int core, uint8_t b) {
+    if (core < 0 || core > 1) core = 0;
+    etm_out_core = core;
+    if (etm_overflow_pending) return;
+    etm_word |= (uint32_t)b << (8 * etm_word_n);
+    etm_word_n++;
+    if (etm_word_n == 4) {
+        uint32_t w = etm_word;
+        etm_word = 0;
+        etm_word_n = 0;
+        if ((cs_trace_ctrl & 1u) || cs_trace_n >= 8) {
+            if (!(cs_trace_ctrl & 1u)) cs_trace_ctrl |= 2u;
+            etm_overflow_pending = 1;
+            return;
+        }
+        coresight_trace_push_word(w);
+    }
+}
+static void etm_out_flush(void) {
+    if (!etm_word_n) return;
+    uint32_t w = etm_word;
+    etm_word = 0;
+    etm_word_n = 0;
+    if ((cs_trace_ctrl & 1u) || cs_trace_n >= 8) {
+        if (!(cs_trace_ctrl & 1u)) cs_trace_ctrl |= 2u;
+        etm_overflow_pending = 1;
+        return;
+    }
+    coresight_trace_push_word(w);
+}
+
+static void etm_put_byte(int core, uint8_t b);
+static void etm_flush_pending_atom(int core) {
+    int a = etm_enc[core].pend_atom;
+    if (a < 0) return;
+    etm_enc[core].pend_atom = -1;
+    etm_atom_guard = 1;
+    etm_put_byte(core, a ? 0xF7u : 0xF6u); /* Atom F1 */
+    etm_atom_guard = 0;
+}
+
+/* Generation entry point: count the byte for TRCSYNCPR, flush any
+ * held (batched) atom first so it stays ahead of this packet, then
+ * stage (dual-core) or emit directly (single-core). */
+static void etm_put_byte(int core, uint8_t b) {
+    if (core < 0 || core > 1) core = 0;
+    if (!etm_atom_guard && etm_enc[core].pend_atom >= 0)
+        etm_flush_pending_atom(core);
+    etm_enc[core].sync_bytes++;
+    if (etm_staging_active()) {
+        if (etm_stage_len[core] >= ETM_STAGE_SIZE) {
+            etm_overflow_pending = 1; /* staged residue dropped at drain */
+            return;
+        }
+        etm_stage[core][etm_stage_len[core]++] = b;
+        return;
+    }
+    if (etm_overflow_pending) return;
+    etm_out_byte(core, b);
+}
+
+/* Generation-time word flush: meaningful only on the direct path;
+ * in staging mode alignment is handled by the drain. */
+static void etm_flush_word(void) {
+    if (etm_staging_active()) return;
+    etm_out_flush();
+}
+
+static void etm_put_cont(int core, uint32_t v) {
+    for (;;) {
+        uint8_t b = (uint8_t)(v & 0x7Fu);
+        v >>= 7;
+        if (v) b |= 0x80u;
+        etm_put_byte(core, b);
+        if (!v) break;
+    }
+}
+
+/* ---- funnel drain (staged packets -> FIFO word packer) ----------- */
+static int etm_ts_enabled(int core);
+static int etm_fmt_enabled(void);
+static void etm_emit_timestamp(int core);
+static void etm_emit_cc_unknown(int core);
+static void etm_emit_fmt_word(int core, uint32_t w);
+
+static uint32_t etm_stage_le32(const uint8_t *b) {
+    return (uint32_t)b[0] | ((uint32_t)b[1] << 8) |
+           ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
+}
+static int etm_stage_is_fmt_word(const uint8_t *b, int n) {
+    if (n < 4) return 0;
+    uint32_t w = etm_stage_le32(b);
+    if (w == 0x7FFFFFFFu || w == 0x7FFF7FFFu) return 1;
+    /* TraceID word: ((id<<1)|1) in the low byte, zero above; only
+     * emitted immediately before an A-Sync in the sync sequence. */
+    if ((w & ~0xFFu) == 0 && (w & 1u) && ((w >> 1) & 0x7Fu) &&
+        ((w >> 1) & 0x7Fu) < 0x7Fu && n >= 5 && b[4] == 0x00u)
+        return 1;
+    return 0;
+}
+static int etm_stage_cont_len(const uint8_t *b, int n) {
+    int len = 0;
+    while (len < n) {
+        uint8_t c = b[len++];
+        if (!(c & 0x80u)) break;
+    }
+    return len;
+}
+/* Length of the first staged packet (model-generated subset only --
+ * staged bytes are produced solely by the emitters in this file). */
+static int etm_stage_pkt_len(const uint8_t *b, int n) {
+    if (n <= 0) return 0;
+    if (etm_stage_is_fmt_word(b, n)) return 4;
+    uint8_t h = b[0];
+    if (h == 0x00u) { /* A-Sync (12) or Discard/Overflow extension (2) */
+        if (n >= 12) {
+            int z = 0;
+            while (z < 11 && b[z] == 0x00u) z++;
+            if (z == 11 && b[11] == 0x80u) return 12;
+        }
+        return 2;
+    }
+    if (h == 0x01u) { /* Trace Info */
+        if (n < 2) return n;
+        int len = 2;
+        uint8_t plctl = b[1];
+        for (int bit = 0; bit < 3; bit++)
+            if (plctl & (1u << bit))
+                len += etm_stage_cont_len(b + len, n - len);
+        if (plctl & 0x08u)
+            len += etm_stage_cont_len(b + len, n - len);
+        return len <= n ? len : n;
+    }
+    if (h == 0x02u || h == 0x03u) { /* Timestamp */
+        int len = 1;
+        for (int g = 0; g < 9 && len < n; g++) {
+            uint8_t c = b[len++];
+            if (g == 8) break;
+            if (!(c & 0x80u)) break;
+        }
+        if ((h & 1u) && len < n)
+            len += etm_stage_cont_len(b + len, n - len);
+        return len <= n ? len : n;
+    }
+    if (h == 0x06u) /* Exception: extended byte when byte1 bit7 set */
+        return (n > 1 && (b[1] & 0x80u)) ? 3 : 2;
+    if (h == 0x0Eu) /* Cycle Count F1 with COUNT */
+        return 1 + etm_stage_cont_len(b + 1, n - 1);
+    if (h == 0x96u) /* Short Address IS1: C bit = byte1 bit7 */
+        return (n > 1 && (b[1] & 0x80u)) ? 3 : 2;
+    if (h == 0x9Bu) return 5;               /* Long Address IS1 */
+    if ((h & ~0x03u) == 0xD8u) return 1;    /* Atom Format 2 */
+    return 1; /* Atom F1, CC U=1, Exact Match, ExReturn, CondFlush */
+}
+
+static int etm_funnel_pick(int cand0, int cand1) {
+    uint32_t functl = cs_store[7][0];
+    uint32_t ens = functl & 0xFFu;
+    if (ens) { /* honour programmed port enables (see encoder note) */
+        cand0 = cand0 && (ens & 1u);
+        cand1 = cand1 && (ens & 2u);
+    }
+    if (!cand0 && !cand1) return -1;
+    if (cand0 && !cand1) return 0;
+    if (cand1 && !cand0) return 1;
+    uint32_t pri0 = cs_store[7][1] & 7u;         /* PRICLT port0 */
+    uint32_t pri1 = (cs_store[7][1] >> 3) & 7u;  /* PRICLT port1 */
+    int last = etm_funnel_last;
+    if (last == 0 || last == 1) {
+        uint32_t lp = last == 0 ? pri0 : pri1;
+        uint32_t op = last == 0 ? pri1 : pri0;
+        int hold_limit = (int)((functl >> 8) & 0xFu) + 1;
+        if (lp < op) return last;                       /* higher priority stays */
+        if (lp == op && etm_funnel_hold < hold_limit) return last;
+        if (pri0 != pri1) return pri0 < pri1 ? 0 : 1;   /* fixed priority */
+        return 1 - last;                                /* round-robin */
+    }
+    if (pri0 != pri1) return pri0 < pri1 ? 0 : 1;
+    return 0;
+}
+
+static void etm_funnel_drain(void) {
+    while ((etm_stage_len[0] > 0 || etm_stage_len[1] > 0)) {
+        int pick = etm_funnel_pick(etm_stage_len[0] > 0, etm_stage_len[1] > 0);
+        if (pick < 0) break; /* all staged ports funnel-disabled: hold */
+        int len = etm_stage_pkt_len(etm_stage[pick], etm_stage_len[pick]);
+        if (len <= 0) len = 1;
+        if (len > etm_stage_len[pick]) len = etm_stage_len[pick];
+        int is_fmt = etm_stage_is_fmt_word(etm_stage[pick], len);
+        if (is_fmt) {
+            etm_out_flush(); /* word-align the marker word */
+        } else if (etm_out_core >= 0 && etm_out_core != pick &&
+                   etm_fmt_enabled()) {
+            uint32_t tid = etm_regs[pick][0x040 / 4] & 0x7Fu;
+            if (tid) { /* TraceID word on source switch (demux) */
+                uint32_t w = (tid << 1) | 1u;
+                etm_out_flush();
+                etm_out_byte(pick, (uint8_t)(w & 0xFFu));
+                etm_out_byte(pick, (uint8_t)((w >> 8) & 0xFFu));
+                etm_out_byte(pick, (uint8_t)((w >> 16) & 0xFFu));
+                etm_out_byte(pick, (uint8_t)((w >> 24) & 0xFFu));
+                etm_out_flush();
+                if (etm_overflow_pending) break;
+            }
+        }
+        for (int i = 0; i < len; i++)
+            etm_out_byte(pick, etm_stage[pick][i]);
+        if (is_fmt) etm_out_flush();
+        memmove(etm_stage[pick], etm_stage[pick] + len,
+                (size_t)(etm_stage_len[pick] - len));
+        etm_stage_len[pick] -= len;
+        if (pick != etm_funnel_last) etm_funnel_hold = 0;
+        etm_funnel_last = pick;
+        etm_funnel_hold++;
+        if (etm_overflow_pending) break;
+    }
+    if (etm_overflow_pending) {
+        /* FIFO could not take the staged bytes: drop them, exactly
+         * as the direct path drops bytes while overflow is pending.
+         * The next observe resyncs (etm_maybe_resync). */
+        etm_stage_len[0] = etm_stage_len[1] = 0;
+    }
+}
+
+static void etm_emit_async_ex(int core, int flush_first) {
+    if (flush_first)
+        etm_flush_word(); /* zero-pad any partial word from the old stream */
+    etm_overflow_pending = 0;
+    for (int i = 0; i < 11; i++) etm_put_byte(core, 0x00);
+    etm_put_byte(core, 0x80);
+}
+
+static void etm_emit_trace_info(int core) {
+    etm_flush_pending_atom(core);
+    int cci = etm_cci(core);
+    etm_put_byte(core, 0x01);
+    etm_put_byte(core, cci ? 0x09u : 0x01u); /* PLCTL: INFO | (CYCT if CCI) */
+    etm_put_byte(core, cci ? 0x01u : 0x00u); /* INFO[0] = cycle count enabled */
+    if (cci) etm_put_cont(core, etm_cc_threshold(core));
+    /* Trace Info resets the address-compression queue (IHI0064
+     * §6.4.12: all entries addr=0, IS=IS0). */
+    etm_enc[core].addr_q[0] = etm_enc[core].addr_q[1] = etm_enc[core].addr_q[2] = 0;
+    etm_enc[core].addr_q_is[0] = etm_enc[core].addr_q_is[1] =
+        etm_enc[core].addr_q_is[2] = 0;
+}
+
+static void etm_sync_stream_ex2(int core, int from_overflow, int periodic) {
+    etm_flush_pending_atom(core);
+    int fmt = etm_fmt_enabled();
+    if (from_overflow) {
+        etm_flush_word();
+        etm_overflow_pending = 0; /* allow the resync sequence through */
+        if (fmt) etm_emit_fmt_word(core, 0x7FFF7FFFu); /* HSYNC halfwords */
+        etm_put_byte(core, 0x00u);
+        etm_put_byte(core, 0x05u); /* Overflow extension */
+        etm_put_byte(core, 0x00u);
+        etm_put_byte(core, 0x03u); /* Discard extension */
+    }
+    if (fmt) {
+        etm_emit_fmt_word(core, 0x7FFFFFFFu); /* FSYNC at A-Sync boundary */
+        uint32_t traceid = etm_regs[core][0x040 / 4] & 0x7Fu; /* TRCTRACEIDR */
+        if (traceid)
+            etm_emit_fmt_word(core, (traceid << 1) | 1u);
+    }
+    /* Periodic syncs do not zero-pad before the A-Sync (the pattern
+     * self-synchronises; pad zeros would alias extension headers).
+     * Enable/overflow syncs keep the historical flush. */
+    etm_emit_async_ex(core, !periodic);
+    etm_emit_trace_info(core);
+    etm_enc[core].need_addr = 1;
+    /* Every sync sequence (enable/overflow/periodic) restarts the
+     * cycle-count accumulator; overflow and periodic syncs report
+     * the discarded remainder as U=1 unknown (the enable case has
+     * no remainder). This keeps a periodic sync's tail decodable
+     * exactly like an overflow resync tail. */
+    etm_enc[core].cc_accum = 0;
+    etm_enc[core].sync_bytes = 0;
+    if ((from_overflow || periodic) && etm_cci(core)) etm_emit_cc_unknown(core);
+    if (etm_ts_enabled(core)) etm_emit_timestamp(core);
+}
+static void etm_sync_stream_ex(int core, int from_overflow) {
+    etm_sync_stream_ex2(core, from_overflow, 0);
+}
+static void etm_sync_stream(int core) { etm_sync_stream_ex(core, 0); }
+
+/* TRCSYNCPR periodic synchronisation request (packet boundary). */
+static void etm_periodic_maybe(int core) {
+    if (core < 0 || core > 1 || !etm_on[core]) return;
+    uint32_t p = etm_regs[core][0x034 / 4] & 0x1Fu; /* PERIOD */
+    if (p < 8u || p > 20u) return; /* 0 and reserved: disabled */
+    if (etm_enc[core].sync_bytes < (1u << p)) return;
+    etm_sync_stream_ex2(core, 0, 1);
+}
+
+static void etm_maybe_resync(int core) {
+    if (!etm_overflow_pending || !etm_on[core]) return;
+    if (cs_trace_ctrl & 1u) return; /* FLUSH held: nowhere to resync into */
+    if (cs_trace_n > 2) return;     /* need room for A-sync+TraceInfo+Addr */
+    etm_sync_stream_ex(core, 1);
+}
+
+static void etm_addrq_push(int core, uint32_t addr) {
+    etm_enc_t *e = &etm_enc[core];
+    e->addr_q[2] = e->addr_q[1];
+    e->addr_q_is[2] = e->addr_q_is[1];
+    e->addr_q[1] = e->addr_q[0];
+    e->addr_q_is[1] = e->addr_q_is[0];
+    e->addr_q[0] = addr & ~1u;
+    e->addr_q_is[0] = 1; /* IS1 */
+}
+
+static void etm_emit_long_addr(int core, uint32_t addr) {
+    uint32_t a = addr & ~1u;
+    etm_flush_pending_atom(core);
+    etm_put_byte(core, 0x9Bu); /* Long Address, 32-bit, IS1 (Thumb) */
+    etm_put_byte(core, (uint8_t)((a >> 1) & 0x7Fu));
+    etm_put_byte(core, (uint8_t)((a >> 8) & 0xFFu));
+    etm_put_byte(core, (uint8_t)((a >> 16) & 0xFFu));
+    etm_put_byte(core, (uint8_t)((a >> 24) & 0xFFu));
+    etm_enc[core].need_addr = 0;
+    etm_addrq_push(core, a);
+}
+
+/* BB=0 compressed target address: Exact Match, else Short IS1 when
+ * bits above 15 match address_regs[0], else Long IS1 (IHI0064
+ * §6.4.12). The caller has already established this target needs an
+ * address element (indirect branch); direct taken branches in BB=0
+ * emit none. */
+static void etm_emit_addr_compressed(int core, uint32_t addr) {
+    uint32_t a = addr & ~1u;
+    etm_flush_pending_atom(core);
+    for (int qe = 0; qe < 3; qe++) {
+        if (etm_enc[core].addr_q_is[qe] == 1 &&
+            etm_enc[core].addr_q[qe] == a) {
+            etm_put_byte(core, (uint8_t)(0x90u | (uint32_t)qe)); /* Exact */
+            etm_enc[core].need_addr = 0;
+            etm_addrq_push(core, a);
+            return;
+        }
+    }
+    uint32_t q0 = etm_enc[core].addr_q[0];
+    if ((a & ~0xFFFFu) == (q0 & ~0xFFFFu)) {
+        etm_put_byte(core, 0x96u); /* Short Address IS1 */
+        if ((a & 0xFF00u) == (q0 & 0xFF00u)) {
+            etm_put_byte(core, (uint8_t)((a >> 1) & 0x7Fu)); /* C=0 */
+        } else {
+            etm_put_byte(core, (uint8_t)(((a >> 1) & 0x7Fu) | 0x80u)); /* C=1 */
+            etm_put_byte(core, (uint8_t)((a >> 8) & 0xFFu));
+        }
+        etm_enc[core].need_addr = 0;
+        etm_addrq_push(core, a);
+        return;
+    }
+    etm_emit_long_addr(core, a);
+}
+
+/* Taken-branch target address element: Long broadcast in BB=1,
+ * compressed in BB=0. */
+static void etm_emit_branch_addr(int core, uint32_t addr) {
+    if (etm_bb(core))
+        etm_emit_long_addr(core, addr);
+    else
+        etm_emit_addr_compressed(core, addr);
+}
+
+/* Atom element. batchable=1: hold/paired as Atom F2 when BB=0
+ * (see encoder comment); flushes any held atom first otherwise. */
+static void etm_emit_atom_ex(int core, int is_e, int batchable) {
+    if (batchable && !etm_bb(core)) {
+        if (etm_enc[core].pend_atom < 0) {
+            etm_enc[core].pend_atom = is_e;
+            return;
+        }
+        int first = etm_enc[core].pend_atom;
+        etm_enc[core].pend_atom = -1;
+        etm_atom_guard = 1;
+        etm_put_byte(core, (uint8_t)(0xD8u /* Atom F2: 0b110110xx */
+                                     | (uint32_t)first
+                                     | ((uint32_t)is_e << 1)));
+        etm_atom_guard = 0;
+        return;
+    }
+    etm_flush_pending_atom(core);
+    etm_put_byte(core, is_e ? 0xF7u : 0xF6u); /* Atom Format 1 */
+}
+
+static void etm_emit_cc(int core) {
+    etm_flush_pending_atom(core);
+    uint32_t thresh = etm_cc_threshold(core);
+    uint32_t field = etm_enc[core].cc_accum - thresh;
+    etm_put_byte(core, 0x0Eu); /* Cycle Count Format 1, COUNT present */
+    etm_put_cont(core, field > ETM_CC_FIELD_MAX ? ETM_CC_FIELD_MAX : field);
+    etm_enc[core].cc_accum = 0;
+}
+
+static void etm_cc_maybe_flush(int core) {
+    if (!etm_cci(core) || !etm_enc[core].cc_accum) return;
+    if (etm_enc[core].cc_accum >= etm_cc_threshold(core))
+        etm_emit_cc(core);
+}
+
+/* ---- formatter subset, timestamps, unknown cycle count ------------- */
+static uint64_t ts_now(void); /* defined with the TSGEN model below */
+
+static int etm_ts_enabled(int core) {
+    if (!((etm_regs[core][0x010 / 4] >> 11) & 1u)) return 0; /* CONFIGR.TS */
+    if (!(etm_regs[core][0x030 / 4] & 0x9Fu)) return 0; /* TSCTLR EVENT */
+    return (ts_cntcr & 1u) != 0;                      /* TSGEN CNTCR.EN */
+}
+static int etm_fmt_enabled(void) {
+    return (cs_store[8][0x304 / 4] & 1u) != 0; /* TPIU FFCR.EnFmt */
+}
+
+/* Emit one 32-bit-aligned formatter marker word (FSYNC/HSYNC/TraceID
+ * subset; see the encoder comment). Zero-pads any partial word first
+ * exactly like etm_emit_async_ex() does at a resync. */
+static void etm_emit_fmt_word(int core, uint32_t w) {
+    etm_flush_word();
+    etm_put_byte(core, (uint8_t)(w & 0xFFu));
+    etm_put_byte(core, (uint8_t)((w >> 8) & 0xFFu));
+    etm_put_byte(core, (uint8_t)((w >> 16) & 0xFFu));
+    etm_put_byte(core, (uint8_t)((w >> 24) & 0xFFu));
+    etm_flush_word();
+}
+
+/* Timestamp packet (IHI0064 §6.4): header 0x02|N, N=1 when cycle
+ * counting is on (COUNT section follows the TS section). */
+static void etm_emit_timestamp(int core) {
+    etm_flush_pending_atom(core);
+    uint64_t ts = ts_now();
+    int cci = etm_cci(core);
+    etm_put_byte(core, cci ? 0x03u : 0x02u);
+    for (int shift = 0;; shift += 7) {
+        if (shift == 56) { /* 9th group: full TS[63:56] byte, no C bit */
+            etm_put_byte(core, (uint8_t)((ts >> 56) & 0xFFu));
+            break;
+        }
+        uint8_t b = (uint8_t)((ts >> shift) & 0x7Fu);
+        if ((ts >> (shift + 7)) != 0) {
+            etm_put_byte(core, (uint8_t)(b | 0x80u));
+        } else {
+            etm_put_byte(core, b);
+            break;
+        }
+    }
+    if (cci) /* COUNT: raw accumulator, not threshold-offset, and the
+              * cumulative total is untouched (IHI0064 note) */
+        etm_put_cont(core, etm_enc[core].cc_accum);
+}
+
+/* Cycle Count Format 1 with U=1 (unknown): single byte 0x0F because
+ * COMMOPT=1 (no COMMIT section) and U=1 (no COUNT section). */
+static void etm_emit_cc_unknown(int core) {
+    etm_flush_pending_atom(core);
+    etm_put_byte(core, 0x0Fu);
+}
+
+int etm_core_enabled(int core) {
+    if (core < 0 || core > 1) return 0;
+    return etm_on[core];
+}
+
+int etm_should_stall(int core) {
+    if (core < 0 || core > 1 || !etm_on[core]) return 0;
+    uint32_t sc = etm_regs[core][0x02C / 4]; /* TRCSTALLCTLR */
+    if (!(sc & 0x100u)) return 0;            /* ISTALL */
+    int level = (int)((sc >> 2) & 3u);
+    int eff = cs_trace_n + (etm_word_n ? 1 : 0);
+    int thresh = 5 - level; /* reserve 3+LEVEL words of the 8-word FIFO */
+    if (thresh < 2) thresh = 2;
+    return eff >= thresh;
+}
+
+void etm_observe_idle_wake(int core) {
+    if (core < 0 || core > 1 || !etm_on[core]) return;
+    etm_maybe_resync(core);
+    etm_cc_maybe_flush(core);
+    if (etm_cci(core)) etm_emit_cc_unknown(core);
+    etm_enc[core].cc_accum = 0;
+    if (etm_ts_enabled(core)) etm_emit_timestamp(core);
+    /* no word flush: keep packing (a pad zero would alias an
+     * extension packet header for a following Discard/A-Sync) */
+    etm_funnel_drain();
+}
+
+/* 0 = other, 1 = conditional branch */
+static int etm_classify(uint16_t up, uint16_t lo, int is32) {
+    if (!is32) {
+        if ((up & 0xF000u) == 0xD000u && ((up >> 8) & 0xFu) < 14u) return 1;
+        if ((up & 0xF500u) == 0xB100u) return 1; /* CBZ/CBNZ */
+        return 0;
+    }
+    if ((up & 0xF800u) == 0xF000u && (lo & 0xD000u) == 0x8000u &&
+        ((lo >> 12) & 1u) == 0 && ((up >> 6) & 0xFu) < 14u)
+        return 1; /* Bcond T3 (T4 B/BL/BLX have bit12 = 1) */
+    return 0;
+}
+
+/* Direct (target derivable from the encoding alone) vs indirect
+ * taken discontinuity, for the BB=0 profile. Conservative: anything
+ * not recognised here is treated as indirect (address emitted). */
+static int etm_is_direct_branch(uint16_t up, uint16_t lo, int is32) {
+    if (!is32) {
+        if ((up & 0xF000u) == 0xD000u && ((up >> 8) & 0xFu) < 14u)
+            return 1; /* Bcond */
+        if ((up & 0xF500u) == 0xB100u) return 1; /* CBZ/CBNZ */
+        if ((up & 0xF800u) == 0xE000u) return 1; /* B (unconditional) */
+        return 0;
+    }
+    if ((up & 0xF800u) == 0xF000u &&
+        ((lo & 0xC000u) == 0x8000u || (lo & 0xC000u) == 0xC000u))
+        return 1; /* Bcond.W / B.W / BL / BLX-immediate (hw1 11110) */
+    return 0;
+}
+
+void etm_observe_retire(int core, uint32_t pc, uint32_t next_pc,
+                        uint32_t cycles, uint16_t instr, int is32,
+                        uint16_t instr2, int predicated_off) {
+    if (core < 0 || core > 1 || !etm_on[core]) return;
+    etm_maybe_resync(core);
+    etm_enc[core].cc_accum += cycles;
+    if (etm_enc[core].need_addr)
+        etm_emit_long_addr(core, pc);
+    if (etm_cci(core) &&
+        etm_enc[core].cc_accum >= etm_cc_threshold(core) &&
+        etm_enc[core].cc_accum - etm_cc_threshold(core) > ETM_CC_FIELD_MAX)
+        etm_emit_cc(core);
+    if (predicated_off) {
+        etm_periodic_maybe(core);
+        etm_funnel_drain();
+        return;
+    }
+    uint32_t seq = pc + (is32 ? 4u : 2u);
+    int taken_discont = (next_pc != seq && next_pc != pc);
+    int bb = etm_bb(core);
+    if (etm_classify(instr, instr2, is32)) {
+        if (taken_discont) {
+            if (bb) etm_emit_long_addr(core, next_pc); /* broadcast */
+            /* BB=0 direct taken: no address packet (decoder-side) */
+            etm_emit_atom_ex(core, 1, 1);
+        } else if (next_pc == seq) {
+            etm_emit_atom_ex(core, 0, 1);
+        } else {
+            etm_periodic_maybe(core);
+            etm_funnel_drain();
+            return; /* stalled/repeated: not retired */
+        }
+    } else if (taken_discont) {
+        /* Unconditional direct/indirect branch, load/pop/mov to PC,
+         * BL/BLX/BX and function returns all land here. */
+        int direct = etm_is_direct_branch(instr, instr2, is32);
+        if (bb || !direct)
+            etm_emit_branch_addr(core, next_pc);
+        etm_emit_atom_ex(core, 1, direct && !bb);
+    } else {
+        etm_periodic_maybe(core);
+        etm_funnel_drain();
+        return;
+    }
+    etm_cc_maybe_flush(core);
+    etm_periodic_maybe(core);
+    etm_funnel_drain();
+}
+
+/* RV32 retirement (rv_cpu.c wrapper): same packet subset as the M33
+ * path, with the branch class supplied by the caller (RISC-V has no
+ * Thumb encoding to classify from here). Addresses reuse the IS1
+ * Long Address encoding; RV PCs are 2-byte aligned so addr[0]=0.
+ * kind (etm_observe_rv_retire_ex): 0 = other discontinuity (address
+ * emitted), 1 = conditional branch, 2 = direct unconditional
+ * (JAL/C.J/C.JAL), 3 = indirect (JALR/C.JR/C.JALR/return). In BB=0,
+ * kinds 1/2 taken emit no address (direct, decoder-derived) and
+ * kinds 0/3 emit a compressed address. */
+void etm_observe_rv_retire_ex(int core, uint32_t pc, uint32_t next_pc,
+                              uint32_t cycles, int size, int kind) {
+    if (core < 0 || core > 1 || !etm_on[core]) return;
+    etm_maybe_resync(core);
+    etm_enc[core].cc_accum += cycles;
+    if (etm_enc[core].need_addr)
+        etm_emit_long_addr(core, pc);
+    if (etm_cci(core) &&
+        etm_enc[core].cc_accum >= etm_cc_threshold(core) &&
+        etm_enc[core].cc_accum - etm_cc_threshold(core) > ETM_CC_FIELD_MAX)
+        etm_emit_cc(core);
+    uint32_t seq = pc + (uint32_t)size;
+    int taken_discont = (next_pc != seq && next_pc != pc);
+    int bb = etm_bb(core);
+    if (kind == 1) { /* conditional */
+        if (taken_discont) {
+            if (bb) etm_emit_long_addr(core, next_pc);
+            etm_emit_atom_ex(core, 1, 1);
+        } else if (next_pc == seq) {
+            etm_emit_atom_ex(core, 0, 1);
+        } else {
+            etm_periodic_maybe(core);
+            etm_funnel_drain();
+            return; /* stalled/repeated: not retired */
+        }
+    } else if (taken_discont) {
+        int direct = (kind == 2);
+        if (bb || !direct)
+            etm_emit_branch_addr(core, next_pc);
+        etm_emit_atom_ex(core, 1, direct && !bb);
+    } else {
+        etm_periodic_maybe(core);
+        etm_funnel_drain();
+        return;
+    }
+    etm_cc_maybe_flush(core);
+    etm_periodic_maybe(core);
+    etm_funnel_drain();
+}
+
+/* Legacy wrapper: cond_branch=1 -> conditional, else indirect/other
+ * (address emitted in both BB modes, as before this extension). */
+void etm_observe_rv_retire(int core, uint32_t pc, uint32_t next_pc,
+                           uint32_t cycles, int size, int cond_branch) {
+    etm_observe_rv_retire_ex(core, pc, next_pc, cycles, size,
+                             cond_branch ? 1 : 3);
+}
+
+void etm_observe_exception_entry(int core, uint32_t vector_num,
+                                 uint32_t return_pc, uint32_t handler_pc) {
+    etm_exc_seq++;
+    if (core < 0 || core > 1 || !etm_on[core]) return;
+    etm_maybe_resync(core);
+    etm_cc_maybe_flush(core);
+    etm_put_byte(core, 0x06u); /* Exception */
+    int ext = vector_num > 31u;
+    etm_put_byte(core, (uint8_t)(((vector_num & 0x1Fu) << 1) | 0x01u |
+                                (ext ? 0x80u : 0u)));
+    if (ext) etm_put_byte(core, (uint8_t)((vector_num >> 5) & 0x1Fu));
+    etm_emit_long_addr(core, return_pc);  /* preferred exception return */
+    etm_emit_long_addr(core, handler_pc);
+    if (etm_ts_enabled(core)) etm_emit_timestamp(core);
+    etm_cc_maybe_flush(core);
+    etm_periodic_maybe(core);
+    etm_funnel_drain();
+}
+
+void etm_observe_exception_return(int core, uint32_t return_pc) {
+    etm_exc_seq++;
+    if (core < 0 || core > 1 || !etm_on[core]) return;
+    etm_maybe_resync(core);
+    etm_cc_maybe_flush(core);
+    etm_flush_pending_atom(core);
+    etm_put_byte(core, 0x07u); /* Exception Return */
+    etm_emit_long_addr(core, return_pc);
+    if (etm_ts_enabled(core)) etm_emit_timestamp(core);
+    etm_cc_maybe_flush(core);
+    etm_periodic_maybe(core);
+    etm_funnel_drain();
+}
+
+static void etm_set_on(int core, int on) {
+    etm_on[core] = on;
+    etm_trace_active = etm_on[0] || etm_on[1];
+}
+
+/* ID block (0xFA0..0xFFC) for SoC-window components.
+ * kind: 0=ROM table, 1=generic class-9, 2=CTI (per-core datasheet
+ * values; SoC CTI use is UNVERIFIED). Returns 1 if handled. */
+static int cs_id_read(int kind, uint32_t off, uint32_t *out) {
+    static const uint8_t cidr9[4] = {0x0D, 0x90, 0x05, 0xB1};
+    static const uint8_t cidr_rom[4] = {0x0D, 0x10, 0x05, 0xB1}; /* class 1 */
+    switch (off) {
+    case 0xFA0: *out = 0; return 1;                  /* CLAIMSET */
+    case 0xFA4: *out = 0; return 1;                  /* CLAIMCLR */
+    case 0xFB4: *out = 0; return 1;                  /* LSR (unlocked) */
+    case 0xFB8: /* AUTHSTATUS: ROM TRM summary reset 0x8; others the
+                  standard all-levels-enabled encoding 0xAA (UNVERIFIED) */
+        *out = (kind == 0) ? 0x08u : 0xAAu; return 1;
+    case 0xFBC: /* DEVARCH */
+        *out = (kind == 0) ? 0x47700AF7u : 0; return 1;
+    case 0xFC8: *out = (kind == 0) ? 0x20u : 0; return 1; /* DEVID */
+    case 0xFCC: /* DEVTYPE */
+        *out = (kind == 2) ? 0x14u : 0; return 1;
+    case 0xFD0: *out = 0x04u; return 1;              /* PIDR4 DES_2=4 */
+    case 0xFD4: case 0xFD8: case 0xFDC: *out = 0; return 1; /* PIDR5-7 */
+    case 0xFE0: /* PIDR0 */
+        *out = (kind == 0) ? 0xE3u : (kind == 2) ? 0x21u : 0u; return 1;
+    case 0xFE4: /* PIDR1: DES_0=0xB; rom part hi 4, CTI part hi 0xD */
+        *out = (kind == 0) ? 0xB4u : (kind == 2) ? 0xBDu : 0xB0u; return 1;
+    case 0xFE8: /* PIDR2: JEDEC=1, DES_1=3, REVISION (rom 7 per TRM
+                   summary, CTI 0 per datasheet, generic 0 UNVERIFIED) */
+        *out = (kind == 0) ? 0x7Bu : 0x0Bu; return 1;
+    case 0xFEC: *out = 0; return 1;                  /* PIDR3 */
+    case 0xFF0: case 0xFF4: case 0xFF8: case 0xFFC:
+        *out = (kind == 0 ? cidr_rom : cidr9)[(off - 0xFF0) / 4];
+        return 1;
+    default: return 0;
+    }
+}
+
+static uint32_t cti_read(cti_state_t *c, uint32_t off) {
+    switch (off) {
+    case 0x000: return 0; /* CTICONTROL GLBEN storage is in cs_store */
+    case 0x014: return c->app & 0xFu;
+    case 0x018: case 0x01C: case 0x010: return 0;
+    case 0x130: return c->trigin & 0xFFu;
+    case 0x134: return c->trigout_latched & 0xFFu;
+    case 0x138: return (c->chin_it | c->app) & 0xFu;
+    case 0x13C: return c->chout & 0xFu;
+    case 0x140: return c->gate & 0xFu;
+    case 0xEE4: return c->chin_it & 0xFu;   /* ITCHOUT reads driven ch */
+    case 0xEF4: return c->chin_it & 0xFu;
+    case 0xEF8: return c->trigin & 0xFFu;
+    default:
+        if (off >= 0x020 && off < 0x040) return c->inen[(off - 0x020) / 4] & 0xFu;
+        if (off >= 0x0A0 && off < 0x0C0) return c->outen[(off - 0x0A0) / 4] & 0xFu;
+        return 0;
+    }
+}
+static void cti_write(cti_state_t *c, uint32_t off, uint32_t val) {
+    switch (off) {
+    case 0x010: /* INTACK: clear acked trigout bits */
+        c->trigout_latched &= ~(val & 0xFFu); break;
+    case 0x014: c->app |= val & 0xFu; cti_recompute(c); break;
+    case 0x018: c->app &= ~(val & 0xFu); cti_recompute(c); break;
+    case 0x01C: { /* APPPULSE: transient channel pulse -> trigouts */
+        uint32_t save = c->app; c->app |= val & 0xFu; cti_recompute(c);
+        c->app = save; break; }
+    case 0x130: case 0x134: case 0x138: case 0x13C: break; /* RO status */
+    case 0x140: c->gate = val & 0xFu; cti_recompute(c); break;
+    case 0xEE4: c->chin_it = val & 0xFu; cti_recompute(c); break;
+    case 0xEF4: c->chin_it = val & 0xFu; cti_recompute(c); break;
+    case 0xEF8: c->trigin = val & 0xFFu; cti_recompute(c); break;
+    default:
+        if (off >= 0x020 && off < 0x040) { c->inen[(off - 0x020) / 4] = val & 0xFu; cti_recompute(c); }
+        else if (off >= 0x0A0 && off < 0x0C0) { c->outen[(off - 0x0A0) / 4] = val & 0xFu; cti_recompute(c); }
+        break;
+    }
+}
+
+static uint64_t ts_now(void) {
+    if (!ts_inited) return ts_cnt_latch;
+    if (!(ts_cntcr & 1u)) return ts_cnt_latch;
+    if (timer_state.time_us < ts_cnt_last_us) {
+        ts_cnt_last_us = timer_state.time_us;
+        return ts_cnt_latch;
+    }
+    return ts_cnt_latch + (timer_state.time_us - ts_cnt_last_us);
+}
+static void ts_latch(void) {
+    ts_cnt_latch = ts_now();
+    ts_cnt_last_us = timer_state.time_us;
+}
+
+static uint32_t cs_window_read(uint32_t addr) {
+    uint32_t off_all = addr - CS_BASE;
+    int sub = (int)(off_all >> 12);
+    uint32_t off = off_all & 0xFFFu;
+    uint32_t v;
+    switch (sub) {
+    case 0: /* ROM table */
+        if (off < 0x40) { /* ROMENTRYs for Fig.10 topology offsets */
+            static const uint16_t ent_off[7] = {0x2000,0x4000,0x6000,0x7000,0x8000,0x9000,0xA000};
+            int i = (int)(off / 4);
+            return i < 7 ? (uint32_t)ent_off[i] | 1u : 0;
+        }
+        if (off == 0xC00) return 1; /* PRIDR0 (ARM ROM TRM summary) */
+        if (cs_id_read(0, off, &v)) return v;
+        return 0;
+    case 6: /* timestamp generator */
+        if (!ts_inited) { ts_cnt_last_us = timer_state.time_us; ts_inited = 1; }
+        switch (off) {
+        case 0x000: return ts_cntcr;
+        case 0x004: return 0; /* CNTSR */
+        case 0x008: return (uint32_t)ts_now();
+        case 0x00C: return (uint32_t)(ts_now() >> 32);
+        default: break;
+        }
+        if (cs_id_read(1, off, &v)) return v;
+        return 0;
+    case 7: /* ATB funnel */
+        if (off == 0x000) return cs_store[sub][0];      /* FUNCTL */
+        if (cs_id_read(1, off, &v)) return v;
+        return off < 0x100 ? cs_store[sub][off / 4] : 0; /* PRICLT etc */
+    case 8: /* TPIU */
+        if (off == 0x000) return 0x8000000Bu; /* SSPSR sizes 32,4,2,1; bit map UNVERIFIED */
+        if (off == 0x300) /* FFSR: FT_STOPPED bit1 when formatter off */
+            return (cs_store[sub][0x304/4] & 1u) ? 0 : 2u;
+        if (cs_id_read(1, off, &v)) return v;
+        if (off == 0x304) return cs_store[sub][0x304/4]; /* FFCR */
+        return off < 0x500 ? cs_store[sub][(off / 4) & 63] : 0;
+    case 9: /* SoC CTI */
+        if (off == 0x000) return cs_store[sub][0]; /* CTICONTROL */
+        if (off >= 0xFA0) {
+            if (off == 0xFA0) return cti_st[0].claimset & 0xFu;
+            if (cs_id_read(2, off, &v)) return v;
+            return 0;
+        }
+        return cti_read(&cti_st[0], off);
+    default: /* AHB-APs (2,4), RV APB-AP (10), reserved: storage + IDs */
+        if (off >= 0xFA0 && cs_id_read(1, off, &v)) return v;
+        return off < 0x100 ? cs_store[sub][off / 4] : 0;
+    }
+}
+
+static void cs_window_write(uint32_t addr, uint32_t val) {
+    uint32_t off_all = addr - CS_BASE;
+    int sub = (int)(off_all >> 12);
+    uint32_t off = off_all & 0xFFFu;
+    switch (sub) {
+    case 0: return; /* ROM table entries + ID are RO */
+    case 6:
+        if (!ts_inited) { ts_cnt_last_us = timer_state.time_us; ts_inited = 1; }
+        switch (off) {
+        case 0x000: ts_latch(); ts_cntcr = val & 3u; break; /* ENABLE|DIGEN-ish */
+        case 0x004: break;
+        case 0x008: ts_latch(); ts_cnt_latch = (ts_cnt_latch & ~0xFFFFFFFFull) | val;
+            ts_cnt_last_us = timer_state.time_us; break;
+        case 0x00C: ts_latch(); ts_cnt_latch = (ts_cnt_latch & 0xFFFFFFFFull) | ((uint64_t)val << 32);
+            ts_cnt_last_us = timer_state.time_us; break;
+        default: break;
+        }
+        return;
+    case 7:
+        if (off == 0x000) cs_store[sub][0] = val & 0xFFFu; /* FUNCTL */
+        else if (off < 0x100) cs_store[sub][off / 4] = val;
+        return;
+    case 8:
+        if (off == 0x000) return; /* SSPSR RO */
+        if (off == 0x304) cs_store[sub][0x304/4] = val & 0x1073u; /* FFCR */
+        else if (off < 0x500 && off < 0x100) cs_store[sub][off / 4] = val;
+        else if (off >= 0x100 && off < 0x500) cs_store[sub][(off >> 2) & 63] = val;
+        return;
+    case 9:
+        if (off == 0x000) cs_store[sub][0] = val & 1u;
+        else if (off < 0xFA0) cti_write(&cti_st[0], off, val);
+        else if (off == 0xFB0) cs_locked[sub] = (val != 0xC5ACCE55u);
+        else if (off == 0xFA0) cti_st[0].claimset |= val & 0xFu;
+        else if (off == 0xFA4) cti_st[0].claimset &= ~(val & 0xFu);
+        else if (off == 0xFB4) cs_locked[sub] = (val & 2u) != 0;
+        return;
+    default:
+        if (off < 0x100) cs_store[sub][off / 4] = val;
+        return;
+    }
+}
+
+/* ---- ETM (ETMv4 "Teal"/M33, core-private 0xE0041000) ------------- *
+ * Reset/ID values from RP2350 datasheet §3.7 Tables 275-327
+ * (offsets there are E0000000-relative; subtract 0x41000).
+ * TRCSTATR.IDLE/PMSTABLE are dynamic: IDLE=1 & PMSTABLE=1 while
+ * TRCPRGCTLR.EN=0 (czietz polls IDLE after stopping), PMSTABLE
+ * stays 1 in this model. Implemented: control/config storage with
+ * datasheet masks, ID/auth/arch readbacks, LAR/LSR lock basics,
+ * claim tags. Trace packet generation IS implemented for the M33
+ * retirement path (separate subset; see the ETMv4 encoder comment
+ * above coresight_trace_fifo_level() for the exact packet subset
+ * and omitted funnel/TPIU formatter transforms): enabling
+ * TRCPRGCTLR emits A-sync + Trace Info into the trace FIFO, taken
+ * branches/exceptions are broadcast, and the FIFO FLUSH bit still
+ * gates capture (FLUSH resets held, so enabling before clearing
+ * FLUSH drops packets and resyncs once FLUSH clears). Implemented
+ * since: stall-on-FIFO-full (TRCSTALLCTLR.ISTALL), timestamp
+ * packets (TRCCONFIGR.TS + TRCTSCTLR + TSGEN-gated), U=1 cycle
+ * count after overflow/WFI wake, formatter FSYNC/HSYNC/TraceID
+ * marker subset (FFCR.EnFmt-gated), Trace Info re-emission on
+ * CONFIGR/CCCCTLR change while enabled (documented deviation),
+ * ROM-intercept and WFI-wake tracing, and RV32-core tracing via
+ * the rv_cpu.c retirement wrapper. Also implemented: periodic
+ * A-Sync via TRCSYNCPR.PERIOD, Short/Exact-Match compression and
+ * Atom F2 batching in the TRCCONFIGR.BB=0 profile, and dual-core
+ * funnel staging/arbitration with TraceID-on-switch (see the
+ * encoder comment for the exact subset and gates). NOT
+ * implemented: OS-programme-flow/external-output signalling,
+ * data trace, context packets, full 16-byte formatter framing
+ * / CSPSR repacking, Atom F3-F6, compression of exception/sync
+ * addresses (see the encoder comment). ITM stimulus at
+ * 0xE0000000 is likewise unmodelled. */
+int etm_match(uint32_t addr) {
+    return (addr >= 0xE0041000u && addr < 0xE0042000u) ||
+           (addr >= 0xE0042000u && addr < 0xE0043000u);
+}
+
+static int etm_id_read(uint32_t off, uint32_t *out) {
+    switch (off) {
+    case 0x180: case 0x184: case 0x188: case 0x18C: *out = 0; return 1;
+    case 0x190: *out = 1; return 1; /* TRCIDR12 NUMCONDKEY */
+    case 0x194: *out = 0; return 1; /* TRCIDR13 */
+    case 0x1C0: *out = 0; return 1; /* TRCIMSPEC */
+    case 0x1E0: *out = 0x280006E1u; return 1; /* TRCIDR0 T.293 */
+    case 0x1E4: *out = 0x4100F421u; return 1; /* TRCIDR1 T.294 */
+    case 0x1E8: *out = 0x00000004u; return 1; /* TRCIDR2 T.295 */
+    case 0x1EC: *out = 0x0F090004u; return 1; /* TRCIDR3 T.296 */
+    case 0x1F0: *out = 0x00114000u; return 1; /* TRCIDR4 T.297 */
+    case 0x1F4: *out = 0x90CC0004u; return 1; /* TRCIDR5 T.298 */
+    case 0x1F8: case 0x1FC: *out = 0; return 1; /* TRCIDR6/7 reserved */
+    case 0xFA0: case 0xFA4: case 0xFB0: case 0xFB4:
+    case 0xFB8: case 0xFBC: case 0xFC8: case 0xFCC:
+    case 0xFD0: case 0xFD4: case 0xFD8: case 0xFDC:
+    case 0xFE0: case 0xFE4: case 0xFE8: case 0xFEC:
+    case 0xFF0: case 0xFF4: case 0xFF8: case 0xFFC: {
+        /* shared ID offsets; values handled by caller for FA0/FB4 */
+        static const uint32_t idtab[][2] = {
+            {0xFB8, 0x00000000u}, /* AUTHSTATUS T.312 (all fields 0) */
+            {0xFBC, 0x47724A13u}, /* DEVARCH T.313 */
+            {0xFC8, 0x00000000u}, /* DEVID T.314: reserved in M33 ETM */
+            {0xFCC, 0x00000013u}, /* DEVTYPE T.315 */
+            {0xFD0, 0x00000004u}, {0xFD4, 0}, {0xFD8, 0}, {0xFDC, 0},
+            {0xFE0, 0x00000021u}, {0xFE4, 0x000000BDu},
+            {0xFE8, 0x0000002Bu}, {0xFEC, 0},
+            {0xFF0, 0x0Du}, {0xFF4, 0x90u}, {0xFF8, 0x05u}, {0xFFC, 0xB1u},
+        };
+        for (size_t i = 0; i < sizeof(idtab)/sizeof(idtab[0]); i++)
+            if (idtab[i][0] == off) { *out = idtab[i][1]; return 1; }
+        return 0;
+    }
+    default: return 0;
+    }
+}
+
+static int etm_core(void) {
+    int c = get_active_core();
+    return (c < 0 || c > 1) ? 0 : c;
+}
+
+uint32_t etm_read(uint32_t addr) {
+    cs_ensure_init();
+    uint32_t off = addr & 0xFFFu;
+    if (addr >= 0xE0042000u) { /* per-core CTI: datasheet §3.7 CTI */
+        int slot = 1 + etm_core();
+        if (off >= 0xFA0) {
+            uint32_t v;
+            if (off == 0xFA0) return cti_st[slot].claimset & 0xFu;
+            if (off == 0xFBC) return 0x47701A14u; /* DEVARCH T.344 */
+            if (off == 0xFC8) return 0x00040800u; /* DEVID T.345 */
+            if (cs_id_read(2, off, &v)) return v;
+            return 0;
+        }
+        if (off == 0x000) return cs_store[1 + etm_core()][0];
+        return cti_read(&cti_st[slot], off);
+    }
+    int core = etm_core();
+    if (off == 0x00C) /* TRCSTATR */
+        return 2u | ((etm_regs[core][0x004/4] & 1u) ? 0u : 1u);
+    if (off == 0x034) return etm_regs[core][0x034 / 4] & 0x1Fu; /* TRCSYNCPR PERIOD (reset 0x0A, datasheet T.282; writable in this model, see encoder comment) */
+    if (off == 0xFB4) return etm_locked[core] ? 2u : 0u; /* TRCOSLSR-ish LSR */
+    if (off == 0xFA4) return etm_regs[core][0xFA4/4];
+    uint32_t v;
+    if (etm_id_read(off, &v)) return v;
+    if (off == 0xFF0) return 0x0Du;
+    return etm_regs[core][off / 4];
+}
+
+void etm_write(uint32_t addr, uint32_t val) {
+    cs_ensure_init();
+    uint32_t off = addr & 0xFFFu;
+    if (addr >= 0xE0042000u) {
+        int slot = 1 + etm_core();
+        if (off == 0x000) cs_store[1 + etm_core()][0] = val & 1u;
+        else if (off < 0xFA0) cti_write(&cti_st[slot], off, val);
+        else if (off == 0xFB0) etm_locked[etm_core()] = (val != 0xC5ACCE55u);
+        else if (off == 0xFA0) cti_st[slot].claimset |= val & 0xFu;
+        else if (off == 0xFA4) cti_st[slot].claimset &= ~(val & 0xFu);
+        return;
+    }
+    int core = etm_core();
+    uint32_t v;
+    if (etm_id_read(off, &v) && off >= 0x180) {
+        if (off == 0xFA0) etm_regs[core][off/4] |= val & 0xFu;
+        else if (off == 0xFA4) etm_regs[core][0xFA0/4] &= ~(val & 0xFu);
+        else if (off == 0xFB0) etm_locked[core] = (val != 0xC5ACCE55u);
+        return; /* ID/LAR-class regs: no plain storage */
+    }
+    switch (off) {
+    case 0x004: { /* TRCPRGCTLR: 0->1 syncs the stream, 1->0 discards+flushes */
+        uint32_t old_en = etm_regs[core][off / 4] & 1u;
+        uint32_t new_en = val & 1u;
+        etm_regs[core][off / 4] = new_en;
+        if (!old_en && new_en) {
+            etm_set_on(core, 1);
+            etm_overflow_pending = 0;
+            etm_enc[core].pend_atom = -1;
+            if (etm_on[0] && etm_on[1]) etm_stage_len[core] = 0;
+            etm_sync_stream(core);
+            etm_funnel_drain();
+        } else if (old_en && !new_en) {
+            etm_cc_maybe_flush(core);
+            etm_flush_pending_atom(core);
+            etm_funnel_drain(); /* release staged bytes while still dual-on */
+            etm_set_on(core, 0);
+            if (!etm_overflow_pending) {
+                etm_put_byte(core, 0x00u);
+                etm_put_byte(core, 0x03u); /* Discard (extension) */
+                etm_flush_word();
+            }
+            etm_enc[core].cc_accum = 0;
+            etm_enc[core].need_addr = 0;
+            etm_enc[core].pend_atom = -1;
+            etm_enc[core].sync_bytes = 0;
+        }
+        break;
+    }
+    case 0x010: { /* CONFIGR: re-emit Trace Info if changed while on
+                   * (documented deviation; see encoder comment) */
+        uint32_t oldv = etm_regs[core][off / 4];
+        uint32_t newv = val & 0x1FF8u;
+        etm_regs[core][off / 4] = newv;
+        if (etm_on[core] && newv != oldv) {
+            etm_maybe_resync(core);
+            etm_emit_trace_info(core); /* no word flush: a pad zero here
+                                        * would alias an extension header */
+            etm_funnel_drain();
+        }
+        break;
+    }
+    case 0x034: { /* TRCSYNCPR.PERIOD: accept spec-valid encodings
+                   * (0 = disabled, 8..20); reserved encodings are
+                   * ignored (previous value retained -- this also
+                   * preserves the datasheet RO-0x0A readback when
+                   * software probes the register with 0x1FF). */
+        uint32_t p = val & 0x1Fu;
+        if (p == 0 || (p >= 8u && p <= 20u))
+            etm_regs[core][off / 4] = p;
+        break;
+    }
+    case 0x02C: etm_regs[core][off / 4] = val & 0x10Cu; break;   /* STALLCTLR */
+    case 0x038: { /* CCCCTLR: same re-emit rule (threshold is in the
+                   * Trace Info CYCT section only when CCI is set) */
+        uint32_t oldv = etm_regs[core][off / 4];
+        uint32_t newv = val & 0xFFFu;
+        etm_regs[core][off / 4] = newv;
+        if (etm_on[core] && newv != oldv && etm_cci(core)) {
+            etm_maybe_resync(core);
+            etm_emit_trace_info(core); /* no word flush (see CONFIGR) */
+            etm_funnel_drain();
+        }
+        break;
+    }
+    case 0x140: etm_regs[core][off/4] = val & 0xFFFFu; break;  /* CNTRLDVR0 */
+    case 0x310: etm_regs[core][off/4] = val & 0x8u; break;     /* PDCR.PU */
+    default: etm_regs[core][off/4] = val; break;
+    }
+}
+
+/* ---- stubwin dispatch (ACCESSCTRL/GLITCH keep old storage) ------ */
 int stubwin_match(uint32_t addr) {
     uint32_t base = addr & ~0xFFFFu;
-    return (base == 0x40060000u || base == 0x40158000u || base == 0x40140000u);
+    if (base == 0x40060000u || base == 0x40158000u) return 1;
+    if (base == 0x40140000u) return 1; /* whole CORESIGHT_PERIPH window */
+    return (addr >= CS_TRACE_BASE && addr < CS_TRACE_BASE + 0x1000u);
 }
 
 uint32_t stubwin_read(uint32_t addr) {
-    uint32_t base = addr & ~0xFFFFu;
-    int w = (base == 0x40060000u) ? 0 : (base == 0x40158000u) ? 1 : 2;
-    uint32_t off = addr & 0xFFFu;
-    if (w == 2) { /* CORESIGHT: CIDR/IDR fixed ID values */
-        switch (off) {
-        case 0xFF0: return 0x0B0B0B0Bu; /* CIDR0 */
-        case 0xFF4: return 0x0E00C00Cu; /* CIDR1 */
-        case 0xFF8: return 0x00000000u; /* CIDR2 */
-        case 0xFFC: return 0x0000000Du; /* CIDR3 */
-        default: break;
+    cs_ensure_init();
+    if (addr >= CS_TRACE_BASE && addr < CS_TRACE_BASE + 0x1000u) {
+        uint32_t off = addr & 0xFFFu;
+        if (off == 0x000) return cs_trace_ctrl & 3u;
+        if (off == 0x004) {
+            if (!cs_trace_n) return 0;
+            uint32_t w = cs_trace_fifo[cs_trace_rd];
+            cs_trace_rd = (cs_trace_rd + 1) & 7;
+            cs_trace_n--;
+            return w;
         }
+        return 0;
     }
-    return stubwin_regs[w][(off >> 2) & 0xF];
+    uint32_t base = addr & ~0xFFFFu;
+    if (base == 0x40140000u) return cs_window_read(addr);
+    int w = (base == 0x40060000u) ? 0 : 1;
+    return stubwin_regs[w][((addr & 0xFFFu) >> 2) & 0xF];
 }
 
 void stubwin_write(uint32_t addr, uint32_t val) {
+    cs_ensure_init();
+    if (addr >= CS_TRACE_BASE && addr < CS_TRACE_BASE + 0x1000u) {
+        uint32_t off = addr & 0xFFFu;
+        if (off == 0x000) {
+            if (val & 2u) cs_trace_ctrl &= ~2u; /* OVERFLOW W1C */
+            cs_trace_ctrl = (cs_trace_ctrl & 2u) | (val & 1u);
+        }
+        return;
+    }
     uint32_t base = addr & ~0xFFFFu;
-    int w = (base == 0x40060000u) ? 0 : (base == 0x40158000u) ? 1 : 2;
-    uint32_t off = addr & 0xFFFu;
-    if (w == 2 && off >= 0xFD0) return; /* ID regs read-only */
-    stubwin_regs[w][(off >> 2) & 0xF] = val;
+    if (base == 0x40140000u) { cs_window_write(addr, val); return; }
+    int w = (base == 0x40060000u) ? 0 : 1;
+    stubwin_regs[w][((addr & 0xFFFu) >> 2) & 0xF] = val;
+}
+
+/* ========================================================================
+ * ACCESSCTRL (RP2350 @ 0x40060000) — TrustZone peripheral access control
+ *
+ * Register map/reset values from pico-sdk hardware/regs/accessctrl.h
+ * (generated from the RP2350 datasheet ACCESSCTRL chapter). The M33
+ * membus path routes this window here in RP2350 mode (before the
+ * clocks/ROSC match at the same RP2040 address and the rp2350_periph
+ * copy); the stubwin window above remains the non-RP2350 readback stub.
+ *
+ * Programming rules modelled:
+ *   - Endpoint/GPIO_NSMASK/FORCE regs: writable only by Secure
+ *     Privileged core accesses; the NSU bit of an endpoint reg is also
+ *     NS-Privileged-writable when NSP is set (datasheet rule).
+ *   - LOCK: Secure-Privileged only, bits only ever 0->1; a locked-out
+ *     master's writes are silently ignored.
+ *   - CFGRESET: Secure-Privileged write-1 restores endpoint defaults
+ *     (LOCK/FORCE_CORE_NS preserved), per the header description.
+ * Enforcement (accessctrl_blocked, called from the membus TZ gate):
+ *   - Secure core accesses are never filtered on this path
+ *     (simplification: SP/SU/master sub-bits are stored faithfully but
+ *     only the Non-secure NSP/NSU + CORE-master bits gate core loads/
+ *     stores; DMA/DBG are separate masters not on this path).
+ *   - A blocked Non-secure access never reaches the peripheral: the
+ *     membus suppresses it (read 0 / write dropped) and raises a
+ *     SecureFault. ASSUMPTION: silicon presents the violation as a
+ *     fabric bus error that the core takes as a (escalated) fault; the
+ *     exact exception flavour is not stated in the generated register
+ *     header, so we fault conservatively (never leak or accept data)
+ *     and record SFSR/SFAR like an SAU attribution violation.
+ *   - GPIO_NSMASK per-pin SIO filtering and IO_BANK1 are not enforced
+ *     (the emulator has a single SIO window); IP_BANK0 endpoint is.
+ * ======================================================================== */
+
+static uint32_t ac_regs[64]; /* block offsets 0x00..0xFC, index = off/4 */
+static int ac_inited = 0;
+
+static void ac_load_defaults(int preserve_lock_force) {
+    uint32_t lock = ac_regs[0], force = ac_regs[1];
+    memset(ac_regs, 0, sizeof(ac_regs));
+    ac_regs[0x00 >> 2] = 0x04;            /* LOCK: DMA locked at reset */
+    /* FORCE_CORE_NS, CFGRESET, GPIO_NSMASK0/1: reset 0 */
+    ac_regs[0x14 >> 2] = 0xFF;            /* ROM */
+    ac_regs[0x18 >> 2] = 0xFF;            /* XIP_MAIN */
+    for (int n = 0; n < 10; n++)          /* SRAM0..9 */
+        ac_regs[(0x1C + 4 * n) >> 2] = 0xFF;
+    ac_regs[0x44 >> 2] = 0xFC;            /* DMA */
+    ac_regs[0x48 >> 2] = 0xFC;            /* USBCTRL */
+    ac_regs[0x4C >> 2] = 0xFC;            /* PIO0 */
+    ac_regs[0x50 >> 2] = 0xFC;            /* PIO1 */
+    ac_regs[0x54 >> 2] = 0xFC;            /* PIO2 */
+    ac_regs[0x58 >> 2] = 0xB8;            /* CORESIGHT_TRACE */
+    ac_regs[0x5C >> 2] = 0xB8;            /* CORESIGHT_PERIPH */
+    ac_regs[0x60 >> 2] = 0xFF;            /* SYSINFO */
+    ac_regs[0x64 >> 2] = 0xFC;            /* RESETS */
+    ac_regs[0x68 >> 2] = 0xFC;            /* IO_BANK0 */
+    ac_regs[0x6C >> 2] = 0xFC;            /* IO_BANK1 */
+    ac_regs[0x70 >> 2] = 0xFC;            /* PADS_BANK0 */
+    ac_regs[0x74 >> 2] = 0xFC;            /* PADS_QSPI */
+    ac_regs[0x78 >> 2] = 0xFC;            /* BUSCTRL */
+    ac_regs[0x7C >> 2] = 0xFC;            /* ADC */
+    ac_regs[0x80 >> 2] = 0xFC;            /* HSTX */
+    ac_regs[0x84 >> 2] = 0xFC;            /* I2C0 */
+    ac_regs[0x88 >> 2] = 0xFC;            /* I2C1 */
+    ac_regs[0x8C >> 2] = 0xFC;            /* PWM */
+    ac_regs[0x90 >> 2] = 0xFC;            /* SPI0 */
+    ac_regs[0x94 >> 2] = 0xFC;            /* SPI1 */
+    ac_regs[0x98 >> 2] = 0xFC;            /* TIMER0 */
+    ac_regs[0x9C >> 2] = 0xFC;            /* TIMER1 */
+    ac_regs[0xA0 >> 2] = 0xFC;            /* UART0 */
+    ac_regs[0xA4 >> 2] = 0xFC;            /* UART1 */
+    ac_regs[0xA8 >> 2] = 0xFC;            /* OTP */
+    ac_regs[0xAC >> 2] = 0xFC;            /* TBMAN */
+    ac_regs[0xB0 >> 2] = 0xB8;            /* POWMAN */
+    ac_regs[0xB4 >> 2] = 0xB8;            /* TRNG */
+    ac_regs[0xB8 >> 2] = 0xF8;            /* SHA256 */
+    ac_regs[0xBC >> 2] = 0xB8;            /* SYSCFG */
+    ac_regs[0xC0 >> 2] = 0xB8;            /* CLOCKS */
+    ac_regs[0xC4 >> 2] = 0xB8;            /* XOSC */
+    ac_regs[0xC8 >> 2] = 0xB8;            /* ROSC */
+    ac_regs[0xCC >> 2] = 0xB8;            /* PLL_SYS */
+    ac_regs[0xD0 >> 2] = 0xB8;            /* PLL_USB */
+    ac_regs[0xD4 >> 2] = 0xB8;            /* TICKS */
+    ac_regs[0xD8 >> 2] = 0xB8;            /* WATCHDOG */
+    ac_regs[0xDC >> 2] = 0xB8;            /* PSM */
+    ac_regs[0xE0 >> 2] = 0xB8;            /* XIP_CTRL */
+    ac_regs[0xE4 >> 2] = 0xB8;            /* XIP_QMI */
+    ac_regs[0xE8 >> 2] = 0xF8;            /* XIP_AUX */
+    if (preserve_lock_force) {
+        ac_regs[0] = lock;
+        ac_regs[1] = force;
+    }
+}
+
+/* ACCESSCTRL PIO pin gating (datasheet 11.1.1): a PIO block whose
+ * endpoint NSP bit is set is NS-accessible, so it may only observe/
+ * drive GPIOs marked in GPIO_NSMASK0/1. Secure-only endpoints
+ * (NSP=0, the reset state) place no limit on pin IO — the membus
+ * tz_gate already blocks NS register access to such blocks. */
+static int ac_pio_gpio_blocked(int pio, int gpio) {
+    if (pio < 0 || pio > 2 || gpio < 0 || gpio >= 48) return 0;
+    uint32_t ep = ac_regs[(0x4Cu + 4u * (uint32_t)pio) >> 2];
+    if (!(ep & AC_NSP)) return 0;
+    uint32_t m = (gpio < 32) ? ac_regs[0x0Cu >> 2] : ac_regs[0x10u >> 2];
+    return !((m >> (gpio & 31)) & 1u);
+}
+
+static void ac_ensure_init(void) {
+    if (!ac_inited) {
+        ac_load_defaults(0);
+        pio_set_gpio_security_hook(ac_pio_gpio_blocked);
+        ac_inited = 1;
+    }
+}
+
+void accessctrl_reset(void) {
+    ac_load_defaults(0);
+    pio_set_gpio_security_hook(ac_pio_gpio_blocked);
+    ac_inited = 1;
+}
+
+int accessctrl_match(uint32_t addr) {
+    uint32_t base = addr & ~0x3000u;
+    return base >= ACCESSCTRL_BASE_AC && base < ACCESSCTRL_BASE_AC + 0x100;
+}
+
+uint32_t accessctrl_read32(uint32_t offset) {
+    ac_ensure_init();
+    if (offset >= 0x100) return 0;
+    return ac_regs[(offset >> 2) & 0x3F];
+}
+
+/* Privilege follows the emulator's CONTROL convention (bit 1 = nPRIV,
+ * as in tt_answer); handler mode is always privileged. */
+static int ac_privileged(void) {
+    if (cpu.current_irq != 0xFFFFFFFF) return 1;
+    return !(cpu.control & 2);
+}
+
+void accessctrl_write32(uint32_t offset, uint32_t val) {
+    ac_ensure_init();
+    if (offset >= 0x100) return;
+    int idx = (offset >> 2) & 0x3F;
+    int secure_priv = !tz_core_is_nonsecure() && ac_privileged();
+    int locked_out = (get_active_core() == 1) ? (ac_regs[0] & 2u) : (ac_regs[0] & 1u);
+    switch (offset) {
+    case 0x00: /* LOCK: Secure-Privileged only, bits only 0->1 */
+        if (secure_priv) ac_regs[0] |= (val & 0xFu);
+        return;
+    case 0x04: /* FORCE_CORE_NS */
+        if (secure_priv && !locked_out) ac_regs[1] = val & 2u;
+        return;
+    case 0x08: /* CFGRESET (self-clearing; reads 0) */
+        if ((val & 1u) && secure_priv && !locked_out)
+            ac_load_defaults(1);
+        return;
+    case 0x0C: /* GPIO_NSMASK0 */
+    case 0x10: /* GPIO_NSMASK1 */
+        if (secure_priv && !locked_out) ac_regs[idx] = val;
+        return;
+    default:
+        break;
+    }
+    /* Endpoint registers (0x14..0xE8 step 4): low byte only. */
+    if (locked_out) return;
+    if (secure_priv) {
+        ac_regs[idx] = val & 0xFFu;
+    } else if (tz_core_is_nonsecure() && ac_privileged() &&
+               (ac_regs[idx] & AC_NSP)) {
+        /* NSU-bit exception: NS-Privileged may clear/set NSU when NSP set */
+        ac_regs[idx] = (ac_regs[idx] & ~1u) | (val & 1u);
+    }
+    /* All other writes silently ignored (datasheet: registers are
+     * writable only from Secure Privileged code, LOCK aside). */
+}
+
+int accessctrl_force_core1_ns(void) {
+    ac_ensure_init();
+    return (ac_regs[1] >> 1) & 1u;
+}
+
+/* Map a peripheral address to its ACCESSCTRL endpoint register offset,
+ * or -1 when the address has no endpoint. RP2350 bases only (the check
+ * runs in RP2350/M33 mode); APB windows are alias-normalised. Exported
+ * for the RV32 membus gate (rp2350_periph.c), which applies the same
+ * endpoint map to the RV bus's own accessctrl register storage. */
+int accessctrl_endpoint_offset(uint32_t addr) {
+    uint32_t a = addr & ~0x3000u;
+    /* Memory endpoints (full-window ranges, no alias stripping) */
+    if (addr < 0x00008000u) return 0x14;                       /* ROM */
+    if (addr >= 0x08000000u && addr < 0x08008000u) return 0x14; /* ROM alias */
+    if (addr >= 0x10000000u && addr < 0x14000000u) return 0x18; /* XIP_MAIN */
+    if (addr >= 0x20000000u && addr < 0x200A0000u) {            /* SRAM0..9 */
+        uint32_t bank = (addr - 0x20000000u) >> 16;
+        if (bank > 9) bank = 9;
+        return 0x1C + (int)(bank * 4);
+    }
+    /* AHB endpoints */
+    if (addr >= 0x50000000u && addr < 0x50100000u) return 0x44; /* DMA */
+    if (addr >= 0x50100000u && addr < 0x50200000u) return 0x48; /* USBCTRL */
+    if (addr >= 0x50200000u && addr < 0x50300000u) return 0x4C; /* PIO0 */
+    if (addr >= 0x50300000u && addr < 0x50400000u) return 0x50; /* PIO1 */
+    if (addr >= 0x50400000u && addr < 0x50500000u) return 0x54; /* PIO2 */
+    if (addr >= 0x50500000u && addr < 0x50600000u) return 0xE8; /* XIP_AUX */
+    /* APB endpoints (4KB block, alias-normalised) */
+    if ((a & ~0xFFFu) == 0x40000000u) return 0x60; /* SYSINFO */
+    if ((a & ~0xFFFu) == 0x40008000u) return 0xBC; /* SYSCFG */
+    if ((a & ~0xFFFu) == 0x40010000u) return 0xC0; /* CLOCKS */
+    if ((a & ~0xFFFu) == 0x40018000u) return 0xDC; /* PSM */
+    if ((a & ~0xFFFu) == 0x40020000u) return 0x64; /* RESETS */
+    if ((a & ~0xFFFu) == 0x40028000u) return 0x68; /* IO_BANK0 */
+    if ((a & ~0xFFFu) == 0x40038000u) return 0x70; /* PADS_BANK0 */
+    if ((a & ~0xFFFu) == 0x40040000u) return 0x74; /* PADS_QSPI */
+    if ((a & ~0xFFFu) == 0x40048000u) return 0xC4; /* XOSC */
+    if ((a & ~0xFFFu) == 0x40050000u) return 0xCC; /* PLL_SYS */
+    if ((a & ~0xFFFu) == 0x40058000u) return 0xD0; /* PLL_USB */
+    if ((a & ~0xFFFu) == 0x40068000u) return 0x78; /* BUSCTRL(RP2350) */
+    if ((a & ~0xFFFu) == 0x40070000u) return 0xA0; /* UART0 */
+    if ((a & ~0xFFFu) == 0x40078000u) return 0xA4; /* UART1 */
+    if ((a & ~0xFFFu) == 0x40080000u) return 0x90; /* SPI0 */
+    if ((a & ~0xFFFu) == 0x40088000u) return 0x94; /* SPI1 */
+    if ((a & ~0xFFFu) == 0x40090000u) return 0x84; /* I2C0 */
+    if ((a & ~0xFFFu) == 0x40098000u) return 0x88; /* I2C1 */
+    if ((a & ~0xFFFu) == 0x400A0000u) return 0x7C; /* ADC */
+    if ((a & ~0xFFFu) == 0x400A8000u) return 0x8C; /* PWM */
+    if ((a & ~0xFFFu) == 0x400B0000u) return 0x98; /* TIMER0 */
+    if ((a & ~0xFFFu) == 0x400B8000u) return 0x9C; /* TIMER1 */
+    if ((a & ~0xFFFu) == 0x400C0000u) return 0x80; /* HSTX */
+    if ((a & ~0xFFFu) == 0x400C8000u) return 0xE0; /* XIP_CTRL */
+    if ((a & ~0xFFFu) == 0x400D0000u) return 0xE4; /* XIP_QMI */
+    if ((a & ~0xFFFu) == 0x400D8000u) return 0xD8; /* WATCHDOG */
+    if ((a & ~0xFFFu) == 0x400E8000u) return 0xC8; /* ROSC */
+    if ((a & ~0xFFFu) == 0x400F0000u) return 0xB4; /* TRNG */
+    if ((a & ~0xFFFu) == 0x400F8000u) return 0xB8; /* SHA256 */
+    if (a == 0x40100000u) return 0xB0; /* POWMAN */
+    if (a == 0x40108000u) return 0xD4; /* TICKS */
+    if ((a & ~0xFFFu) == 0x40120000u || (a & ~0xFFFu) == 0x40130000u) return 0xA8; /* OTP(+data) */
+    if (a == 0x40140000u) return 0x58; /* CORESIGHT */
+    if (a == 0x40160000u) return 0xAC; /* TBMAN (memmap base) */
+    return -1;
+}
+
+int accessctrl_blocked(uint32_t addr) {
+    ac_ensure_init();
+    if (!membus_rp2350_mode) return 0;
+    /* Secure core accesses are not filtered on this path (see the
+     * simplification note above); only Non-secure masters are gated. */
+    if (!tz_core_is_nonsecure()) return 0;
+    int off = accessctrl_endpoint_offset(addr);
+    if (off < 0) return 0;
+    uint32_t reg = ac_regs[off >> 2];
+    if (!(reg & (get_active_core() == 1 ? AC_CORE1_EN : AC_CORE0_EN)))
+        return 1; /* this core is not an enabled master for the endpoint */
+    if (ac_privileged())
+        return !(reg & AC_NSP);
+    /* Unprivileged NS needs NSP *and* NSU (datasheet field semantics) */
+    return !((reg & AC_NSP) && (reg & AC_NSU));
 }
 
 /* TICKS (RP2350): eight 1MHz tick-generator counters. Each gen has

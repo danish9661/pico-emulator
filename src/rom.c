@@ -1,5 +1,6 @@
 #include <string.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <math.h>
 #include "rom.h"
 #include "emulator.h"
@@ -492,6 +493,17 @@ static int rom_intercept_flash(uint32_t pc) {
         uint32_t offs = cpu.r[0];
         uint32_t src = cpu.r[1];
         uint32_t count = cpu.r[2];
+        { /* PICOEMU_FLASH_PROG_DUMP=1: hexdump guest program buffers
+           * (e.g. lfs superblock block_size/block_count diagnosis). */
+            static int pd = -1;
+            if (pd < 0) pd = getenv("PICOEMU_FLASH_PROG_DUMP") ? 1 : 0;
+            if (pd) {
+                fprintf(stderr, "[FLASH-PROG] off=0x%08x src=0x%08x n=%u:", offs, src, count);
+                uint32_t dn = count < 64 ? count : 64;
+                for (uint32_t i = 0; i < dn; i++) fprintf(stderr, " %02x", mem_read8(src + i));
+                fprintf(stderr, "\n");
+            }
+        }
         if (offs < FLASH_SIZE_MAX && count <= FLASH_SIZE_MAX - offs) {
             pthread_mutex_lock(&fuse_flash_mutex);
             for (uint32_t i = 0; i < count; i++) {
@@ -507,6 +519,22 @@ static int rom_intercept_flash(uint32_t pc) {
 }
 
 int rom_intercept(uint32_t pc) {
+    /* Optional trace (PICOEMU_ROM_TRACE=1): large ROM memcpy/memset
+     * calls and flash_range_erase/program, with caller LR. */
+    {
+        static int rom_tr = -1;
+        if (rom_tr < 0) rom_tr = getenv("PICOEMU_ROM_TRACE") ? 1 : 0;
+        if (rom_tr && ((pc == 0x0300 || pc == 0x0320) && cpu.r[2] > 4096)) {
+            fprintf(stderr, "[ROM-TRACE] pc=%04x %s dst=%08x src/val=%08x n=%u lr=%08x step=%llu\n",
+                    pc, pc == 0x0300 ? "memcpy" : "memset", cpu.r[0], cpu.r[1], cpu.r[2],
+                    cpu.r[14], (unsigned long long)cpu.step_count);
+        } else if (rom_tr && (pc == ROM_FLASH_RANGE_ERASE_ADDR ||
+                              pc == ROM_FLASH_RANGE_PROGRAM_ADDR)) {
+            fprintf(stderr, "[ROM-TRACE] flash pc=%04x r0=%08x r1=%08x r2=%08x lr=%08x step=%llu\n",
+                    pc, cpu.r[0], cpu.r[1], cpu.r[2], cpu.r[14],
+                    (unsigned long long)cpu.step_count);
+        }
+    }
     /* Float function interception (4-byte stub stride, V1 order) */
     if (pc >= ROM_FLOAT_FUNC_BASE &&
         pc < ROM_FLOAT_FUNC_BASE + ROM_FLOAT_FUNC_COUNT * 4) {

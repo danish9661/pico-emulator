@@ -3,13 +3,21 @@
 #include <stdint.h>
 #include "gpio.h"
 #include "sdcard.h"
+#include "qspidev.h"
 #include "emulator.h"
 #include "nvic.h"
 #include "devtools.h"
 #include "i2c.h"
 #include "i2c_bitbang.h"
+#include "swd.h"
 #include "spi.h"
 #include "timer.h"
+
+/* RP2350A/2354A (QFN-60): HI pads 38-47 do not exist (QSPI 32-37 do);
+ * mask them out of HI register storage/readback. */
+static uint32_t chip_hi_mask(void) {
+    return (membus_rp2350_mode && pico_chip_is_a()) ? 0x3Fu : 0xFFFFu;
+}
 
 /* pico-eth (W5500-EVB-Pico) GPIO hook. w5500.c is always linked into
  * every target (native, tests, WASM), so declare the real functions
@@ -86,6 +94,39 @@ static inline void gpio_edge_record(uint32_t changed, uint32_t new_driven) {
     gpio_edge_record_kind(changed, new_driven, 0);
 }
 
+/* Hi companion ring (pins 32-47): the low ring's 32-bit mask cannot
+ * represent RP2350 GP32-47, so hi edges get their own FIFO with the
+ * same entry semantics; mask/high carry pin-32 in bits 0-15. The low
+ * ring ABI (pending/pop/mask/high/cycle/kind) is unchanged. Runners
+ * drain both rings per tick; cross-ring ordering within one guest
+ * write is moot (a single SIO write touches low XOR hi registers)
+ * and timestamps (cycle) give a common time base. */
+static uint32_t gpio_edge_hi_mask_r[GPIO_EDGE_RING];
+static uint32_t gpio_edge_hi_high_r[GPIO_EDGE_RING];
+static double   gpio_edge_hi_cycle_r[GPIO_EDGE_RING];
+static uint8_t  gpio_edge_hi_kind_r[GPIO_EDGE_RING];
+static uint32_t gpio_edge_hi_head, gpio_edge_hi_tail, gpio_edge_hi_drops;
+static uint32_t gpio_edge_hi_last_mask, gpio_edge_hi_last_high;
+static double   gpio_edge_hi_last_cycle;
+static uint8_t  gpio_edge_hi_last_kind;
+
+static inline void gpio_edge_hi_record_kind(uint32_t changed, uint32_t new_driven, uint8_t kind) {
+    if (!changed) return;
+    uint32_t next = (gpio_edge_hi_head + 1u) % GPIO_EDGE_RING;
+    if (next == gpio_edge_hi_tail) {
+        gpio_edge_hi_tail = (gpio_edge_hi_tail + 1u) % GPIO_EDGE_RING;
+        gpio_edge_hi_drops++;
+    }
+    gpio_edge_hi_mask_r[gpio_edge_hi_head] = changed & 0xFFFFu;
+    gpio_edge_hi_high_r[gpio_edge_hi_head] = new_driven & 0xFFFFu;
+    gpio_edge_hi_cycle_r[gpio_edge_hi_head] = gpio_now_cycles();
+    gpio_edge_hi_kind_r[gpio_edge_hi_head] = kind;
+    gpio_edge_hi_head = next;
+}
+static inline void gpio_edge_hi_record(uint32_t changed, uint32_t new_driven) {
+    gpio_edge_hi_record_kind(changed, new_driven, 0);
+}
+
 void gpio_edges_reset(void) {
     gpio_edge_head = 0;
     gpio_edge_tail = 0;
@@ -94,6 +135,13 @@ void gpio_edges_reset(void) {
     gpio_edge_last_high = 0;
     gpio_edge_last_cycle = 0;
     gpio_edge_last_kind = 0;
+    gpio_edge_hi_head = 0;
+    gpio_edge_hi_tail = 0;
+    gpio_edge_hi_drops = 0;
+    gpio_edge_hi_last_mask = 0;
+    gpio_edge_hi_last_high = 0;
+    gpio_edge_hi_last_cycle = 0;
+    gpio_edge_hi_last_kind = 0;
 }
 
 int picoemu_gpio_edge_pending(void) {
@@ -117,6 +165,24 @@ uint32_t picoemu_gpio_edge_high(void) { return gpio_edge_last_high; }
 double picoemu_gpio_edge_cycle(void) { return gpio_edge_last_cycle; }
 uint32_t picoemu_gpio_edge_kind(void) { return gpio_edge_last_kind; }
 uint32_t picoemu_gpio_edge_drops(void) { return gpio_edge_drops; }
+
+int picoemu_gpio_edge_hi_pending(void) {
+    return (int)((gpio_edge_hi_head + GPIO_EDGE_RING - gpio_edge_hi_tail) % GPIO_EDGE_RING);
+}
+int picoemu_gpio_edge_hi_pop(void) {
+    if (gpio_edge_hi_tail == gpio_edge_hi_head) return 0;
+    gpio_edge_hi_last_mask = gpio_edge_hi_mask_r[gpio_edge_hi_tail];
+    gpio_edge_hi_last_high = gpio_edge_hi_high_r[gpio_edge_hi_tail];
+    gpio_edge_hi_last_cycle = gpio_edge_hi_cycle_r[gpio_edge_hi_tail];
+    gpio_edge_hi_last_kind = gpio_edge_hi_kind_r[gpio_edge_hi_tail];
+    gpio_edge_hi_tail = (gpio_edge_hi_tail + 1u) % GPIO_EDGE_RING;
+    return 1;
+}
+uint32_t picoemu_gpio_edge_hi_mask(void) { return gpio_edge_hi_last_mask; }
+uint32_t picoemu_gpio_edge_hi_high(void) { return gpio_edge_hi_last_high; }
+double picoemu_gpio_edge_hi_cycle(void) { return gpio_edge_hi_last_cycle; }
+uint32_t picoemu_gpio_edge_hi_kind(void) { return gpio_edge_hi_last_kind; }
+uint32_t picoemu_gpio_edge_hi_drops(void) { return gpio_edge_hi_drops; }
 
 /* Pins the emulator itself drives as inputs (W5500 INTn GPIO21,
  * CYW43 HOST_WAKE GPIO24, ...): guest OE/OUT writes must never be
@@ -196,6 +262,9 @@ void gpio_reset(void) {
     gpio_state.gpio_out = 0x00000000;
     gpio_state.gpio_in = 0xFFFFFFFF;
     gpio_state.voltage_select = 0x00000001;  /* L5: default 3V3 bank voltage */
+
+    /* SWD DP state resets with the chip (attachment kept). */
+    swd_dp_reset();
 }
 
 /* Recompute INTS and signal NVIC if any interrupt is active.
@@ -286,6 +355,38 @@ uint32_t gpio_effective_pins(void) {
            (gpio_state.gpio_in & ~(gpio_state.gpio_oe & ~gpio_driven_mask));
 }
 
+/* Effective hi-pin (32-47) levels, bits 0-15 = pins 32-47. Mirrors
+ * gpio_effective_pins; emulator-driven hi inputs do not exist as a
+ * class (QSPI HI_IN is computed at read time), so no driven mask. */
+static inline uint32_t gpio_effective_hi(void) {
+    return ((gpio_state.gpio_out_hi & gpio_state.gpio_oe_hi) |
+            (gpio_state.gpio_in_hi & ~gpio_state.gpio_oe_hi)) & 0xFFFFu;
+}
+
+/* Latch hi-pin IRQ bits (edge + level) for old->new effective change.
+ * Shared by the SIO HI write path and the hi helpers below. */
+static void gpio_hi_detect_irq(uint32_t old_hi, uint32_t new_hi) {
+    uint32_t chg = old_hi ^ new_hi;
+    while (chg) {
+        int b = __builtin_ctz(chg);
+        chg &= chg - 1;
+        int pin = 32 + b;
+        int reg = pin / 8;
+        int bit = pin % 8;
+        uint32_t shift = (uint32_t)bit * 4u;
+        if ((new_hi >> (uint32_t)b) & 1u)
+            gpio_state.intr[reg] |= (GPIO_INTR_EDGE_HIGH << shift);
+        else
+            gpio_state.intr[reg] |= (GPIO_INTR_EDGE_LOW << shift);
+        gpio_state.intr[reg] &= ~((0x3u) << shift);
+        if ((new_hi >> (uint32_t)b) & 1u)
+            gpio_state.intr[reg] |= (GPIO_INTR_LEVEL_HIGH << shift);
+        else
+            gpio_state.intr[reg] |= (GPIO_INTR_LEVEL_LOW << shift);
+    }
+    if (old_hi != new_hi) gpio_check_irq();
+}
+
 /* ------------------------------------------------------------------
  * RP2350 SIO GPIO register map (rebased on owner tree 2026-11-28).
  *
@@ -337,10 +438,55 @@ static uint32_t sio_gpio_addr(uint32_t addr) {
     return SIO_BASE_GPIO + mapped;
 }
 
+/* ------------------------------------------------------------------
+ * RP2350 GPIO coprocessor (CP0) helpers (datasheet SS3.6.1).
+ * Silicon SIO offsets differ per chip (RP2350 interleaves, see the
+ * map above); pick the silicon address for the active chip and let
+ * gpio_read32/gpio_write32 translate. op: 0=put 1=xor 2=set 3=clr.
+ * ------------------------------------------------------------------ */
+static uint32_t sio_coproc_off(int group, int hi, int op) {
+    static const uint8_t rp2350_off[2][2][4] = {
+        /* OUT: put, xor, set, clr */
+        { {0x10, 0x28, 0x18, 0x20}, {0x14, 0x2C, 0x1C, 0x24} },
+        /* OE */
+        { {0x30, 0x48, 0x38, 0x40}, {0x34, 0x4C, 0x3C, 0x44} },
+    };
+    static const uint8_t rp2040_off[2][2][4] = {
+        { {0x10, 0x1C, 0x14, 0x18}, {0x30, 0x3C, 0x34, 0x38} },
+        { {0x20, 0x2C, 0x24, 0x28}, {0x40, 0x4C, 0x44, 0x48} },
+    };
+    if (group > 1) group = 1;
+    if (hi) hi = 1;
+    if (op > 3) op = 0;
+    return membus_rp2350_mode ? rp2350_off[group][hi][op]
+                              : rp2040_off[group][hi][op];
+}
+
+void gpio_coproc_mask_write(int group, int hi, int op, uint32_t mask) {
+    gpio_write32(SIO_BASE_GPIO + sio_coproc_off(group, hi, op), mask);
+}
+
+uint32_t gpio_coproc_read(int group, int hi) {
+    uint32_t off;
+    if (group == 2) {          /* GPIO_IN / GPIO_HI_IN (effective) */
+        off = hi ? (membus_rp2350_mode ? 0x24u : 0x38u) : 0x04u;
+    } else if (group == 1) {   /* GPIO_OE / GPIO_HI_OE */
+        off = hi ? (membus_rp2350_mode ? 0x34u : 0x40u)
+                 : (membus_rp2350_mode ? 0x30u : 0x20u);
+    } else {                   /* GPIO_OUT / GPIO_HI_OUT */
+        off = hi ? (membus_rp2350_mode ? 0x14u : 0x30u) : 0x10u;
+    }
+    return gpio_read32(SIO_BASE_GPIO + off);
+}
+
 /* Read from GPIO register space */
 uint32_t gpio_read32(uint32_t addr) {
-    /* SIO GPIO registers (fast access) */
-    if (addr >= SIO_BASE_GPIO && addr < SIO_BASE_GPIO + 0x100) {
+    /* SIO GPIO registers (fast access). Atomic-alias window
+     * (+0x1000/+0x2000/+0x3000) reads back the canonical register. */
+    if (addr >= SIO_BASE_GPIO && addr < SIO_BASE_GPIO + 0x4000u &&
+        ((addr - SIO_BASE_GPIO) & 0xFFFu) >= 0x04u &&
+        ((addr - SIO_BASE_GPIO) & 0xFFFu) <= 0x4Cu) {
+        addr = SIO_BASE_GPIO + ((addr - SIO_BASE_GPIO) & 0xFFFu);
         /* RP2350 interleaves the SIO map: translate to RP2040 slots. */
         addr = sio_gpio_addr(addr);
         switch (addr) {
@@ -356,9 +502,26 @@ uint32_t gpio_read32(uint32_t addr) {
                 return gpio_state.gpio_in;
 
             case SIO_GPIO_HI_IN:
-                /* QSPI GPIO input: 6 pins (SCLK=0, SS=1, SD0-3=2-5) */
-                /* Default: CS(SS) high, data lines high (pulled up) */
-                return 0x3E;  /* bits 1-5 set: SS + SD0-3 high */
+                if (!membus_rp2350_mode)
+                    /* RP2040: bits1-5 SS+SD high, SCLK low (static) */
+                    return 0x3E;
+                {
+                    /* RP2350 (SDK sio.h GPIO_HI_IN): [15:0] GPIO32-47,
+                     * [24] USB_DP, [25] USB_DM, [26] QSPI_SCK,
+                     * [27] QSPI_CSN, [31:28] QSPI_SD0-3. QSPI pad
+                     * levels from the device model (idle: CSN/SD high,
+                     * SCK low); USB DP/DM read 0 (no host attached). */
+                    uint32_t v = ((gpio_state.gpio_out_hi & gpio_state.gpio_oe_hi) |
+                                  (gpio_state.gpio_in_hi & ~gpio_state.gpio_oe_hi)) &
+                                 chip_hi_mask();
+                    if (qdev_qspi_pad_level(QDEV_QSPI_PAD_SS))   v |= (1u << 27);
+                    if (qdev_qspi_pad_level(QDEV_QSPI_PAD_SCLK)) v |= (1u << 26);
+                    if (qdev_qspi_pad_level(QDEV_QSPI_PAD_SD0))  v |= (1u << 28);
+                    if (qdev_qspi_pad_level(QDEV_QSPI_PAD_SD1))  v |= (1u << 29);
+                    if (qdev_qspi_pad_level(QDEV_QSPI_PAD_SD2))  v |= (1u << 30);
+                    if (qdev_qspi_pad_level(QDEV_QSPI_PAD_SD3))  v |= (1u << 31);
+                    return v;
+                }
 
             case SIO_GPIO_OUT:
                 return gpio_state.gpio_out;
@@ -371,12 +534,12 @@ uint32_t gpio_read32(uint32_t addr) {
                 if (addr >= SIO_BASE_GPIO + 0x30 && addr < SIO_BASE_GPIO + 0x50) {
                     uint32_t off = addr - (SIO_BASE_GPIO + 0x30);
                     if (off == 0x00) /* GPIO_HI_OUT */
-                        return gpio_state.gpio_out_hi & 0xFFFFu;
+                        return gpio_state.gpio_out_hi & chip_hi_mask();
                     if (off == 0x04) /* GPIO_HI_OE */
-                        return gpio_state.gpio_oe_hi & 0xFFFFu;
+                        return gpio_state.gpio_oe_hi & chip_hi_mask();
                     if (off == 0x08) /* GPIO_HI_IN */
                         return ((gpio_state.gpio_out_hi & gpio_state.gpio_oe_hi) |
-                                (gpio_state.gpio_in_hi & ~gpio_state.gpio_oe_hi)) & 0xFFFFu;
+                                (gpio_state.gpio_in_hi & ~gpio_state.gpio_oe_hi)) & chip_hi_mask();
                 }
                 return 0x00000000;
         }
@@ -497,8 +660,24 @@ uint32_t gpio_read32(uint32_t addr) {
 
 /* Write to GPIO register space */
 void gpio_write32(uint32_t addr, uint32_t val) {
-    /* SIO GPIO registers (fast access with atomic operations) */
-    if (addr >= SIO_BASE_GPIO && addr < SIO_BASE_GPIO + 0x100) {
+    /* SIO GPIO registers (fast access with atomic operations).
+     * Atomic-alias forms (hw_set_bits/hw_clear_bits on SIO regs,
+     * e.g. SDK gpio_set_dir) live at +0x1000/+0x2000/+0x3000 from the
+     * SIO base and were previously dropped by membus routing, wedging
+     * OE release on both chips (DHT/1-Wire wake never happened).
+     * Normalize: read canonical reg, apply alias transform, then run
+     * the plain-register path below. */
+    if (addr >= SIO_BASE_GPIO && addr < SIO_BASE_GPIO + 0x4000u &&
+        ((addr - SIO_BASE_GPIO) & 0xFFFu) >= 0x04u &&
+        ((addr - SIO_BASE_GPIO) & 0xFFFu) <= 0x4Cu) {
+        uint32_t alias = (addr - SIO_BASE_GPIO) & 0x3000u;
+        addr = SIO_BASE_GPIO + ((addr - SIO_BASE_GPIO) & 0xFFFu);
+        if (alias) {
+            uint32_t cur = gpio_read32(addr);
+            if (alias == REG_ALIAS_SET_BITS) val |= cur;
+            else if (alias == REG_ALIAS_CLR_BITS) val = cur & ~val;
+            else val ^= cur; /* XOR alias */
+        }
         /* RP2350 interleaves the SIO map: translate to RP2040 slots. */
         addr = sio_gpio_addr(addr);
         uint32_t old_pins = gpio_effective_pins();
@@ -579,7 +758,8 @@ void gpio_write32(uint32_t addr, uint32_t val) {
                 /* RP2350 high pins 32-47 */
                 if (addr >= SIO_BASE_GPIO + 0x30 && addr < SIO_BASE_GPIO + 0x50) {
                     uint32_t off = addr - (SIO_BASE_GPIO + 0x30);
-                    uint32_t m = val & 0xFFFFu;
+                    uint32_t m = val & chip_hi_mask();
+                    uint32_t old_oe_hi = gpio_state.gpio_oe_hi;
                     if (off == 0x00) gpio_state.gpio_out_hi = (gpio_state.gpio_out_hi & ~0xFFFFu) | m;
                     else if (off == 0x04) { /* HI_OUT_SET */
                         gpio_state.gpio_out_hi |= m;
@@ -596,30 +776,29 @@ void gpio_write32(uint32_t addr, uint32_t val) {
                     } else if (off == 0x1C) { /* HI_OE_XOR */
                         gpio_state.gpio_oe_hi ^= m;
                     }
-                    /* edge detect for hi pins into intr[4..5] */
+                    /* Mirror the low OE_SET IN sync: pins becoming
+                     * outputs read their OUT level through the IN
+                     * latch, so a later OE release restores from the
+                     * driven level (kind=1 edge), not stale input. */
+                    if (off == 0x10 || off == 0x14 || off == 0x1C) {
+                        uint32_t syncm = m & gpio_state.gpio_oe_hi;
+                        gpio_state.gpio_in_hi = (gpio_state.gpio_in_hi & ~syncm) |
+                                                (gpio_state.gpio_out_hi & syncm);
+                    }
+                    /* Edge ring (hi companion) + open-drain release
+                     * restore, mirroring the low-pin SIO path: normal
+                     * edge at the pre-restore level, then IN latch back
+                     * HIGH for released pins as a kind=1 edge. IRQ bits
+                     * latch on the final levels. */
                     {
-                        uint32_t new_hi = (gpio_state.gpio_out_hi & gpio_state.gpio_oe_hi) |
-                                          (gpio_state.gpio_in_hi & ~gpio_state.gpio_oe_hi);
-                        uint32_t chg = old_hi ^ new_hi;
-                        while (chg) {
-                            int b = __builtin_ctz(chg);
-                            chg &= chg - 1;
-                            int pin = 32 + b;
-                            int reg = pin / 8;
-                            int bit = pin % 8;
-                            uint32_t shift = (uint32_t)bit * 4u;
-                            if ((new_hi >> (uint32_t)b) & 1u)
-                                gpio_state.intr[reg] |= (GPIO_INTR_EDGE_HIGH << shift);
-                            else
-                                gpio_state.intr[reg] |= (GPIO_INTR_EDGE_LOW << shift);
-                            /* recompute level bits for this bank */
-                            gpio_state.intr[reg] &= ~((0x3u) << shift);
-                            if ((new_hi >> (uint32_t)b) & 1u)
-                                gpio_state.intr[reg] |= (GPIO_INTR_LEVEL_HIGH << shift);
-                            else
-                                gpio_state.intr[reg] |= (GPIO_INTR_LEVEL_LOW << shift);
-                        }
-                        if (old_hi != new_hi) gpio_check_irq();
+                        uint32_t pre_hi = gpio_effective_hi();
+                        gpio_edge_hi_record(old_hi ^ pre_hi, pre_hi);
+                        uint32_t released_hi = old_oe_hi & ~gpio_state.gpio_oe_hi & 0xFFFFu;
+                        if (released_hi) gpio_state.gpio_in_hi |= released_hi;
+                        uint32_t new_hi = gpio_effective_hi();
+                        uint32_t rel_chg = (pre_hi ^ new_hi) & released_hi;
+                        if (rel_chg) gpio_edge_hi_record_kind(rel_chg, new_hi, 1);
+                        gpio_hi_detect_irq(old_hi, new_hi);
                     }
                 }
                 break;
@@ -649,6 +828,9 @@ void gpio_write32(uint32_t addr, uint32_t val) {
                 gpio_state.gpio_in |= (released & ~gpio_driven_mask);
             }
             i2c_bb_observe(old_pins, gpio_effective_pins());
+            /* SWD pin responder (no-op unless swd_attach()ed): the
+             * external-debugger bit-bang rides the same SIO writes. */
+            swd_observe(old_pins, gpio_effective_pins());
         }
         /* Release transitions (host-release protocols: DHT/1-Wire
          * wake): record the restored HIGH as a KIND=1 edge. No dwell
@@ -692,6 +874,9 @@ void gpio_write32(uint32_t addr, uint32_t val) {
         /* SD card CS (pin-scoped watch inside sdcard.c; no-op when
          * no card attached). SdFat/Arduino drives CS as a GPIO. */
         sdcard_gpio_hook(gpio_effective_pins());
+        /* PL022 PSRAM chip-selects (GPIO watch in qspidev.c; no-op
+         * unless PSRAM is configured). */
+        psram_spi_gpio_hook(gpio_effective_pins());
         return;
     }
 
@@ -868,6 +1053,7 @@ void gpio_set_pin(uint8_t pin, uint8_t value) {
             uint32_t new_driven = gpio_effective_pins();
             gpio_edge_record(old_pins ^ new_driven, new_driven);
         }
+        swd_observe(old_pins, gpio_effective_pins());
         gpio_detect_events(old_pins, gpio_effective_pins());
         /* pico-eth CSn/RSTn watch (PIO writes land here). */
         if ((pin == 17 || pin == 20) && w5500_board_enabled()) {
@@ -895,6 +1081,7 @@ void gpio_set_pin(uint8_t pin, uint8_t value) {
         else gpio_state.gpio_out_hi &= ~mask;
         uint32_t new_hi = (gpio_state.gpio_out_hi & gpio_state.gpio_oe_hi) |
                           (gpio_state.gpio_in_hi & ~gpio_state.gpio_oe_hi);
+        gpio_edge_hi_record(old_hi ^ new_hi, new_hi);
         /* reuse hi edge logic via direct intr update */
         uint32_t chg = old_hi ^ new_hi;
         while (chg) {
@@ -935,6 +1122,14 @@ uint8_t gpio_get_pin(uint8_t pin) {
     }
 }
 
+uint8_t gpio_pin_edge_latched(uint8_t pin, uint8_t rising) {
+    if (pin >= NUM_GPIO_PINS) return 0;
+    uint32_t shift = (uint32_t)(pin % 8) * 4u;
+    uint32_t bit = (rising ? (uint32_t)GPIO_INTR_EDGE_HIGH
+                           : (uint32_t)GPIO_INTR_EDGE_LOW) << shift;
+    return (gpio_state.intr[pin / 8] & bit) ? 1 : 0;
+}
+
 void gpio_set_input_pin(uint8_t pin, uint8_t value) {
     if (pin >= NUM_GPIO_PINS) return;
     if (pin < 32) {
@@ -945,6 +1140,7 @@ void gpio_set_input_pin(uint8_t pin, uint8_t value) {
         } else {
             gpio_state.gpio_in &= ~mask;
         }
+        swd_observe(old_pins, gpio_effective_pins());
         gpio_detect_events(old_pins, gpio_effective_pins());
         /* Emulator-driven input change (e.g. CYW43 HOST_WAKE) must
          * signal NVIC like guest-driven changes do, or level/edge
@@ -980,19 +1176,52 @@ void gpio_set_direction(uint8_t pin, uint8_t output) {
     if (pin >= NUM_GPIO_PINS) return;
     if (pin < 32) {
         uint32_t mask = 1u << (uint32_t)pin;
+        uint32_t old_pins = gpio_effective_pins();
+        uint32_t was_oe = gpio_state.gpio_oe & mask;
         if (output) {
             gpio_state.gpio_oe |= mask;
             gpio_sync_in_to_out(mask);
         } else {
             gpio_state.gpio_oe &= ~mask;
         }
+        /* Mirror the SIO-write path: record the effective-pin edge,
+         * then the open-drain release restore (IN latch back HIGH)
+         * as a kind=1 edge. PIO pin-dir changes and the thumb32 MCR
+         * GPIO shapes reach pins through here; without this the edge
+         * ring never saw direction changes at all. */
+        uint32_t pre_restore = gpio_effective_pins();
+        {
+            uint32_t nd = pre_restore;
+            gpio_edge_record(old_pins ^ nd, nd);
+        }
+        if (!output && was_oe) {
+            gpio_state.gpio_in |= (mask & ~gpio_driven_mask);
+            uint32_t rel_new = gpio_effective_pins();
+            uint32_t rel_changed = (pre_restore ^ rel_new) & mask;
+            if (rel_changed) gpio_edge_record_kind(rel_changed, rel_new, 1);
+        }
+        gpio_detect_events(old_pins, gpio_effective_pins());
     } else {
         uint32_t mask = 1u << ((uint32_t)pin - 32u);
+        uint32_t old_hi = gpio_effective_hi();
+        uint32_t was_oe = gpio_state.gpio_oe_hi & mask;
         if (output) {
             gpio_state.gpio_oe_hi |= mask;
+            /* mirror gpio_sync_in_to_out for the hi latch */
+            gpio_state.gpio_in_hi = (gpio_state.gpio_in_hi & ~mask) |
+                                    (gpio_state.gpio_out_hi & mask);
         } else {
             gpio_state.gpio_oe_hi &= ~mask;
         }
+        uint32_t pre_restore = gpio_effective_hi();
+        gpio_edge_hi_record(old_hi ^ pre_restore, pre_restore);
+        if (!output && was_oe) {
+            gpio_state.gpio_in_hi |= mask;
+            uint32_t rel_new = gpio_effective_hi();
+            uint32_t rel_chg = (pre_restore ^ rel_new) & mask;
+            if (rel_chg) gpio_edge_hi_record_kind(rel_chg, rel_new, 1);
+        }
+        gpio_hi_detect_irq(old_hi, gpio_effective_hi());
     }
 }
 
