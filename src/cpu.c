@@ -1903,10 +1903,10 @@ static inline int it_check_skip(uint32_t pc) {
  * return-to-thread. */
 static uint32_t exc_callee_saved[2][MAX_EXCEPTION_DEPTH][8];
 static uint32_t exc_callee_vec[2][MAX_EXCEPTION_DEPTH];
-/* EXC_RETURN value pushed on entry (per slot, survives tail-chaining:
- * a tail-chained handler must receive the LR of the original entry,
- * i.e. the stack/mode of the interrupted context, not 0xFFFFFFF9). */
-static uint32_t exc_return_lr[2][MAX_EXCEPTION_DEPTH];
+/* Note: no per-slot entry-EXC_RETURN snapshot is kept for tail-chain:
+ * the tail-chained handler's LR is the return value that triggered
+ * the exception return (see cpu_exception_return), which may differ
+ * from the entry LR when a handler switches context. */
 
 /* BASEPRI masking (ARMv8-M): a nonzero BASEPRI blocks configurable
  * exceptions with priority >= BASEPRI. Only modelled in RP2350 mode
@@ -2165,7 +2165,6 @@ void cpu_exception_entry(uint32_t vector_num) {
             for (int i = 0; i < 8; i++)
                 exc_callee_saved[ac][slot][i] = cpu.r[4 + i];
             exc_callee_vec[ac][slot] = vector_num;
-            exc_return_lr[ac][slot] = exc_lr;
         }
     }
 
@@ -2249,18 +2248,24 @@ void cpu_exception_return(uint32_t lr_value) {
                 if (tail_vector >= 16 && (tail_vector - 16) < NUM_EXTERNAL_IRQS_M33)
                     nvic_bit_set(nvic_states[ac].iabr, tail_vector - 16);
 
-                /* Jump to the new handler. LR keeps the original
-                 * entry's EXC_RETURN (the stacked frame still belongs
-                 * to the interrupted context: FD if it was on PSP);
-                 * the callee snapshot stays the interrupted thread's,
+                /* Jump to the new handler. LR is the EXC_RETURN value
+                 * that triggered this return (lr_value, the PC-load
+                 * value), NOT the entry snapshot: a handler may return
+                 * to a different context than it interrupted, e.g.
+                 * FreeRTOS vPortStartFirstTask (SVC entry LR=F9 on MSP,
+                 * bx <first-task LR=FD> after MSR PSP to the task
+                 * frame). Hardware tail-chains with that return value,
+                 * so the pending handler's eventual return unstacks
+                 * the frame the return selected (task PSP frame).
+                 * Using the entry LR (F9/MSP) here restored the
+                 * abandoned SVC frame (SliderMC scheduler-start
+                 * thread, PC=0x10018616) as a task. In the ordinary
+                 * case lr_value == entry LR, so this is unchanged.
+                 * The callee snapshot stays the interrupted thread's,
                  * only its vec label follows the active handler. */
                 {
                     int tslot = *p_exception_depth - 1;
-                    uint32_t saved_lr = (tslot >= 0 && tslot < MAX_EXCEPTION_DEPTH)
-                        ? exc_return_lr[ac][tslot] : 0;
-                    if ((saved_lr & 0xFFFFFFF0u) != 0xFFFFFFF0u)
-                        saved_lr = 0xFFFFFFF9u;
-                    cpu.r[14] = saved_lr;
+                    cpu.r[14] = lr_value;
                     if (tslot >= 0 && tslot < MAX_EXCEPTION_DEPTH)
                         exc_callee_vec[ac][tslot] = tail_vector;
                 }
