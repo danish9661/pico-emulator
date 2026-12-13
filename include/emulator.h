@@ -628,6 +628,37 @@ int load_elf(const char *filename);
 
 /* Returns the architecture detected by the last load_uf2/load_elf call */
 int loader_detected_arch(void);
+
+/* SRAM-target ("RAM-only" / no-flash) UF2 state from the last
+ * load_uf2 call. The RP2350 bootrom accepts UF2 blocks targeting
+ * SRAM (REBOOT_TYPE_RAM_IMAGE): the loader writes them into the
+ * RAM backing instead of flash. Counters are reset at the start
+ * of every load_uf2. */
+void loader_clear_ram_load_state(void); /* reset counters (elf.c calls) */
+int loader_ram_block_count(void);       /* SRAM blocks written */
+int loader_flash_block_count(void);     /* flash blocks written */
+/* Lowest canonical SRAM address (0x20000000-based) written, or 0. */
+uint32_t loader_ram_lowest_addr(void);
+/* Canonical SRAM backing the last load wrote to (rp2350_sram_ptr
+ * when the RP2350 520KB window was used, else cpu.ram), or NULL
+ * when the last load had no SRAM blocks. *size_out gets its size. */
+uint8_t *loader_sram_backing(uint32_t *size_out);
+/* Scan the RAM-image window (lowest_addr..SRAM end in the loader
+ * backing) for a picobin IMAGE_DEF for want_riscv (-1/0/1 as in
+ * picobin_scan_arch). Returns 1 and fills *out when a block was
+ * found; 0 when the last load had no SRAM blocks or none parsed. */
+int loader_ram_image_info(int want_riscv, void *out);
+/* Resolve the ARM entry for a RAM-target image the way the bootrom
+ * launches a RAM window: apply IMAGE_DEF LOAD_MAPs (RAM-window and
+ * flash blocks) to sram[], then entry_pc/entry_sp from ENTRY_POINT
+ * when present, else SP/PC from the vector table at the IMAGE_DEF
+ * VECTOR_TABLE address or the window base (lowest_addr). Returns 1
+ * and fills pc_out (thumb bit cleared), sp_out and vtor_out
+ * (0 = keep caller's VTOR) on success; 0 when the last load was not
+ * a RAM image or no entry could be resolved. */
+int loader_apply_ram_image_arm_entry(uint8_t *sram, uint32_t sram_size,
+                                     uint32_t *pc_out, uint32_t *sp_out,
+                                     uint32_t *vtor_out);
 uint32_t elf_entry_point_get(void);
 void elf_entry_point_set(uint32_t v);
 

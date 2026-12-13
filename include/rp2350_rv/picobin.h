@@ -210,6 +210,17 @@ picobin_info_t picobin_scan(const uint8_t *flash, uint32_t scan_size);
 picobin_info_t picobin_scan_arch(const uint8_t *flash, uint32_t scan_size,
                                  int want_riscv);
 
+/* Like picobin_scan_arch, but over an arbitrary window whose byte 0
+ * sits at base_addr (e.g. an SRAM image window starting at its lowest
+ * UF2 target, as the bootrom scans REBOOT_TYPE_RAM_IMAGE windows):
+ * block_addr and relative LOAD_MAP storage addresses are resolved
+ * against base_addr instead of the flash base, and PARTITION_TABLE
+ * selection is disabled (the bootrom never looks for partition
+ * tables when launching an image from a RAM window). buf must hold
+ * scan_size bytes starting at base_addr. */
+picobin_info_t picobin_scan_arch_base(const uint8_t *buf, uint32_t base_addr,
+                                      uint32_t scan_size, int want_riscv);
+
 /* Two-phase partition-aware scan for callers that hold the whole flash
  * image in memory but historically only scanned the first 4 KiB:
  *

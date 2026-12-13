@@ -342,6 +342,27 @@ static void bootrom_reapply_arm_partition(void) {
                 "[M33] Partition %d boot: PC=0x%08X SP=0x%08X VTOR=0x%08X (block at flash offset 0x%04X)\n",
                 pbi.selected_partition, cores[CORE0].r[15],
                 cores[CORE0].r[13], cores[CORE0].vtor, pbi.block_offset);
+    } else if (loader_ram_block_count() > 0) {
+        /* RAM-target image (bootrom REBOOT_TYPE_RAM_IMAGE): the
+         * flash vector cpu_reset_core just took is meaningless
+         * (erased flash); resolve LOAD_MAP + ENTRY_POINT/vector
+         * from the SRAM window instead. Gated on RAM blocks so
+         * flash images keep the legacy boot byte-identical. */
+        uint8_t *sram = rp2350_sram_ptr ? rp2350_sram_ptr : cpu.ram;
+        uint32_t sram_size = rp2350_sram_ptr ? 520 * 1024 : RAM_SIZE;
+        uint32_t pc = 0, sp = 0, vtor = 0;
+        if (loader_apply_ram_image_arm_entry(sram, sram_size,
+                                             &pc, &sp, &vtor)) {
+            if (sp != 0) cores[CORE0].r[13] = sp;
+            cores[CORE0].r[15] = pc;
+            cores[CORE0].sp_msp = cores[CORE0].r[13];
+            cores[CORE0].sp_psp = cores[CORE0].r[13];
+            if (vtor != 0)
+                cores[CORE0].vtor = vtor & 0xFFFFFF80u;
+            fprintf(stderr,
+                    "[M33] RAM image boot (watchdog re-entry): PC=0x%08X SP=0x%08X VTOR=0x%08X\n",
+                    cores[CORE0].r[15], cores[CORE0].r[13], cores[CORE0].vtor);
+        }
     }
 }
 
@@ -366,6 +387,29 @@ static void bootrom_reapply_rv_entry(void) {
         fprintf(stderr, "[RV] Picobin boot: PC=0x%08X SP=0x%08X (%s)\n",
                 pbi.entry_pc, pbi.entry_sp,
                 pbi.is_riscv ? "RISC-V" : "ARM");
+    } else if (loader_ram_block_count() > 0) {
+        /* RAM-target RV image: entry from the SRAM-window picobin
+         * (or the window base default), LOAD_MAPs applied onto the
+         * hart SRAM that survived the watchdog reset (no re-copy
+         * of the loader image here — the guest's SRAM persists). */
+        picobin_info_t rpbi;
+        uint32_t ram_pc = loader_ram_lowest_addr(), ram_sp = 0;
+        int have_ram_picobin = loader_ram_image_info(1, &rpbi);
+        if (pbi.found)
+            picobin_apply_load_map(&pbi, cpu.flash, rv_bus.flash_size,
+                                   rv_bus.sram, RV_SRAM_SIZE);
+        if (have_ram_picobin && rpbi.entry_pc != 0)
+            ram_pc = rpbi.entry_pc, ram_sp = rpbi.entry_sp;
+        if (have_ram_picobin)
+            picobin_apply_load_map(&rpbi, cpu.flash, rv_bus.flash_size,
+                                   rv_bus.sram, RV_SRAM_SIZE);
+        rv_cpu_reset(&rv_cores[0], ram_pc);
+        if (ram_sp != 0)
+            rv_cores[0].x[2] = ram_sp;
+        rv_cores[0].x[10] = 0;
+        rv_cores[0].x[11] = have_ram_picobin ? rpbi.block_addr : 0;
+        fprintf(stderr, "[RV] RAM image boot: PC=0x%08X SP=0x%08X\n",
+                ram_pc, ram_sp);
     } else if (elf_entry_point_get()) {
         memcpy(rv_bus.sram, cpu.ram,
                RAM_SIZE < RV_SRAM_SIZE ? RAM_SIZE : RV_SRAM_SIZE);
@@ -1600,12 +1644,31 @@ skip_fuse:
         membus_rp2350_mode = 1;
         /* Patch ROM for RP2350 format (32-bit pointers, RP2350 functions) */
         rom_patch_rp2350_arm();
-        /* Set up 520KB SRAM: allocate static buffer and redirect ARM membus */
+        /* Set up 520KB SRAM: allocate static buffer and redirect ARM membus.
+         * RAM-target UF2s were already loaded by load_uf2 (before arch
+         * auto-detection set M33 mode) into the loader's adopted
+         * 520KB backing (rp2350_sram_ptr when populated) or cpu.ram:
+         * adopt/copy that image instead of zeroing a fresh buffer
+         * over it. With no RAM blocks this is the legacy path. */
         static uint8_t m33_sram[520 * 1024];
-        memset(m33_sram, 0, sizeof(m33_sram));
-        rp2350_sram_ptr = m33_sram;
-        mem_set_ram_ptr(m33_sram, 0x20000000, 520 * 1024);
-        fprintf(stderr, "[M33] SRAM expanded to 520KB (0x20000000-0x20082000)\n");
+        if (rp2350_sram_ptr != NULL && loader_ram_block_count() > 0) {
+            mem_set_ram_ptr(rp2350_sram_ptr, 0x20000000, 520 * 1024);
+            fprintf(stderr,
+                    "[M33] SRAM expanded to 520KB (0x20000000-0x20082000), RAM UF2 image adopted (%d blocks)\n",
+                    loader_ram_block_count());
+        } else {
+            memset(m33_sram, 0, sizeof(m33_sram));
+            if (loader_ram_block_count() > 0) {
+                uint32_t lsize = 0;
+                uint8_t *lback = loader_sram_backing(&lsize);
+                if (lback)
+                    memcpy(m33_sram, lback,
+                           lsize < sizeof(m33_sram) ? lsize : sizeof(m33_sram));
+            }
+            rp2350_sram_ptr = m33_sram;
+            mem_set_ram_ptr(m33_sram, 0x20000000, 520 * 1024);
+            fprintf(stderr, "[M33] SRAM expanded to 520KB (0x20000000-0x20082000)\n");
+        }
         /* Set up RP2350 peripherals for M33 mode */
         static rp2350_periph_state_t m33_periph;
         rp2350_periph_init(&m33_periph, 1);
@@ -1639,6 +1702,44 @@ skip_fuse:
                     "[M33] Partition %d boot: PC=0x%08X SP=0x%08X VTOR=0x%08X (block at flash offset 0x%04X)\n",
                     pbi.selected_partition, cores[CORE0].r[15],
                     cores[CORE0].r[13], cores[CORE0].vtor, pbi.block_offset);
+        } else if (loader_ram_block_count() > 0) {
+            /* RAM-target image: no (valid) flash vector exists;
+             * resolve LOAD_MAP + ENTRY_POINT/RAM vector table via
+             * the bootrom RAM-window launch. Gated on RAM blocks
+             * so flash images keep the legacy boot byte-identical. */
+            uint8_t *sram = rp2350_sram_ptr ? rp2350_sram_ptr : cpu.ram;
+            uint32_t sram_size = rp2350_sram_ptr ? 520 * 1024 : RAM_SIZE;
+            uint32_t pc = 0, sp = 0, vtor = 0;
+            if (loader_apply_ram_image_arm_entry(sram, sram_size,
+                                                 &pc, &sp, &vtor)) {
+                if (sp != 0) cores[CORE0].r[13] = sp;
+                cores[CORE0].r[15] = pc;
+                cores[CORE0].sp_msp = cores[CORE0].r[13];
+                cores[CORE0].sp_psp = cores[CORE0].r[13];
+                if (vtor != 0)
+                    cores[CORE0].vtor = vtor & 0xFFFFFF80u;
+                fprintf(stderr,
+                        "[M33] RAM image boot: PC=0x%08X SP=0x%08X VTOR=0x%08X\n",
+                        cores[CORE0].r[15], cores[CORE0].r[13],
+                        cores[CORE0].vtor);
+            }
+        }
+    } else if (arch == ARCH_M0PLUS && loader_ram_block_count() > 0) {
+        /* RP2040 RAM-only images (pico-debug style): same RAM
+         * window launch on the 264KB cpu.ram backing. */
+        uint32_t pc = 0, sp = 0, vtor = 0;
+        if (loader_apply_ram_image_arm_entry(cpu.ram, RAM_SIZE,
+                                             &pc, &sp, &vtor)) {
+            if (sp != 0) cores[CORE0].r[13] = sp;
+            cores[CORE0].r[15] = pc;
+            cores[CORE0].sp_msp = cores[CORE0].r[13];
+            cores[CORE0].sp_psp = cores[CORE0].r[13];
+            if (vtor != 0)
+                cores[CORE0].vtor = vtor & 0xFFFFFF80u;
+            fprintf(stderr,
+                    "[Boot] RAM image boot: PC=0x%08X SP=0x%08X VTOR=0x%08X\n",
+                    cores[CORE0].r[15], cores[CORE0].r[13],
+                    cores[CORE0].vtor);
         }
     }
 
@@ -1665,6 +1766,18 @@ skip_fuse:
         /* Initialize RP2350 memory bus with 520KB SRAM */
         rv_membus_init(&rv_bus, cpu.flash, FLASH_SIZE,
                        timing_config.cycles_per_us);
+        /* RAM-target UF2 blocks were loaded into the loader SRAM
+         * backing (rv_membus_init just zeroed rv_bus.sram): sync
+         * them in BEFORE any LOAD_MAP application below, so
+         * SRAM-resident segments are present (and flash->SRAM
+         * LOAD_MAP copies then land on the real image). */
+        if (loader_ram_block_count() > 0) {
+            uint32_t lsize = 0;
+            uint8_t *lback = loader_sram_backing(&lsize);
+            if (lback)
+                memcpy(rv_bus.sram, lback,
+                       lsize < RV_SRAM_SIZE ? lsize : RV_SRAM_SIZE);
+        }
 
         /* Initialize bootrom in RP2350 ROM */
         rv_bootrom_init(rv_bus.rom, rv_bus.rom_size,
@@ -1720,6 +1833,30 @@ skip_fuse:
             fprintf(stderr, "[RV] Picobin boot: PC=0x%08X SP=0x%08X (%s)\n",
                     pbi.entry_pc, pbi.entry_sp,
                     pbi.is_riscv ? "RISC-V" : "ARM");
+        } else if (loader_ram_block_count() > 0) {
+            /* RAM-target RV image (no flash ENTRY_POINT): resolve
+             * from the SRAM-window picobin, defaulting PC to the
+             * window base (bootrom RAM launch default). The loader
+             * blocks were already copied into rv_bus.sram above;
+             * apply any flash/RAM LOAD_MAPs on top. */
+            picobin_info_t rpbi;
+            uint32_t ram_pc = loader_ram_lowest_addr(), ram_sp = 0;
+            int have_ram_picobin = loader_ram_image_info(1, &rpbi);
+            if (pbi.found)
+                picobin_apply_load_map(&pbi, cpu.flash, rv_bus.flash_size,
+                                       rv_bus.sram, RV_SRAM_SIZE);
+            if (have_ram_picobin && rpbi.entry_pc != 0)
+                ram_pc = rpbi.entry_pc, ram_sp = rpbi.entry_sp;
+            if (have_ram_picobin)
+                picobin_apply_load_map(&rpbi, cpu.flash, rv_bus.flash_size,
+                                       rv_bus.sram, RV_SRAM_SIZE);
+            rv_cpu_reset(&rv_cores[0], ram_pc);
+            if (ram_sp != 0)
+                rv_cores[0].x[2] = ram_sp;
+            rv_cores[0].x[10] = 0;
+            rv_cores[0].x[11] = have_ram_picobin ? rpbi.block_addr : 0;
+            fprintf(stderr, "[RV] RAM image boot: PC=0x%08X SP=0x%08X\n",
+                    ram_pc, ram_sp);
         } else if (raw_path) {
             /* Raw image boot (Linux): entry = raw_addr, a0=hartid,
              * a1=DTB physical address (RISC-V boot protocol). */

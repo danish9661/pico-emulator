@@ -170,9 +170,19 @@ int picoemu_init(int arch) {
             m33_init_overlay();
             rom_patch_rp2350_arm();
             static uint8_t wasm_m33_sram[520 * 1024];
-            memset(wasm_m33_sram, 0, sizeof(wasm_m33_sram));
-            rp2350_sram_ptr = wasm_m33_sram;
-            mem_set_ram_ptr(wasm_m33_sram, 0x20000000, 520 * 1024);
+            /* A RAM-target UF2 loaded before this init (some runners
+             * load first) already populated the loader's adopted
+             * 520KB backing in rp2350_sram_ptr: keep it instead of
+             * zeroing a fresh buffer over the image. Normal
+             * init->load order zeroes as before (the loader then
+             * writes into this buffer). */
+            if (rp2350_sram_ptr != NULL && loader_ram_block_count() > 0) {
+                mem_set_ram_ptr(rp2350_sram_ptr, 0x20000000, 520 * 1024);
+            } else {
+                memset(wasm_m33_sram, 0, sizeof(wasm_m33_sram));
+                rp2350_sram_ptr = wasm_m33_sram;
+                mem_set_ram_ptr(wasm_m33_sram, 0x20000000, 520 * 1024);
+            }
             static rp2350_periph_state_t wasm_m33_periph;
             rp2350_periph_init(&wasm_m33_periph, 1);
             membus_rp2350_periph = &wasm_m33_periph;
@@ -250,6 +260,11 @@ int picoemu_load_uf2(const uint8_t *data, int len) {
         membus_rp2350_mode = 1;
     if (ret > 0 && wasm_secureboot_gate() != 0) {
         if (bak) memcpy(cpu.flash, bak, FLASH_SIZE_MAX);
+        /* A refused RAM-target image must not remain in SRAM either
+         * (a following reset would boot it via the RAM window). */
+        uint32_t lsize = 0;
+        uint8_t *lback = loader_sram_backing(&lsize);
+        if (lback) memset(lback, 0, lsize);
         free(bak);
         return -1;
     }
@@ -318,6 +333,16 @@ void picoemu_reset(void) {
         picobin_info_t pbi = picobin_scan_arch_extended(cpu.flash,
                                                         rv_bus.flash_size,
                                                         4096, 1);
+        /* RAM-target UF2 blocks live in the loader SRAM backing,
+         * not rv_bus.sram: sync them in before any LOAD_MAP below
+         * (user reset semantics — re-boot the loaded image). */
+        if (!elf_entry_point_get() && loader_ram_block_count() > 0) {
+            uint32_t lsize = 0;
+            uint8_t *lback = loader_sram_backing(&lsize);
+            if (lback)
+                memcpy(rv_bus.sram, lback,
+                       lsize < RV_SRAM_SIZE ? lsize : RV_SRAM_SIZE);
+        }
         if (elf_entry_point_get()) {
             /* ELF-loaded RISC-V image: boot crt0 at ELF entry directly
              * (the picobin second stage in flash crashes without full
@@ -340,6 +365,25 @@ void picoemu_reset(void) {
              * block address in flash (second stage may consult it). */
             rv_cores[0].x[10] = 0;
             rv_cores[0].x[11] = pbi.block_addr;
+        } else if (loader_ram_block_count() > 0) {
+            /* RAM-target RV image: SRAM-window picobin entry, or
+             * the window-base default; loader blocks were copied
+             * into rv_bus.sram above. */
+            picobin_info_t rpbi;
+            uint32_t ram_pc = loader_ram_lowest_addr(), ram_sp = 0;
+            int have_ram_picobin = loader_ram_image_info(1, &rpbi);
+            if (pbi.found)
+                picobin_apply_load_map(&pbi, cpu.flash, FLASH_SIZE_MAX,
+                                       rv_bus.sram, RV_SRAM_SIZE);
+            if (have_ram_picobin && rpbi.entry_pc != 0)
+                ram_pc = rpbi.entry_pc, ram_sp = rpbi.entry_sp;
+            if (have_ram_picobin)
+                picobin_apply_load_map(&rpbi, cpu.flash, FLASH_SIZE_MAX,
+                                       rv_bus.sram, RV_SRAM_SIZE);
+            rv_cpu_reset(&rv_cores[0], ram_pc);
+            if (ram_sp != 0) rv_cores[0].x[2] = ram_sp;
+            rv_cores[0].x[10] = 0;
+            rv_cores[0].x[11] = have_ram_picobin ? rpbi.block_addr : 0;
         } else {
             rv_cpu_reset(&rv_cores[0], 0x00000000);
         }
@@ -372,6 +416,31 @@ void picoemu_reset(void) {
                 cores[CORE0].r[15] = pbi.entry_pc & ~1u;
                 if (pbi.vtor != 0)
                     cores[CORE0].vtor = pbi.vtor & 0xFFFFFF80u;
+            } else if (loader_ram_block_count() > 0) {
+                uint8_t *sram = rp2350_sram_ptr ? rp2350_sram_ptr : cpu.ram;
+                uint32_t sram_size = rp2350_sram_ptr ? 520 * 1024 : RAM_SIZE;
+                uint32_t pc = 0, sp = 0, vtor = 0;
+                if (loader_apply_ram_image_arm_entry(sram, sram_size,
+                                                     &pc, &sp, &vtor)) {
+                    if (sp != 0) cores[CORE0].r[13] = sp;
+                    cores[CORE0].r[15] = pc;
+                    cores[CORE0].sp_msp = cores[CORE0].r[13];
+                    cores[CORE0].sp_psp = cores[CORE0].r[13];
+                    if (vtor != 0)
+                        cores[CORE0].vtor = vtor & 0xFFFFFF80u;
+                }
+            }
+        } else if (loader_ram_block_count() > 0) {
+            /* RP2040 RAM-only image on the 264KB backing. */
+            uint32_t pc = 0, sp = 0, vtor = 0;
+            if (loader_apply_ram_image_arm_entry(cpu.ram, RAM_SIZE,
+                                                 &pc, &sp, &vtor)) {
+                if (sp != 0) cores[CORE0].r[13] = sp;
+                cores[CORE0].r[15] = pc;
+                cores[CORE0].sp_msp = cores[CORE0].r[13];
+                cores[CORE0].sp_psp = cores[CORE0].r[13];
+                if (vtor != 0)
+                    cores[CORE0].vtor = vtor & 0xFFFFFF80u;
             }
         }
     }
@@ -558,6 +627,19 @@ static void wasm_bootrom_reapply_arm_partition(void) {
         cores[CORE0].r[15] = pbi.entry_pc & ~1u;
         if (pbi.vtor != 0)
             cores[CORE0].vtor = pbi.vtor & 0xFFFFFF80u;
+    } else if (loader_ram_block_count() > 0) {
+        uint8_t *sram = rp2350_sram_ptr ? rp2350_sram_ptr : cpu.ram;
+        uint32_t sram_size = rp2350_sram_ptr ? 520 * 1024 : RAM_SIZE;
+        uint32_t pc = 0, sp = 0, vtor = 0;
+        if (loader_apply_ram_image_arm_entry(sram, sram_size,
+                                             &pc, &sp, &vtor)) {
+            if (sp != 0) cores[CORE0].r[13] = sp;
+            cores[CORE0].r[15] = pc;
+            cores[CORE0].sp_msp = cores[CORE0].r[13];
+            cores[CORE0].sp_psp = cores[CORE0].r[13];
+            if (vtor != 0)
+                cores[CORE0].vtor = vtor & 0xFFFFFF80u;
+        }
     }
 }
 
@@ -580,6 +662,24 @@ static void wasm_bootrom_reapply_rv_entry(void) {
         if (pbi.entry_sp != 0) rv_cores[0].x[2] = pbi.entry_sp;
         rv_cores[0].x[10] = 0;                /* a0 = boot flags */
         rv_cores[0].x[11] = pbi.block_addr;   /* a1 = picobin block */
+    } else if (loader_ram_block_count() > 0) {
+        /* RAM-window entry on the persistent hart SRAM (watchdog:
+         * no loader-image re-copy, LOAD_MAPs re-applied only). */
+        picobin_info_t rpbi;
+        uint32_t ram_pc = loader_ram_lowest_addr(), ram_sp = 0;
+        int have_ram_picobin = loader_ram_image_info(1, &rpbi);
+        if (pbi.found)
+            picobin_apply_load_map(&pbi, cpu.flash, FLASH_SIZE_MAX,
+                                   rv_bus.sram, RV_SRAM_SIZE);
+        if (have_ram_picobin && rpbi.entry_pc != 0)
+            ram_pc = rpbi.entry_pc, ram_sp = rpbi.entry_sp;
+        if (have_ram_picobin)
+            picobin_apply_load_map(&rpbi, cpu.flash, FLASH_SIZE_MAX,
+                                   rv_bus.sram, RV_SRAM_SIZE);
+        rv_cpu_reset(&rv_cores[0], ram_pc);
+        if (ram_sp != 0) rv_cores[0].x[2] = ram_sp;
+        rv_cores[0].x[10] = 0;
+        rv_cores[0].x[11] = have_ram_picobin ? rpbi.block_addr : 0;
     } else {
         rv_cpu_reset(&rv_cores[0], 0x00000000);
     }
@@ -614,7 +714,8 @@ static void picoemu_watchdog_reboot(void) {
     } else {
         cpu_reset_core(CORE0);
         if (wasm_corepool_num_cores() > 1) cpu_reset_core(CORE1);
-        if (current_arch == ARCH_M33) wasm_bootrom_reapply_arm_partition();
+        if (current_arch == ARCH_M33 || loader_ram_block_count() > 0)
+            wasm_bootrom_reapply_arm_partition();
     }
 }
 

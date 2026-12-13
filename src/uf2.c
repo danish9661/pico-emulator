@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include "emulator.h"
 #include "rp2350_rv/picobin.h"
+#include "rp2350_rv/rp2350_memmap.h"
 
 /* UF2 Block Structure (512 bytes) */
 typedef struct {
@@ -57,6 +58,247 @@ static int uf2_block_flash_offset(const uf2_block_t *block, uint32_t *offset_out
     return 1;
 }
 
+/* ------------------------------------------------------------------ */
+/* SRAM-target ("RAM-only") UF2 blocks.                                 */
+/*                                                                      */
+/* The RP2040/RP2350 bootrom UF2 downloader accepts blocks whose       */
+/* target is in SRAM as well as flash (RP2350: REBOOT_TYPE_RAM_IMAGE,  */
+/* window = lowest target .. SRAM_END, then a picobin/vector launch    */
+/* from that window). pico-debug/pico2-debug are the canonical users:  */
+/* every block lands at the top of SRAM and nothing is written to      */
+/* flash. The loader therefore routes SRAM targets into the RAM        */
+/* backing instead of rejecting them as out of flash bounds:           */
+/*   - RP2040 window  0x20000000..+264KB  -> cpu.ram                    */
+/*   - RP2350 window  0x20000000..+520KB  -> rp2350_sram_ptr when a      */
+/*     caller installed one (WASM M33 init, tests), else the           */
+/*     loader-owned 520KB buffer below, adopted into                   */
+/*     rp2350_sram_ptr so late M33/RV init in main.c/wasm (which       */
+/*     historically allocated+zeroed a fresh buffer AFTER load)        */
+/*     keeps the loaded image instead of zeroing over it.              */
+/* The SRAM alias window (+0x01000000) maps onto the same backing      */
+/* with the canonical 0x20000000-based address recorded.               */
+/* ------------------------------------------------------------------ */
+
+#define UF2_RP2350_SRAM_SIZE RP2350_SRAM_SIZE /* 520KB */
+
+static uint8_t uf2_owned_sram[UF2_RP2350_SRAM_SIZE];
+
+static int loader_ram_blocks;
+static int loader_flash_blocks;
+static uint32_t loader_ram_lowest;       /* canonical; 0 = none */
+static uint8_t *loader_sram_used;        /* backing chosen last load */
+static uint32_t loader_sram_used_size;
+
+int loader_ram_block_count(void) { return loader_ram_blocks; }
+int loader_flash_block_count(void) { return loader_flash_blocks; }
+uint32_t loader_ram_lowest_addr(void) { return loader_ram_lowest; }
+
+uint8_t *loader_sram_backing(uint32_t *size_out) {
+    if (size_out) *size_out = 0;
+    if (!loader_ram_blocks || !loader_sram_used) return NULL;
+    if (size_out) *size_out = loader_sram_used_size;
+    return loader_sram_used;
+}
+
+/* Reset per-load RAM/Flash accounting. Called at load_uf2 entry so
+ * counters always describe the LAST load. The loader-owned RP2350
+ * buffer is zeroed here when already adopted (fresh image, no stale
+ * bytes past the loaded blocks); caller-owned backings (installed
+ * rp2350_sram_ptr / cpu.ram) are left alone — their owners zero them
+ * at init (WASM M33 init, cpu_init/reset paths). */
+static void loader_reset_ram_state(void) {
+    loader_ram_blocks = 0;
+    loader_flash_blocks = 0;
+    loader_ram_lowest = 0;
+    loader_sram_used = NULL;
+    loader_sram_used_size = 0;
+    if (rp2350_sram_ptr == uf2_owned_sram)
+        memset(uf2_owned_sram, 0, sizeof(uf2_owned_sram));
+}
+
+void loader_clear_ram_load_state(void) { loader_reset_ram_state(); }
+
+/* Decide (once per load) and return the SRAM backing for a canonical
+ * offset, or NULL when offset is outside the backing's window.
+ * rp2350_ctx: family/RAM-size hint that this load is an RP2350 image. */
+static uint8_t *loader_choose_sram_backing(int rp2350_ctx,
+                                           uint32_t offset,
+                                           uint32_t payload,
+                                           uint32_t *size_out) {
+    if (loader_sram_used) {
+        if (offset > loader_sram_used_size ||
+            payload > loader_sram_used_size - offset)
+            return NULL;
+        *size_out = loader_sram_used_size;
+        return loader_sram_used;
+    }
+    if (rp2350_ctx) {
+        if (!rp2350_sram_ptr) {
+            rp2350_sram_ptr = uf2_owned_sram;
+            memset(uf2_owned_sram, 0, sizeof(uf2_owned_sram));
+        }
+        loader_sram_used = rp2350_sram_ptr;
+        loader_sram_used_size = UF2_RP2350_SRAM_SIZE;
+    } else {
+        loader_sram_used = cpu.ram;
+        loader_sram_used_size = RAM_SIZE;
+    }
+    if (offset > loader_sram_used_size ||
+        payload > loader_sram_used_size - offset)
+        return NULL;
+    *size_out = loader_sram_used_size;
+    return loader_sram_used;
+}
+
+/* Canonical SRAM offset for a target in the SRAM window or its
+ * +0x01000000 alias; 1 on hit. */
+static int uf2_block_sram_offset(uint32_t target, uint32_t *offset_out) {
+    if (target >= RAM_BASE && target < RAM_BASE + UF2_RP2350_SRAM_SIZE) {
+        *offset_out = target - RAM_BASE;
+        return 1;
+    }
+    if (target >= SRAM_ALIAS_BASE &&
+        target < SRAM_ALIAS_BASE + UF2_RP2350_SRAM_SIZE) {
+        *offset_out = target - SRAM_ALIAS_BASE;
+        return 1;
+    }
+    return 0;
+}
+
+/* Scan the RAM-image window in the loader backing (lowest target ..
+ * backing end) for a picobin block, mirroring the bootrom's RAM
+ * window search. out must point at a picobin_info_t. */
+int loader_ram_image_info(int want_riscv, void *out) {
+    picobin_info_t *pbi = (picobin_info_t *)out;
+    uint32_t size = 0;
+    uint8_t *backing = loader_sram_backing(&size);
+    if (!backing || !loader_ram_lowest) return 0;
+    uint32_t off = loader_ram_lowest - RAM_BASE;
+    if (off >= size) return 0;
+    *pbi = picobin_scan_arch_base(backing + off, loader_ram_lowest,
+                                  size - off, want_riscv);
+    return pbi->found ? 1 : 0;
+}
+
+static int ram_window_read32(const uint8_t *sram, uint32_t sram_size,
+                             uint32_t addr, uint32_t *out) {
+    uint32_t base = addr;
+    if (addr >= SRAM_ALIAS_BASE &&
+        addr < SRAM_ALIAS_BASE + UF2_RP2350_SRAM_SIZE)
+        base = RAM_BASE + (addr - SRAM_ALIAS_BASE);
+    if (base >= RAM_BASE && base < RAM_BASE + sram_size &&
+        (base - RAM_BASE) + 4 <= sram_size) {
+        memcpy(out, sram + (base - RAM_BASE), 4);
+        return 1;
+    }
+    if (base >= FLASH_BASE && base < FLASH_BASE + FLASH_SIZE_MAX) {
+        uint32_t off = base - FLASH_BASE;
+        if (off + 4 <= FLASH_SIZE_MAX) {
+            memcpy(out, &cpu.flash[off], 4);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int loadmap_entries_equal(const picobin_info_t *a,
+                                 const picobin_info_t *b) {
+    if (a->load_map_count != b->load_map_count) return 0;
+    for (int i = 0; i < a->load_map_count; i++) {
+        if (a->load_map[i].storage_addr != b->load_map[i].storage_addr ||
+            a->load_map[i].runtime_addr != b->load_map[i].runtime_addr ||
+            a->load_map[i].size != b->load_map[i].size)
+            return 0;
+    }
+    return 1;
+}
+
+/* Bootrom RAM-window launch resolution for ARM (see emulator.h).
+ * LOAD_MAP application is double-copy safe by construction:
+ * picobin_apply_load_map bounds-checks every src/dst against the
+ * buffers handed in, skips exact src==dst entries, and memmoves
+ * same-buffer overlaps — flash-resident segments are (re)copied
+ * flash->SRAM, SRAM-resident (UF2-loaded) segments are already in
+ * place, and storage==0 clears only memset the .bss runtime ranges
+ * a LOAD_MAP names, exactly as the bootrom does at verify time. */
+int loader_apply_ram_image_arm_entry(uint8_t *sram, uint32_t sram_size,
+                                     uint32_t *pc_out, uint32_t *sp_out,
+                                     uint32_t *vtor_out) {
+    if (pc_out) *pc_out = 0;
+    if (sp_out) *sp_out = 0;
+    if (vtor_out) *vtor_out = 0;
+    if (!loader_ram_blocks || !loader_ram_lowest || !sram || !sram_size)
+        return 0;
+    uint32_t win_off = loader_ram_lowest - RAM_BASE;
+    if (win_off >= sram_size) return 0;
+
+    picobin_info_t rpbi;
+    memset(&rpbi, 0, sizeof(rpbi));
+    rpbi.selected_partition = -1;
+    rpbi = picobin_scan_arch_base(sram + win_off, loader_ram_lowest,
+                                  sram_size - win_off, 0);
+    picobin_info_t fpbi;
+    memset(&fpbi, 0, sizeof(fpbi));
+    fpbi.selected_partition = -1;
+    fpbi = picobin_scan_arch(cpu.flash, 4096, 0);
+
+    if (rpbi.found && rpbi.load_map_count)
+        picobin_apply_load_map(&rpbi, cpu.flash, FLASH_SIZE_MAX,
+                               sram, sram_size);
+    if (fpbi.found && fpbi.load_map_count &&
+        !(rpbi.found && loadmap_entries_equal(&rpbi, &fpbi)))
+        picobin_apply_load_map(&fpbi, cpu.flash, FLASH_SIZE_MAX,
+                               sram, sram_size);
+
+    uint32_t pc = 0, sp = 0, vtor = 0;
+    if (rpbi.found && rpbi.entry_pc != 0) {
+        pc = rpbi.entry_pc;
+        sp = rpbi.entry_sp;
+        /* Bootrom default: no VECTOR_TABLE item -> window base. */
+        vtor = rpbi.vtor ? rpbi.vtor : loader_ram_lowest;
+    } else if (rpbi.found) {
+        /* No ENTRY_POINT (e.g. pico2-debug): SP/PC from the vector
+         * table at VECTOR_TABLE or, by default, the window base —
+         * the bootrom's rolled_vector_table_addr defaulting. */
+        vtor = rpbi.vtor ? rpbi.vtor : loader_ram_lowest;
+        if (!ram_window_read32(sram, sram_size, vtor, &sp) ||
+            !ram_window_read32(sram, sram_size, vtor + 4, &pc) || pc == 0)
+            return 0;
+    } else if (fpbi.found && fpbi.entry_pc != 0) {
+        pc = fpbi.entry_pc;
+        sp = fpbi.entry_sp;
+        vtor = fpbi.vtor;
+    } else if (loader_detected_arch() == FW_ARCH_ARM_M0P) {
+        /* No picobin anywhere: RP2040 bootrom RAM launch. The
+         * RP2040 UF2 downloader reboots with
+         * safe_reboot(lowest_addr, SRAM_END) — watchdog scratch
+         * handoff PC=lowest/SP=SRAM_END — and the image-base code
+         * (SDK run-from-ram crt0, pico-debug preboot) installs its
+         * own SP/VTOR. The bootrom does NOT read a vector table
+         * at the image base (pico-bootrom-rp2040 #6). RP2350
+         * images always carry a picobin block, so this fallback
+         * is RP2040-only; M33 with no picobin keeps the caller's
+         * flash reset state. */
+        pc = loader_ram_lowest;
+        sp = RAM_BASE + sram_size;
+        vtor = 0; /* bootrom leaves VTOR at its ROM default */
+    } else {
+        return 0;
+    }
+    if (pc == 0) return 0;
+    if (pc_out) *pc_out = pc & ~1u;
+    if (sp_out) *sp_out = sp;
+    if (vtor_out) *vtor_out = vtor;
+    fprintf(stderr,
+            "[LOADER] RAM image boot: PC=0x%08X SP=0x%08X VTOR=0x%08X "
+            "(%s, %d SRAM blocks, lowest 0x%08X)\n",
+            pc & ~1u, sp, vtor,
+            rpbi.found ? "picobin RAM window" :
+            fpbi.found ? "picobin flash ENTRY_POINT" : "RP2040 RAM base entry",
+            loader_ram_blocks, loader_ram_lowest);
+    return 1;
+}
+
 static const char *family_id_name(uint32_t id) {
     switch (id) {
     case UF2_FAMILY_RP2040:     return "RP2040 (Cortex-M0+)";
@@ -79,6 +321,8 @@ int load_uf2(const char *filename) {
     int blocks_total = 0;
     uint32_t family_id = 0;
     int family_detected = 0;
+
+    loader_reset_ram_state();
 
     fprintf(stderr, "[LOADER] Starting UF2 load from: %s\n", filename);
 
@@ -146,27 +390,82 @@ int load_uf2(const char *filename) {
             continue;
         }
         uint32_t offset;
-        if (!uf2_block_flash_offset(&block, &offset)) {
-            fprintf(stderr,
-                    "[LOADER] WARNING: Block %d target 0x%08X size %u out of Flash bounds\n",
-                    blocks_total, block.target_addr, block.payload_size);
-            continue;
+        uint8_t *dest = NULL;
+        int dest_is_sram = 0;
+        if (uf2_block_flash_offset(&block, &offset)) {
+            dest = &cpu.flash[offset];
+        } else {
+            /* Not a flash block: try the SRAM windows (canonical
+             * 0x20000000 and its alias). Payload/alignment rules are
+             * the same 256-byte-page UF2 rules as flash. */
+            uint32_t sram_off = 0;
+            if (block.payload_size == 0 ||
+                block.payload_size % 256 != 0 ||
+                block.payload_size > sizeof(block.data) ||
+                (block.target_addr & 0xFFu) ||
+                !uf2_block_sram_offset(block.target_addr, &sram_off)) {
+                fprintf(stderr,
+                        "[LOADER] WARNING: Block %d target 0x%08X size %u out of Flash/SRAM bounds\n",
+                        blocks_total, block.target_addr, block.payload_size);
+                continue;
+            }
+            /* RP2350 context for the backing decision: an installed
+             * 520KB backing or RP2350 membus mode, an RP2350/ABS
+             * family (possibly from an earlier block), or a target
+             * past the RP2040 window (impossible on an RP2040). */
+            int rp2350_ctx =
+                rp2350_sram_ptr != NULL || membus_rp2350_mode ||
+                (family_detected &&
+                 (family_id == UF2_FAMILY_RP2350_ARM ||
+                  family_id == UF2_FAMILY_RP2350_RV ||
+                  family_id == UF2_FAMILY_RP2350_ABS)) ||
+                (!family_detected && sram_off >= RAM_SIZE);
+            uint32_t sram_size = 0;
+            uint8_t *backing = loader_choose_sram_backing(
+                rp2350_ctx, sram_off, block.payload_size, &sram_size);
+            if (!backing) {
+                fprintf(stderr,
+                        "[LOADER] WARNING: Block %d target 0x%08X size %u out of Flash/SRAM bounds\n",
+                        blocks_total, block.target_addr, block.payload_size);
+                continue;
+            }
+            offset = sram_off;
+            dest = backing + sram_off;
+            dest_is_sram = 1;
         }
 
-        /* Write payload to Flash */
-        memcpy(&cpu.flash[offset], block.data, block.payload_size);
+        /* Write payload to flash or SRAM backing */
+        memcpy(dest, block.data, block.payload_size);
         blocks_loaded++;
+        if (dest_is_sram) {
+            uint32_t canon = RAM_BASE + offset;
+            loader_ram_blocks++;
+            if (!loader_ram_lowest || canon < loader_ram_lowest)
+                loader_ram_lowest = canon;
+        } else {
+            loader_flash_blocks++;
+        }
 
         /* DEBUG: Verify what we wrote */
         if (block.payload_size >= 4) {
             uint32_t verify;
-            memcpy(&verify, &cpu.flash[offset], 4);
-            fprintf(stderr, "[LOADER] Wrote to flash[0x%08X] = 0x%08X\n", offset, verify);
+            memcpy(&verify, dest, 4);
+            fprintf(stderr, "[LOADER] Wrote to %s[0x%08X] = 0x%08X\n",
+                    dest_is_sram ? "SRAM" : "flash", offset, verify);
         }
     }
 
     fclose(f);
     fprintf(stderr, "[LOADER] Load complete: %d/%d valid blocks processed\n", blocks_loaded, blocks_total);
+    if (loader_ram_blocks > 0) {
+        uint32_t sram_size = 0;
+        (void)loader_sram_backing(&sram_size);
+        fprintf(stderr,
+                "[LOADER] SRAM (RAM-image) blocks: %d, flash blocks: %d, "
+                "lowest SRAM target 0x%08X, SRAM backing %u bytes\n",
+                loader_ram_blocks, loader_flash_blocks,
+                loader_ram_lowest, sram_size);
+    }
 
     if (!family_detected)
         fprintf(stderr, "[LOADER] No family ID found — assuming RP2040\n");
@@ -206,6 +505,21 @@ int load_uf2(const char *filename) {
             picobin_arch = FW_ARCH_RV32;
         } else if (pbi.has_arm_block && !pbi.has_riscv_block) {
             picobin_arch = pbi.is_rp2350 ? FW_ARCH_ARM_M33 : FW_ARCH_ARM_M0P;
+        }
+        if (picobin_arch == FW_ARCH_UNKNOWN && loader_ram_blocks > 0) {
+            /* SRAM-only image: no flash picobin to consult (flash
+             * stayed erased), so take the arch from the RAM window
+             * the same way — this is also the only source for
+             * Absolute-family RAM images. */
+            picobin_info_t rpbi;
+            if (loader_ram_image_info(-1, &rpbi)) {
+                if (rpbi.has_riscv_block && !rpbi.has_arm_block) {
+                    picobin_arch = FW_ARCH_RV32;
+                } else if (rpbi.has_arm_block && !rpbi.has_riscv_block) {
+                    picobin_arch = rpbi.is_rp2350 ? FW_ARCH_ARM_M33
+                                                  : FW_ARCH_ARM_M0P;
+                }
+            }
         }
         if (picobin_arch != FW_ARCH_UNKNOWN && picobin_arch != detected_arch) {
             fprintf(stderr,

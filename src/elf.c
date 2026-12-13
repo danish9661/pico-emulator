@@ -148,6 +148,9 @@ static int region_contains(uint32_t base, uint32_t region_size,
 }
 
 int load_elf(const char *filename) {
+    /* An ELF load supersedes any previous UF2 load: RAM-target UF2
+     * accounting must not leak into ELF boot paths. */
+    loader_clear_ram_load_state();
     FILE *f = fopen(filename, "rb");
     if (!f) {
         perror("[ELF] Failed to open file");
