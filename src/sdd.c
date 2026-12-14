@@ -202,7 +202,50 @@ int sdd_create_from_arg(const char *arg) {
         return sdd_create_spimirror(spi_bus);
     }
 
+    if (strcmp(type, "tpm") == 0) {
+        int spi_bus = 0;
+        if (opts) {
+            char *saveptr = NULL;
+            char *token = strtok_r(opts, ",", &saveptr);
+            while (token) {
+                if (strncmp(token, "spi=", 4) == 0) spi_bus = atoi(token + 4);
+                token = strtok_r(NULL, ",", &saveptr);
+            }
+        }
+        return sdd_create_tpm(spi_bus);
+    }
+
+    if (strcmp(type, "atecc608") == 0 || strcmp(type, "atecc") == 0) {
+        int i2c_bus = 0, i2c_addr = 0x60;
+        if (opts) {
+            char *saveptr = NULL;
+            char *token = strtok_r(opts, ",", &saveptr);
+            while (token) {
+                if (strncmp(token, "i2c=", 4) == 0) i2c_bus = atoi(token + 4);
+                else if (strncmp(token, "addr=", 5) == 0)
+                    i2c_addr = (int)strtol(token + 5, NULL, 0);
+                token = strtok_r(NULL, ",", &saveptr);
+            }
+        }
+        return sdd_create_atecc608(i2c_bus, i2c_addr);
+    }
+
+    if (strcmp(type, "stsafe") == 0) {
+        int i2c_bus = 0, i2c_addr = 0x34;
+        if (opts) {
+            char *saveptr = NULL;
+            char *token = strtok_r(opts, ",", &saveptr);
+            while (token) {
+                if (strncmp(token, "i2c=", 4) == 0) i2c_bus = atoi(token + 4);
+                else if (strncmp(token, "addr=", 5) == 0)
+                    i2c_addr = (int)strtol(token + 5, NULL, 0);
+                token = strtok_r(NULL, ",", &saveptr);
+            }
+        }
+        return sdd_create_stsafe(i2c_bus, i2c_addr);
+    }
+
     fprintf(stderr, "[SDD] Unknown device type: '%s'\n", type);
-    fprintf(stderr, "[SDD] Available types: thermometer, eeprom, jsmirror, spimirror\n");
+    fprintf(stderr, "[SDD] Available types: thermometer, eeprom, jsmirror, spimirror, tpm, atecc608, stsafe\n");
     return -1;
 }

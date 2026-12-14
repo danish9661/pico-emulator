@@ -585,6 +585,10 @@ void etm_observe_retire(int core, uint32_t pc, uint32_t next_pc,
 void etm_observe_exception_entry(int core, uint32_t vector_num,
                                  uint32_t return_pc, uint32_t handler_pc);
 void etm_observe_exception_return(int core, uint32_t return_pc);
+/* Context packet on a traced-context change (RV32 privilege mapped
+ * to EL; see the encoder comment in devtools.c). Emits only when
+ * the EL value differs from the last traced one for that core. */
+void etm_observe_context_change(int core, uint32_t el);
 /* RV32 (Hazard3) retirement observer, used by rv_cpu.c: branches are
  * classified by the caller (cond_branch=1 for BEQ/BNE/... and
  * C.BEQZ/C.BNEZ), taken discontinuities broadcast a Long Address +
@@ -613,6 +617,15 @@ void etm_observe_idle_wake(int core);
  * the per-core TRCPRGCTLR.EN bit is set. */
 int etm_should_stall(int core);
 int etm_core_enabled(int core);
+/* Minimal DWT window (0xE0001000, ARM cores only): COMPn/MASKn/
+ * FUNCTIONn storage for the four RP2350 comparators -- the state
+ * feeding the ETM PE comparator inputs / single-shot resource
+ * (see devtools.c). Performance counters and watchpoint/ITM side
+ * effects are not modelled. Routed in membus.c only (Hazard3 has
+ * no DWT). */
+int dwt_match(uint32_t addr);
+uint32_t dwt_read(uint32_t addr);
+void dwt_write(uint32_t addr, uint32_t val);
 
 /* ACCESSCTRL (RP2350, base 0x40060000) — M33 TrustZone peripheral gate.
  * Register map + reset values follow pico-sdk hardware/regs/accessctrl.h

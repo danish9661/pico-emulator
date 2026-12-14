@@ -521,6 +521,13 @@ void bt_classic_test_set_ssp(const uint8_t addr[6], int on);
  * when the guest enabled SC host support (HCI_Write_Secure_Connections_
  * Host_Support 0x0C7A) AND this flag is on; otherwise E0 (spec downgrade). */
 void bt_classic_test_set_peer_sc(const uint8_t addr[6], int on);
+/* Peer registry Clock_Offset (HCI Inquiry_Result/Extended_Inquiry
+ * field, Vol 4 Part E 7.7.2/7.7.38: bits 14:0 = CLK[16:2] of the
+ * clock difference, bit 15 reserved). Snapshotted at link allocation
+ * for incoming (Peripheral-role) links as the master-CLK offset; see
+ * the CLK model in cyw43.c. */
+void bt_classic_test_set_peer_clock_offset(const uint8_t addr[6],
+                                           uint16_t clock_offset);
 void bt_classic_test_set_peer_io_cap(const uint8_t addr[6], uint8_t io_cap);
 int bt_classic_test_handle_for_peer(const uint8_t addr[6]);
 int bt_classic_test_is_authenticated(int handle);
@@ -646,14 +653,21 @@ typedef struct {
     uint32_t pending_dropped;
     uint64_t sniff_anchors; /* anchor batches delivered */
     uint64_t park_beacons;  /* park beacons observed */
-    /* Sniff anchor phase recorded from the virtual slot clock:
-     * sniff_next_anchor % sniff effective interval at (re)anchor
-     * scheduling time. No master native clock (CLK) is modeled, and
-     * the inquiry-time peer clock offset is NOT folded in (it is a
-     * half-slot paging estimate, not a sustained CLK) — see the
-     * power-mode notes in cyw43.c. */
+    /* Sniff anchor phase from the per-link master CLK (Vol 2 Part B
+     * 1.1/2.2.4/8.7): the Dsniff residue, i.e. CLK27-1 (init-1 clock,
+     * or the {~CLK27,CLK26-1} transform for init 2) modulo the
+     * effective sniff interval at the anchor slot. Dsniff is even
+     * (anchors fall on Central slots). The master CLK27-1 value and
+     * the slot offset behind it are reported alongside; see the
+     * CLK model notes in cyw43.c for the offset derivation and its
+     * documented approximation (no FHS slot timing in this model). */
     uint32_t sniff_anchor_phase;
     uint64_t sniff_next_anchor;
+    uint32_t master_clk27_1;        /* master CLK[27:1] at probe time */
+    uint32_t master_clk_offset;     /* slots added to the virtual slot
+                                     * counter for master CLK27-1 */
+    uint32_t sniff_dsniff;          /* chosen Dsniff (= anchor phase) */
+    uint8_t sniff_init2;            /* 1 when CLK27=1 selected init 2 */
 } bt_classic_power_info_t;
 int bt_classic_test_power_info(int handle, bt_classic_power_info_t *out);
 int bt_classic_test_power_mode(int handle);
@@ -701,6 +715,17 @@ void bt_classic_test_set_l2cap_mode_ex(const uint8_t addr[6], int mode,
 int bt_classic_test_channel_mode(int handle, uint16_t psm);
 int bt_classic_test_channel_fcs(int handle, uint16_t psm);
 int bt_classic_test_channel_window(int handle, uint16_t psm);
+/* 1 when the channel negotiated the Extended Control Field (§3.3.2,
+ * ExtWin >63 ERTM or Streaming ExtWin==0), 0 otherwise, -1 no channel. */
+int bt_classic_test_channel_ext_ctrl(int handle, uint16_t psm);
+/* L2CAP §5.4 mode-precedence dance probes: state 0 none, 1 awaiting
+ * the guest's second Configure Request (part 2: we rejected with a
+ * proposed mode), 2 awaiting the guest's Configure Response to our
+ * second Configure Request (part 1); the precedence-selected mode;
+ * and 1 while an OPEN channel sits in CONFIG for reconfiguration. */
+int bt_classic_test_channel_prec_state(int handle, uint16_t psm);
+int bt_classic_test_channel_prec_mode(int handle, uint16_t psm);
+int bt_classic_test_channel_reconf(int handle, uint16_t psm);
 /* Pure L2CAP FCS (3.3.5) over caller-supplied bytes (Basic L2CAP
  * header + control/SDU-length/payload, i.e. everything before the
  * FCS field); writes the 2 FCS octets LSB-first. Returns 1. */

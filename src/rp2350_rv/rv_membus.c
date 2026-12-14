@@ -105,6 +105,12 @@ void rv_membus_init(rv_membus_state_t *bus, uint8_t *flash, uint32_t flash_size,
     bus->rom_size = 32 * 1024;
     bus->is_riscv = 1;
     bus->current_hart = 0;
+    /* Hart-launch mailbox storage is keyed to THIS bus (personality),
+     * never the ARM-path TMDS statics in membus.c; reset it here so a
+     * reused bus struct cannot inherit a stale launch image. */
+    bus->hart1_entry = 0;
+    bus->hart1_sp = 0;
+    bus->hart1_arg = 0;
     bus->hart1_launch_pending = 0;
     bus->gpio_hi_in = 0x3E;  /* CS high + data pulled up (same as RP2040 QSPI) */
     bus->mtime_ctrl = 0xD;   /* SIO MTIME_CTRL reset (DBGPAUSE both cores + EN) */
@@ -218,6 +224,18 @@ static uint32_t rv_sio_read(rv_membus_state_t *bus, uint32_t offset) {
 }
 
 static int rv_sio_write(rv_membus_state_t *bus, uint32_t offset, uint32_t val) {
+    /* RP2350 erratum E2 (datasheet Appendix E): writes to SIO offsets
+     * 0x180..0x1FC also release spinlock (offset-0x180)/4, in addition
+     * to the register's own effect. The RV path services mailbox /
+     * MTIME / SOFTIRQ writes locally (never reaching the shared
+     * membus E2 site), so apply it here for those; fallthrough writes
+     * (doorbells/TMDS) get it from sio_write32_bank via the shared
+     * path. Release is idempotent, and handled offsets never reach
+     * the shared path, so each write releases exactly once. Reads
+     * never alias (erratum is writes-only). */
+    if (membus_rp2350_mode && offset >= 0x180 && offset <= 0x1FC &&
+        (offset & 3u) == 0)
+        spinlock_release((offset - 0x180) / 4);
     /* RP2350 INTERLEAVES the SIO GPIO map: 0x30/0x38/0x40/0x48 are
      * OE/OE_SET/OE_CLR/OE_XOR for GPIO0-31; the HI GPIO OE registers
      * sit at 0x34/0x3C/0x44/0x4C. The legacy switch below uses RP2040
@@ -327,19 +345,40 @@ static int rv_xip_offset(rv_membus_state_t *bus, uint32_t addr, uint32_t *off) {
  * the RV current hart around those accesses; RV harts previously all
  * aliased core 0 there (hart1 FIFO reads popped core0's queue, hart1
  * FIFO writes landed in core1's queue, hart1 interp state was core0's). */
+/* Personality pinning for the shared bridge: RV accesses always use
+ * the Secure SIO bank (datasheet §3.1.1: RV Machine mode -> Secure
+ * bank; this model does not bank RV User mode to the NS bank), and
+ * the hart-launch mailbox range is NEVER forwarded to the ARM bus —
+ * its storage is keyed to this rv_membus_state_t, so RV mailbox
+ * writes cannot clobber ARM TMDS_CTRL (and vice versa: ARM-path
+ * TMDS writes land in membus.c statics, unreachable from here). */
 static uint32_t rv_sio_shared_read32(rv_membus_state_t *bus, uint32_t addr) {
+    uint32_t off = addr - RP2350_SIO_BASE;
+    if (off >= RV_SIO_HART1_BOOT_ENTRY && off <= RV_SIO_HART1_BOOT_LAUNCH)
+        return rv_sio_read(bus, off);
     int saved = get_active_core();
+    int saved_bank = sio_bank_override;
     set_active_core(bus->current_hart & 1);
+    sio_set_bank_override(0); /* Secure bank (RV Machine mode) */
     uint32_t v = mem_read32(addr);
+    sio_set_bank_override(saved_bank);
     set_active_core(saved);
     return v;
 }
 
 static void rv_sio_shared_write32(rv_membus_state_t *bus, uint32_t addr,
                                   uint32_t val) {
+    uint32_t off = addr - RP2350_SIO_BASE;
+    if (off >= RV_SIO_HART1_BOOT_ENTRY && off <= RV_SIO_HART1_BOOT_LAUNCH) {
+        rv_sio_write(bus, off, val);
+        return;
+    }
     int saved = get_active_core();
+    int saved_bank = sio_bank_override;
     set_active_core(bus->current_hart & 1);
+    sio_set_bank_override(0); /* Secure bank (RV Machine mode) */
     mem_write32(addr, val);
+    sio_set_bank_override(saved_bank);
     set_active_core(saved);
 }
 

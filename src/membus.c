@@ -1166,18 +1166,55 @@ static uint32_t sio_fifo_sticky[NUM_CORES] = {0};
 /* RP2350 doorbells: 8 flags per direction, core-local interrupt
  * (SIO_IRQ_BELL, IRQ 26) on the receiving core. */
 static uint8_t sio_doorbell_in[NUM_CORES] = {0};
-/* PERI_NONSEC (0x190) storage per core; detach effects not modelled
- * (the emulator runs a single Secure world with no NS SIO bank). */
+/* Non-secure SIO bank (datasheet §3.1.1, SIO_NONSEC_BASE 0xD0020000 in
+ * pico-sdk hardware/regs/addressmap.h): mailbox FIFOs, doorbells,
+ * spinlocks and their IRQ lines (27 FIFO_NS / 28 BELL_NS) are
+ * duplicated per bank so NS and Secure message passing cannot snoop
+ * or starve each other. Bank selection per access: mirror-window
+ * address => NS bank; SIO_BASE address => bank of the executing
+ * world (NS ARM state, overridable to Secure by the RV shared-bus
+ * bridge via sio_bank_override). */
+#ifndef SIO_NONSEC_BASE
+#define SIO_NONSEC_BASE 0xD0020000u
+#endif
+static uint8_t sio_doorbell_in_ns[NUM_CORES] = {0};
+static uint32_t sio_fifo_sticky_ns[NUM_CORES] = {0};
+/* PERI_NONSEC (0x190) storage per core (datasheet register table 78:
+ * bit0 INTERP0, bit1 INTERP1, bit5 TMDS; per-core, present only on
+ * the Secure SIO). A set bit detaches that core-local peripheral
+ * from the Secure SIO and attaches it to the NS SIO; accessing it
+ * from the wrong bank is a bus error (modelled here as read-0 /
+ * write-dropped, the emulator's unimplemented-register behaviour). */
 static uint32_t sio_peri_nonsec[NUM_CORES] = {0};
+
+static int sio_peri_access_ok(int core_id, int bit, int ns_bank) {
+    int attached_ns = (sio_peri_nonsec[core_id] >> bit) & 1u;
+    return attached_ns == (ns_bank != 0);
+}
+
+/* ACCESSCTRL GPIO_NSMASK0/1 filter for the shared GPIO registers in
+ * the NS view (datasheet §3.1.3 + register list: NS reads return 0
+ * for Secure-only pins, NS writes to them are ignored). HI offsets
+ * use NSMASK1 (its layout matches GPIO_HI_*), the rest NSMASK0. */
+static uint32_t sio_ns_gpio_mask(uint32_t offset) {
+    switch (offset) {
+    case 0x08: case 0x14: case 0x1C: case 0x24: case 0x2C:
+    case 0x34: case 0x3C: case 0x44: case 0x4C:
+        return accessctrl_read32(0x10u); /* GPIO_NSMASK1 */
+    default:
+        return accessctrl_read32(0x0Cu); /* GPIO_NSMASK0 */
+    }
+}
 
 uint32_t sio_doorbell_state(int core) {
     if (core < 0 || core >= NUM_CORES) return 0;
     return sio_doorbell_in[core];
 }
 
-static void sio_signal_bell_irq(int core) {
+static void sio_signal_bell_irq_bank(int core, int ns_bank) {
     if (membus_rp2350_mode)
-        nvic_signal_irq_core(core, RP2350_IRQ_SIO_IRQ_BELL);
+        nvic_signal_irq_core(core, ns_bank ? RP2350_IRQ_SIO_IRQ_BELL_NS
+                                           : RP2350_IRQ_SIO_IRQ_BELL);
 }
 
 /* Level re-pend: the SIO FIFO IRQ is the OR of this core's FIFO_ST
@@ -1192,7 +1229,14 @@ void sio_repend_level_irqs(int core) {
         (sio_fifo_sticky[core] & (SIO_FIFO_ST_WOF | SIO_FIFO_ST_ROE)))
         sio_signal_fifo_irq(core);
     if (membus_rp2350_mode && sio_doorbell_in[core])
-        sio_signal_bell_irq(core);
+        sio_signal_bell_irq_bank(core, 0);
+    /* NS bank level lines (FIFO_NS 27 / BELL_NS 28), same rule. */
+    if (membus_rp2350_mode &&
+        (!fifo_ns_is_empty(core) ||
+         (sio_fifo_sticky_ns[core] & (SIO_FIFO_ST_WOF | SIO_FIFO_ST_ROE))))
+        sio_signal_fifo_ns_irq(core);
+    if (membus_rp2350_mode && sio_doorbell_in_ns[core])
+        sio_signal_bell_irq_bank(core, 1);
 }
 
 /* RP2350 TMDS encoder (SIO 0x1C0..0x1E4), ARM path.
@@ -1212,9 +1256,16 @@ void sio_repend_level_irqs(int core) {
  * PIX2_NOSHIFT, truncated to 5 bits so 32 means no shift).
  * PIX_SHIFT codes 6/7 are unenumerated in the datasheet (0..5 listed);
  * modelled as shift-by-32 (i.e. none after truncation), flagged.
- * RP2350 only; RP2040 reads 0. Erratum E2 aliasing not emulated (as
- * before). The RV bus intercepts 0x1C0 for its hart-launch mailbox
- * before this ARM model, so that compat layout is unaffected. */
+ * RP2350 only; RP2040 reads 0. Erratum RP2350-E2 aliasing IS
+ * emulated in sio_write32_bank (datasheet Appendix E + §3.1.4 note:
+ * the spinlock write decoder keys on address bit 8, so writes to
+ * 0x180..0x1FC also release spinlock (offset-0x180)/4; reads are
+ * unaffected). Personality keying at 0x1C0: this ARM-path TMDS
+ * storage (sio_tmds_*) is keyed by the ARM bus in membus.c, while
+ * the RV hart-launch mailbox (ENTRY/SP/ARG/LAUNCH at 0x1C0..0x1CC)
+ * lives in rv_membus_state_t and is serviced by rv_membus.c before
+ * any shared-bus fallthrough — the two storages never alias even
+ * though the guest-visible offsets coincide. */
 static uint32_t sio_tmds_ctrl[NUM_CORES] = {0};
 static uint32_t sio_tmds_wdata[NUM_CORES] = {0};
 static int32_t sio_tmds_disp[NUM_CORES][3] = {{0, 0, 0}, {0, 0, 0}};
@@ -1424,64 +1475,107 @@ static uint32_t sio_read_divider(uint32_t offset) {
     }
 }
 
-static uint32_t sio_spinlock_state_bitmap(void) {
+static uint32_t sio_spinlock_state_bitmap_bank(int ns_bank) {
     uint32_t bits = 0;
+    const uint32_t *locks = ns_bank ? spinlocks_ns : spinlocks;
     for (uint32_t i = 0; i < SPINLOCK_SIZE; i++) {
-        if (spinlocks[i] & SPINLOCK_LOCKED) {
+        if (locks[i] & SPINLOCK_LOCKED) {
             bits |= 1u << i;
         }
     }
     return bits;
 }
 
-static uint32_t sio_fifo_status(int core_id) {
-    uint32_t status = sio_fifo_sticky[core_id];
+static uint32_t sio_fifo_status_bank(int core_id, int ns_bank) {
+    uint32_t status = ns_bank ? sio_fifo_sticky_ns[core_id]
+                              : sio_fifo_sticky[core_id];
     int other_core = (core_id == CORE0) ? CORE1 : CORE0;
 
     /* VLD: this core's RX FIFO (fifo[core_id]) is not empty.
      * RDY: this core's TX FIFO (fifo[other_core]) is not full.
      * (Previously RDY tested the RX queue — a guest spinning on RDY
-     * before FIFO_WR could overrun a full TX FIFO and lose words.) */
-    if (!fifo_is_empty(core_id)) {
+     * before FIFO_WR could overrun a full TX FIFO and lose words.)
+     * NS bank reads the duplicated queues (fifo_ns) instead. */
+    if (ns_bank ? !fifo_ns_is_empty(core_id) : !fifo_is_empty(core_id)) {
         status |= SIO_FIFO_ST_VLD;
     }
-    if (!fifo_is_full(other_core)) {
+    if (ns_bank ? !fifo_ns_is_full(other_core) : !fifo_is_full(other_core)) {
         status |= SIO_FIFO_ST_RDY;
     }
 
     return status;
 }
 
-static void sio_write32(uint32_t offset, uint32_t val) {
+/* Bank-aware SIO write (ns_bank: 0 = Secure bank, 1 = NS bank;
+ * datasheet §3.1.1). The Secure-bank wrapper sio_write32() below
+ * preserves the pre-NS-bank behaviour for existing callers. */
+static void sio_write32_bank(uint32_t offset, uint32_t val, int ns_bank) {
     /* GPIO offsets in SIO space - delegate to gpio module.
      * NOTE: 0x10-0x2C are OUT/OUT_SET/OUT_CLR/OUT_XOR and OE aliases;
      * they must reach gpio_write32, not fall into the switch below
      * (which would silently drop them — real firmware bit-bangs SPI
-     * CS/RST through exactly these registers). */
+     * CS/RST through exactly these registers). GPIO registers are
+     * shared between banks (datasheet §3.1.1); in the NS view writes
+     * are filtered by ACCESSCTRL GPIO_NSMASK0/1 (§3.1.3). */
     if ((offset >= SIO_GPIO_OUT_OFFSET && offset <= SIO_GPIO_OE_XOR_OFFSET) ||
         (offset >= 0x30 && offset <= 0x4C)) {
+        if (ns_bank && membus_rp2350_mode)
+            val &= sio_ns_gpio_mask(offset);
         gpio_write32(SIO_BASE + offset, val);
         return;
     }
     int core_id = sio_current_core();
     int other_core = (core_id == CORE0) ? CORE1 : CORE0;
 
-    /* Interpolator writes (0x80-0xBF = INTERP0, 0xC0-0xFF = INTERP1) */
+    /* Interpolator writes (0x80-0xBF = INTERP0, 0xC0-0xFF = INTERP1).
+     * PERI_NONSEC bit0/bit1 attach each interpolator to one bank;
+     * wrong-bank access is a bus error (write dropped here). */
     if (offset >= 0x80 && offset <= 0xFC) {
         int interp_idx = (offset >= 0xC0) ? 1 : 0;
+        if (!sio_peri_access_ok(core_id, interp_idx, ns_bank))
+            return;
         uint32_t reg = (offset - (interp_idx ? 0xC0 : 0x80));
         sio_interp_write(interp_idx, reg, val);
         return;
     }
 
+    /* RP2350 erratum E2 (datasheet Appendix E, §3.1.4 note): the
+     * spinlock write decoder keys on address bit 8 only, so ANY
+     * write to offsets 0x180..0x1FC also releases spinlock
+     * (offset-0x180)/4 in the SAME bank — in addition to the normal
+     * register write (doorbells/TMDS/PERI_NONSEC/MTIME all alias).
+     * Affects A2 silicon (fixed by documentation; SDK avoids the
+     * aliased lock numbers / uses atomics). Reads never alias. */
+    if (membus_rp2350_mode && offset >= 0x180 && offset <= 0x1FC &&
+        (offset & 3u) == 0) {
+        uint32_t lock_num = (offset - 0x180) / 4;
+        if (ns_bank)
+            spinlock_ns_release(lock_num);
+        else
+            spinlock_release(lock_num);
+    }
+
     switch (offset) {
     case SIO_FIFO_ST_OFFSET:
-        sio_fifo_sticky[core_id] &= ~(val & (SIO_FIFO_ST_ROE | SIO_FIFO_ST_WOF));
+        if (ns_bank)
+            sio_fifo_sticky_ns[core_id] &=
+                ~(val & (SIO_FIFO_ST_ROE | SIO_FIFO_ST_WOF));
+        else
+            sio_fifo_sticky[core_id] &=
+                ~(val & (SIO_FIFO_ST_ROE | SIO_FIFO_ST_WOF));
         break;
     case SIO_FIFO_WR_OFFSET:
         { static int ftr = -1; static int fcnt = 0;
           if (ftr < 0) ftr = getenv("PICOEMU_SIO_TRACE") ? 1 : 0;
           if (ftr && fcnt < 300) { fcnt++; fprintf(stderr, "[SIO-FIFO] WR core%d val=%08x\n", core_id, val); } }
+        if (ns_bank) {
+            /* NS mailbox: duplicated queue, no bootrom launch feed. */
+            if (!fifo_ns_try_push(other_core, val)) {
+                sio_fifo_sticky_ns[core_id] |= SIO_FIFO_ST_WOF;
+                sio_signal_fifo_ns_irq(core_id);
+            }
+            break;
+        }
         if (other_core == CORE1 && sio_core1_bootrom_handle_fifo_write(val)) {
             break;
         }
@@ -1494,33 +1588,50 @@ static void sio_write32(uint32_t offset, uint32_t val) {
         break;
     /* RP2350 doorbells (0x180-0x18C) + PERI_NONSEC storage (0x190) are
      * handled in the extended SIO window in mem_write32/mem_read32 via
-     * the cases below in sio_write32/sio_read32 switches. */
+     * the cases below in the sio_write32_bank switch. Offsets
+     * 0x194..0x1BF (RISCV_SOFTIRQ/MTIME*) fall to default: on the ARM
+     * path they are Secure-only registers with no ARM-side storage
+     * in this model (RV path owns them, always Secure bank). */
     case 0x180: /* DOORBELL_OUT_SET */
         if (membus_rp2350_mode) {
-            sio_doorbell_in[other_core] |= (uint8_t)(val & 0xFFu);
-            sio_signal_bell_irq(other_core);
+            if (ns_bank)
+                sio_doorbell_in_ns[other_core] |= (uint8_t)(val & 0xFFu);
+            else
+                sio_doorbell_in[other_core] |= (uint8_t)(val & 0xFFu);
+            sio_signal_bell_irq_bank(other_core, ns_bank);
         }
         break;
     case 0x184: /* DOORBELL_OUT_CLR */
-        if (membus_rp2350_mode)
-            sio_doorbell_in[other_core] &= (uint8_t)~(val & 0xFFu);
+        if (membus_rp2350_mode) {
+            if (ns_bank)
+                sio_doorbell_in_ns[other_core] &= (uint8_t)~(val & 0xFFu);
+            else
+                sio_doorbell_in[other_core] &= (uint8_t)~(val & 0xFFu);
+        }
         break;
     case 0x188: /* DOORBELL_IN_SET */
         if (membus_rp2350_mode) {
-            sio_doorbell_in[core_id] |= (uint8_t)(val & 0xFFu);
-            sio_signal_bell_irq(core_id);
+            if (ns_bank)
+                sio_doorbell_in_ns[core_id] |= (uint8_t)(val & 0xFFu);
+            else
+                sio_doorbell_in[core_id] |= (uint8_t)(val & 0xFFu);
+            sio_signal_bell_irq_bank(core_id, ns_bank);
         }
         break;
     case 0x18C: /* DOORBELL_IN_CLR */
-        if (membus_rp2350_mode)
-            sio_doorbell_in[core_id] &= (uint8_t)~(val & 0xFFu);
+        if (membus_rp2350_mode) {
+            if (ns_bank)
+                sio_doorbell_in_ns[core_id] &= (uint8_t)~(val & 0xFFu);
+            else
+                sio_doorbell_in[core_id] &= (uint8_t)~(val & 0xFFu);
+        }
         break;
-    case 0x190: /* PERI_NONSEC: storage only (single Secure world model) */
-        if (membus_rp2350_mode)
+    case 0x190: /* PERI_NONSEC: present only on the Secure SIO */
+        if (membus_rp2350_mode && !ns_bank)
             sio_peri_nonsec[core_id] = val & 0x23u;
         break;
-    case 0x1C0: /* TMDS_CTRL (RP2350 only) */
-        if (membus_rp2350_mode) {
+    case 0x1C0: /* TMDS_CTRL (RP2350 only; PERI_NONSEC bit5 attach) */
+        if (membus_rp2350_mode && sio_peri_access_ok(core_id, 5, ns_bank)) {
             if (val & SIO_TMDS_CLEAR_BALANCE)
                 sio_tmds_disp[core_id][0] = sio_tmds_disp[core_id][1] =
                     sio_tmds_disp[core_id][2] = 0;
@@ -1529,7 +1640,7 @@ static void sio_write32(uint32_t offset, uint32_t val) {
         }
         break;
     case 0x1C4: /* TMDS_WDATA: colour data latch */
-        if (membus_rp2350_mode)
+        if (membus_rp2350_mode && sio_peri_access_ok(core_id, 5, ns_bank))
             sio_tmds_wdata[core_id] = val;
         break;
     case SIO_DIV_UDIVIDEND_OFFSET:
@@ -1545,34 +1656,51 @@ static void sio_write32(uint32_t offset, uint32_t val) {
     }
 }
 
-static uint32_t sio_read32(uint32_t offset) {
+static uint32_t sio_read32_bank(uint32_t offset, int ns_bank) {
     int core_id = sio_current_core();
     uint32_t val = 0;
 
-    /* Interpolator reads (0x80-0xBF = INTERP0, 0xC0-0xFF = INTERP1) */
+    /* Interpolator reads (0x80-0xBF = INTERP0, 0xC0-0xFF = INTERP1);
+     * wrong-bank (PERI_NONSEC) access reads 0, no state change. */
     if (offset >= 0x80 && offset <= 0xFC) {
         int interp_idx = (offset >= 0xC0) ? 1 : 0;
+        if (!sio_peri_access_ok(core_id, interp_idx, ns_bank))
+            return 0;
         uint32_t reg = (offset - (interp_idx ? 0xC0 : 0x80));
         return sio_interp_read(interp_idx, reg);
     }
 
-    /* GPIO offsets in SIO space - delegate to gpio module */
+    /* GPIO offsets in SIO space - delegate to gpio module. In the
+     * NS view, Secure-only pins (per ACCESSCTRL GPIO_NSMASK0/1) read
+     * as zero (datasheet §3.1.3/register list). */
     if ((offset >= SIO_GPIO_IN_OFFSET && offset <= 0x2C) ||
         (offset >= 0x30 && offset <= 0x4C)) {
         /* 0x04-0x2C = GPIO bank 0, 0x30-0x4C = GPIO_HI (QSPI) */
         /* GPIO_HI_IN delegates to gpio.c (RP2040: static 0x3E QSPI
          * idle; RP2350: live QSPI pads at bits 31:26 + GPIO32-47 —
          * CP10 boot2 polls HI_IN[27] QSPI_CSN). */
-        return gpio_read32(SIO_BASE + offset);
+        val = gpio_read32(SIO_BASE + offset);
+        if (ns_bank && membus_rp2350_mode)
+            val &= sio_ns_gpio_mask(offset);
+        return val;
     }
 
     switch (offset) {
     case SIO_CPUID_OFFSET:
         return (uint32_t)core_id;
     case SIO_FIFO_ST_OFFSET:
-        sio_bootrom_poll();
-        return sio_fifo_status(core_id);
+        if (!ns_bank)
+            sio_bootrom_poll();
+        return sio_fifo_status_bank(core_id, ns_bank);
     case SIO_FIFO_RD_OFFSET:
+        if (ns_bank) {
+            if (!fifo_ns_try_pop(core_id, &val)) {
+                sio_fifo_sticky_ns[core_id] |= SIO_FIFO_ST_ROE;
+                sio_signal_fifo_ns_irq(core_id);
+                return 0;
+            }
+            return val;
+        }
         { static int ftr2 = -1; static int fcnt2 = 0;
           if (ftr2 < 0) ftr2 = getenv("PICOEMU_SIO_TRACE") ? 1 : 0;
           if (ftr2 && fcnt2 < 300) { fcnt2++; fprintf(stderr, "[SIO-FIFO] RD core%d peek=%08x cnt=%u\n", core_id, fifo[core_id].count ? fifo[core_id].messages[fifo[core_id].read_ptr] : 0u, fifo[core_id].count); } }
@@ -1584,39 +1712,48 @@ static uint32_t sio_read32(uint32_t offset) {
         }
         return val;
     /* RP2350 doorbells: OUT_* read the opposite core's DOORBELL_IN,
-     * IN_* read this core's. PERI_NONSEC reads back stored bits. */
+     * IN_* read this core's (bank-selected arrays). PERI_NONSEC is
+     * present only on the Secure SIO: reads back stored bits there,
+     * 0 in the NS bank. */
     case 0x180:
     case 0x184:
-        return membus_rp2350_mode
-                   ? sio_doorbell_in[(core_id == CORE0) ? CORE1 : CORE0]
-                   : 0;
+        if (!membus_rp2350_mode) return 0;
+        return ns_bank ? sio_doorbell_in_ns[(core_id == CORE0) ? CORE1 : CORE0]
+                       : sio_doorbell_in[(core_id == CORE0) ? CORE1 : CORE0];
     case 0x188:
     case 0x18C:
-        return membus_rp2350_mode ? sio_doorbell_in[core_id] : 0;
+        if (!membus_rp2350_mode) return 0;
+        return ns_bank ? sio_doorbell_in_ns[core_id]
+                       : sio_doorbell_in[core_id];
     case 0x190:
-        return membus_rp2350_mode ? sio_peri_nonsec[core_id] : 0;
+        return (membus_rp2350_mode && !ns_bank) ? sio_peri_nonsec[core_id] : 0;
     case 0x1C0: /* TMDS_CTRL */
-        return membus_rp2350_mode ? sio_tmds_ctrl[core_id] : 0;
+        if (!membus_rp2350_mode || !sio_peri_access_ok(core_id, 5, ns_bank))
+            return 0;
+        return sio_tmds_ctrl[core_id];
     case 0x1C4: /* TMDS_WDATA is WO */
         return 0;
     case 0x1C8: /* TMDS_PEEK_SINGLE: advance disparity, no colour shift */
-        return membus_rp2350_mode
-                   ? tmds_encode_single(core_id, sio_tmds_wdata[core_id])
-                   : 0;
+        if (!membus_rp2350_mode || !sio_peri_access_ok(core_id, 5, ns_bank))
+            return 0;
+        return tmds_encode_single(core_id, sio_tmds_wdata[core_id]);
     case 0x1CC: { /* TMDS_POP_SINGLE: also shift colour register */
-        if (!membus_rp2350_mode) return 0;
+        if (!membus_rp2350_mode || !sio_peri_access_ok(core_id, 5, ns_bank))
+            return 0;
         uint32_t r = tmds_encode_single(core_id, sio_tmds_wdata[core_id]);
         uint32_t amt = tmds_pix_shift_amount(sio_tmds_ctrl[core_id]);
         if (amt) sio_tmds_wdata[core_id] >>= amt;
         return r;
     }
     case 0x1D0: case 0x1D8: case 0x1E0: { /* TMDS_PEEK_DOUBLE_L0/L1/L2 */
-        if (!membus_rp2350_mode) return 0;
+        if (!membus_rp2350_mode || !sio_peri_access_ok(core_id, 5, ns_bank))
+            return 0;
         int lane = (offset - 0x1D0) / 8;
         return tmds_encode_double(core_id, sio_tmds_wdata[core_id], lane);
     }
     case 0x1D4: case 0x1DC: case 0x1E4: { /* TMDS_POP_DOUBLE_L0/L1/L2 */
-        if (!membus_rp2350_mode) return 0;
+        if (!membus_rp2350_mode || !sio_peri_access_ok(core_id, 5, ns_bank))
+            return 0;
         int lane = (offset - 0x1D4) / 8;
         uint32_t ctrl = sio_tmds_ctrl[core_id];
         uint32_t r = tmds_encode_double(core_id, sio_tmds_wdata[core_id], lane);
@@ -1626,7 +1763,7 @@ static uint32_t sio_read32(uint32_t offset) {
         return r;
     }
     case SIO_SPINLOCK_ST_OFFSET:
-        return sio_spinlock_state_bitmap();
+        return sio_spinlock_state_bitmap_bank(ns_bank);
     case SIO_DIV_UDIVIDEND_OFFSET:
     case SIO_DIV_UDIVISOR_OFFSET:
     case SIO_DIV_SDIVIDEND_OFFSET:
@@ -1638,6 +1775,25 @@ static uint32_t sio_read32(uint32_t offset) {
     default:
         return 0;
     }
+}
+
+/* SIO bank for an address in the SIO windows (RP2350 only):
+ * mirror-window address => NS bank; SIO_BASE address => executing
+ * world (or the RV shared-bus override). */
+static int sio_bank_ns_for_addr(uint32_t addr) {
+    if (!membus_rp2350_mode) return 0;
+    if (addr >= SIO_NONSEC_BASE) return 1;
+    if (sio_bank_override >= 0) return sio_bank_override;
+    return tz_core_is_nonsecure() ? 1 : 0;
+}
+
+/* Datasheet §3.1.1: NS code accessing the SIO_NONSEC_BASE mirror
+ * range generates a bus fault (modelled as drop/read-0 here; the
+ * tz_gate above it already faults when SAU attributes the mirror
+ * Secure). Suppressed under the RV override (no NS ARM executor). */
+static int sio_mirror_access_blocked(uint32_t addr) {
+    return membus_rp2350_mode && addr >= SIO_NONSEC_BASE &&
+           sio_bank_override < 0 && tz_core_is_nonsecure();
 }
 
 /* ========================================================================
@@ -1855,9 +2011,24 @@ void mem_write32(uint32_t addr, uint32_t val) {
         return;
     }
 
-    /* SIO core-local registers */
+    /* SIO Non-secure bank mirror window (RP2350, datasheet §3.1.1):
+     * Secure accesses via SIO_NONSEC_BASE reach the NS bank;
+     * NS-executor accesses to the mirror are dropped (bus fault). */
+    if (membus_rp2350_mode && addr >= SIO_NONSEC_BASE &&
+        addr < SIO_NONSEC_BASE + 0x200) {
+        if (sio_mirror_access_blocked(addr)) return;
+        uint32_t off = addr - SIO_NONSEC_BASE;
+        if (off >= 0x100 && off < 0x180) {
+            spinlock_ns_release((off - 0x100) / 4);
+            return;
+        }
+        sio_write32_bank(off, val, 1);
+        return;
+    }
+
+    /* SIO core-local registers (bank = executing world, RP2350) */
     if (addr >= SIO_BASE && addr < SIO_BASE + 0x100) {
-        sio_write32(addr - SIO_BASE, val);
+        sio_write32_bank(addr - SIO_BASE, val, sio_bank_ns_for_addr(addr));
         return;
     }
 
@@ -1868,24 +2039,24 @@ void mem_write32(uint32_t addr, uint32_t val) {
         return;
     }
 
-    /* SIO spinlocks */
+    /* SIO spinlocks (bank-selected: NS executor -> NS locks) */
     if (addr >= SPINLOCK_BASE && addr < SPINLOCK_BASE + SPINLOCK_SIZE * 4) {
         uint32_t lock_num = (addr - SPINLOCK_BASE) / 4;
-        spinlock_release(lock_num);
+        if (sio_bank_ns_for_addr(addr))
+            spinlock_ns_release(lock_num);
+        else
+            spinlock_release(lock_num);
         return;
     }
 
-    /* RP2350 SIO doorbells (0x180-0x18C) + PERI_NONSEC (0x190) */
+    /* RP2350 SIO extended window 0x180-0x1FF: doorbells + PERI_NONSEC
+     * (0x180-0x190), RISCV_SOFTIRQ/MTIME (0x1A0-0x1BC, Secure-only,
+     * ignored on this ARM path), TMDS encoder (0x1C0-0x1E4). The
+     * whole range is routed through sio_write32_bank so erratum
+     * RP2350-E2 spinlock aliasing (writes 0x180..0x1FC) applies. */
     if (membus_rp2350_mode && addr >= SIO_BASE + 0x180 &&
-        addr < SIO_BASE + 0x194) {
-        sio_write32(addr - SIO_BASE, val);
-        return;
-    }
-
-    /* RP2350 TMDS encoder regs (0x1C0-0x1E4), ARM path storage only */
-    if (membus_rp2350_mode && addr >= SIO_BASE + 0x1C0 &&
-        addr < SIO_BASE + 0x1E8) {
-        sio_write32(addr - SIO_BASE, val);
+        addr < SIO_BASE + 0x200) {
+        sio_write32_bank(addr - SIO_BASE, val, sio_bank_ns_for_addr(addr));
         return;
     }
 
@@ -2115,6 +2286,7 @@ void mem_write32(uint32_t addr, uint32_t val) {
     if (trng_match(addr)) { trng_write(addr & 0xFFF, val); return; }
     if (otp_match(addr)) { otp_write(addr & 0xFFF, val); return; }
     if (etm_match(addr)) { etm_write(addr, val); return; }
+    if (dwt_match(addr)) { dwt_write(addr, val); return; }
     if (stubwin_match(addr)) { stubwin_write(addr, val); return; }
     if (ticks_match(addr)) { ticks_write(addr & 0xFFF, val); return; }
 
@@ -2140,7 +2312,8 @@ void mem_write32(uint32_t addr, uint32_t val) {
         mem_raise_busfault(addr, 1);
         return;
     }
-    if (addr >= SIO_BASE && addr < SIO_BASE + 0x1000) {
+    if ((addr >= SIO_BASE && addr < SIO_BASE + 0x1000) ||
+        (addr >= SIO_NONSEC_BASE && addr < SIO_NONSEC_BASE + 0x1000)) {
         if (mem_debug_unmapped)
             fprintf(stderr, "[MEM] unmapped SIO write32: 0x%08X = 0x%08X\n", addr, val);
         return;
@@ -2616,9 +2789,19 @@ uint32_t mem_read32(uint32_t addr) {
         return timer_read32(reg_addr);
     }
 
-    /* SIO core-local registers */
+    /* SIO Non-secure bank mirror window (see mem_write32). */
+    if (membus_rp2350_mode && addr >= SIO_NONSEC_BASE &&
+        addr < SIO_NONSEC_BASE + 0x200) {
+        if (sio_mirror_access_blocked(addr)) return 0;
+        uint32_t off = addr - SIO_NONSEC_BASE;
+        if (off >= 0x100 && off < 0x180)
+            return spinlock_ns_acquire((off - 0x100) / 4);
+        return sio_read32_bank(off, 1);
+    }
+
+    /* SIO core-local registers (bank = executing world, RP2350) */
     if (addr >= SIO_BASE && addr < SIO_BASE + 0x100) {
-        return sio_read32(addr - SIO_BASE);
+        return sio_read32_bank(addr - SIO_BASE, sio_bank_ns_for_addr(addr));
     }
 
     /* GPIO registers */
@@ -2627,22 +2810,20 @@ uint32_t mem_read32(uint32_t addr) {
     }
 
     /* SIO spinlock lock registers (L10: 0x5C state is handled by
-     * sio_read32 above; no separate check needed here) */
+     * sio_read32_bank above; no separate check needed here).
+     * Bank-selected: NS executor -> NS locks. */
     if (addr >= SPINLOCK_BASE && addr < SPINLOCK_BASE + SPINLOCK_SIZE * 4) {
         uint32_t lock_num = (addr - SPINLOCK_BASE) / 4;
+        if (sio_bank_ns_for_addr(addr))
+            return spinlock_ns_acquire(lock_num);
         return spinlock_acquire(lock_num);
     }
 
-    /* RP2350 SIO doorbells (0x180-0x18C) + PERI_NONSEC (0x190) */
+    /* RP2350 SIO extended window 0x180-0x1FF (see mem_write32).
+     * Reads do not alias spinlocks (RP2350-E2 is writes-only). */
     if (membus_rp2350_mode && addr >= SIO_BASE + 0x180 &&
-        addr < SIO_BASE + 0x194) {
-        return sio_read32(addr - SIO_BASE);
-    }
-
-    /* RP2350 TMDS encoder regs (0x1C0-0x1E4), ARM path storage only */
-    if (membus_rp2350_mode && addr >= SIO_BASE + 0x1C0 &&
-        addr < SIO_BASE + 0x1E8) {
-        return sio_read32(addr - SIO_BASE);
+        addr < SIO_BASE + 0x200) {
+        return sio_read32_bank(addr - SIO_BASE, sio_bank_ns_for_addr(addr));
     }
 
     /* Clock-domain peripherals (Resets, Clocks, XOSC, PLLs, Watchdog) */
@@ -2752,6 +2933,7 @@ uint32_t mem_read32(uint32_t addr) {
     if (sha256_match(addr)) return sha256_read(addr & 0xFFF);
     if (otp_match(addr)) return otp_read(addr & 0xFFF);
     if (etm_match(addr)) return etm_read(addr);
+    if (dwt_match(addr)) return dwt_read(addr);
     if (stubwin_match(addr)) return stubwin_read(addr);
     if (hstx_match(addr)) {
         uint32_t base = addr & ~0x3000u;
@@ -2762,7 +2944,8 @@ uint32_t mem_read32(uint32_t addr) {
     if (ticks_match(addr)) return ticks_read(addr & 0xFFF);
 
     /* Stub peripheral reads: return 0 for now. */
-    if (addr >= SIO_BASE && addr < SIO_BASE + 0x1000) {
+    if ((addr >= SIO_BASE && addr < SIO_BASE + 0x1000) ||
+        (addr >= SIO_NONSEC_BASE && addr < SIO_NONSEC_BASE + 0x1000)) {
         if (mem_debug_unmapped)
             fprintf(stderr, "[MEM] unmapped SIO read32: 0x%08X\n", addr);
         return 0;

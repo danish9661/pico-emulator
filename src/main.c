@@ -34,6 +34,8 @@
 #include "secureboot.h"
 #include "qspidev.h"
 #include "swd.h"
+#include "harness.h"
+#include "tui.h"
 #include "rp2350_arm/m33_cpu.h"
 
 /* Architecture selection */
@@ -325,6 +327,18 @@ static void reset_runtime_peripherals(const char *tap_name) {
  * images is the sector-0 partition-table block (PicoMite RP2350
  * intentional-reboot faulted at PC=0x10000110 / ASCII). Mirrors the
  * initial-boot block in main(); no-op when no partition selected. */
+/* Power-cycle plumbing (harness hook targets; set in main() once the
+ * CLI locals exist). g_main_is_rv mirrors the resolved arch. */
+static int g_main_is_rv = 0;
+static const char *g_pc_tap_name = NULL;
+static sdcard_t *g_pc_sdcard = NULL;
+static const char *g_pc_sdcard_path = NULL;
+static int g_pc_sdcard_spi = 1;
+static emmc_t *g_pc_emmc = NULL;
+static const char *g_pc_emmc_path = NULL;
+static int g_pc_emmc_spi = 0;
+static void bootrom_stage_reentry(int is_rv);
+
 static void bootrom_reapply_arm_partition(void) {
     picobin_info_t pbi = picobin_scan_arch_extended(cpu.flash,
                                                     FLASH_SIZE_MAX,
@@ -461,7 +475,57 @@ static void reboot_from_watchdog(const char *tap_name,
      * state. Firmware must re-launch Core 1 through the FIFO protocol. */
     dual_core_init();
     cpu_reset_core(CORE0);
-    bootrom_reapply_arm_partition();
+    bootrom_stage_reentry(0);
+}
+
+/* Unified bootrom re-entry stage (watchdog reboot, power-cycle and
+ * flash-cut restart all funnel here, mirroring silicon: the bootrom
+ * re-runs from its reset vector on every reset cause).
+ *   Stage 1: QSPI flash sizing — JEDEC-capacity detect with the
+ *            RP2350 4 MiB floor (qdev_detect_flash_size_ex), before
+ *            any picobin scan, like the bootrom's flash init.
+ *   Stage 2: picobin scan + LOAD_MAP + partition/RAM-image entry
+ *            (existing per-arch reapply paths). */
+static void bootrom_stage_reentry(int is_rv) {
+    qdev_detect_flash_size_ex(cpu.flash, FLASH_SIZE_MAX, membus_rp2350_mode);
+    fprintf(stderr, "[BOOTROM] stage=flash-size detected=0x%08X window=0x%08X\n",
+            (unsigned)qdev_flash_size(),
+            (unsigned)qdev_flash_window_size());
+    if (is_rv) {
+        bootrom_reapply_rv_entry();
+    } else {
+        bootrom_reapply_arm_partition();
+    }
+    fprintf(stderr, "[BOOTROM] stage=entry %s\n", is_rv ? "rv32" : "arm");
+}
+
+/* Full power-cycle (contrast watchdog reboot: RAM did NOT survive,
+ * watchdog scratch/REASON did NOT survive — clocks_init in
+ * reset_runtime_peripherals clears them; no snapshot/restore here).
+ * RAM clearing + flash-op re-basing happen in harness_service_power_cycle
+ * (or the threaded loop's take-site) before this hook runs; flash
+ * contents are kept. Registered via harness_set_power_cycle_hook. */
+void emulator_power_cycle(void) {
+    fprintf(stderr, "[POWER] power-cycle: RAM cleared, flash kept, cores reset\n");
+    if (g_main_is_rv) memset(rv_bus.sram, 0, RV_SRAM_SIZE);
+    reset_runtime_peripherals(g_pc_tap_name);
+    if (membus_rp2350_mode) {
+        m33_init_overlay();
+        rom_patch_rp2350_arm();
+    }
+    w5500_board_reattach();
+    w6300_board_reattach();
+    enc28j60_board_reattach();
+    if (g_pc_sdcard)
+        attach_spi_devices(g_pc_sdcard, g_pc_sdcard_path, g_pc_sdcard_spi,
+                           g_pc_emmc, g_pc_emmc_path, g_pc_emmc_spi);
+    dual_core_init();
+    if (g_main_is_rv) {
+        bootrom_stage_reentry(1);
+    } else {
+        cpu_reset_core(CORE0);
+        bootrom_stage_reentry(0);
+    }
 }
 
 /* ============================================================================
@@ -611,6 +675,12 @@ int main(int argc, char **argv) {
         fprintf(stderr, "  -jit        Enable JIT basic block compilation for hot loops\n");
         fprintf(stderr, "\nDeveloper Tools:\n");
         fprintf(stderr, "  -semihosting          Enable ARM semihosting (BKPT #0xAB)\n");
+        fprintf(stderr, "  -expect-bkpt <imm>    CI signal (alias --expect-bkpt): exit 0 ([expect-bkpt] PASS) when guest executes BKPT #imm (0..255); exit 2 if emulation ends first. While armed the exit code overrides -timeout/-expect/semihost codes. Non-matching BKPT keeps semihosting/HardFault behaviour. ARM Thumb only (BKPT has no 32-bit form)\n");
+        fprintf(stderr, "  -capstone             Cross-check decode vs libcapstone: length + mnemonic on classified families (alias --capstone [stride]; interpreter only, JIT bypassed; needs lib+headers at build)\n");
+        fprintf(stderr, "  -capstone-every <n>   Check every Nth instruction (default 1; alias --capstone-every)\n");
+        fprintf(stderr, "  -capstone-verbose     Operand strings in mnemonic-mismatch logs (implies -capstone; alias --capstone-verbose)\n");
+        fprintf(stderr, "  -tui                  Native ncurses TUI debugger (ARM cooperative mode)\n");
+        fprintf(stderr, "  -dwarf <elf>          DWARF ELF for TUI source pane (32-bit LE, .debug_line)\n");
         fprintf(stderr, "  -coverage <file>      Write code coverage bitmap on exit\n");
         fprintf(stderr, "  -hotspots [N]         Print top N PCs by execution count (default: 20)\n");
         fprintf(stderr, "  -trace <file>         Write instruction trace to binary file\n");
@@ -660,6 +730,8 @@ int main(int argc, char **argv) {
     char *tap_name = NULL;
     int tap_explicit = 0;  /* -tap asks for a real TAP device (needs root) */
     int jit_mode = 0;
+    int tui_mode = 0;
+    char *dwarf_path_arg = NULL;
     int semihosting_mode = 0;
     char *coverage_path = NULL;
     int hotspots_mode = 0;
@@ -1036,6 +1108,50 @@ int main(int argc, char **argv) {
             jit_mode = 1;
         } else if (strcmp(argv[i], "-semihosting") == 0) {
             semihosting_mode = 1;
+        } else if (strcmp(argv[i], "-expect-bkpt") == 0 ||
+                   strcmp(argv[i], "--expect-bkpt") == 0) {
+            /* Strict: a silently ignored/misparsed value would be a
+             * false CI pass. exit_on_hit stays 0 so the hit stops the
+             * run loops through the normal completion path. */
+            if (i + 1 >= argc) {
+                fprintf(stderr, "[Error] --expect-bkpt needs an immediate (0..255)\n");
+                return EXIT_FAILURE;
+            }
+            char *bkpt_end = NULL;
+            long bkpt_v = strtol(argv[++i], &bkpt_end, 0);
+            if (!bkpt_end || *bkpt_end != '\0' || bkpt_end == argv[i] ||
+                bkpt_v < 0 || bkpt_v > 255) {
+                fprintf(stderr, "[Error] --expect-bkpt bad immediate '%s' (want 0..255)\n", argv[i]);
+                return EXIT_FAILURE;
+            }
+            emulator_expect_bkpt_set((int32_t)bkpt_v, 0);
+        } else if (strcmp(argv[i], "-capstone") == 0 ||
+                   strcmp(argv[i], "--capstone") == 0) {
+            capstone_check_enabled = 1;
+            if (i + 1 < argc) {
+                char *cap_end = NULL;
+                long cap_v = strtol(argv[i + 1], &cap_end, 0);
+                if (cap_end && *cap_end == '\0' && cap_end != argv[i + 1] &&
+                    cap_v >= 1 && cap_v <= 1000000) {
+                    capstone_check_every = (uint32_t)cap_v;
+                    i++;
+                }
+            }
+        } else if (strcmp(argv[i], "-capstone-every") == 0 ||
+                   strcmp(argv[i], "--capstone-every") == 0) {
+            capstone_check_enabled = 1;
+            if (i + 1 < argc) {
+                uint32_t n = (uint32_t)strtoul(argv[++i], NULL, 0);
+                if (n) capstone_check_every = n;
+            }
+        } else if (strcmp(argv[i], "-capstone-verbose") == 0 ||
+                   strcmp(argv[i], "--capstone-verbose") == 0) {
+            capstone_check_enabled = 1;
+            capstone_check_verbose = 1;
+        } else if (strcmp(argv[i], "-tui") == 0) {
+            tui_mode = 1;
+        } else if (strcmp(argv[i], "-dwarf") == 0) {
+            if (i + 1 < argc) dwarf_path_arg = argv[++i];
         } else if (strcmp(argv[i], "-coverage") == 0) {
             if (i + 1 < argc) {
                 coverage_path = argv[++i];
@@ -1264,6 +1380,20 @@ int main(int argc, char **argv) {
         (arch == ARCH_M33 || arch == ARCH_RV32 ||
          loader_detected_arch() == FW_ARCH_ARM_M33 ||
          loader_detected_arch() == FW_ARCH_RV32);
+    (void)flash_is_rp2350;
+
+    /* Harness power-cycle plumbing: capture arch + storage locals and
+     * register the full-reset hook used by the GDB monitor
+     * `power-cycle` command and by flash-cut injection. */
+    g_main_is_rv = (arch == ARCH_RV32);
+    g_pc_tap_name = tap_name;
+    g_pc_sdcard = &sdcard;
+    g_pc_sdcard_path = sdcard_path;
+    g_pc_sdcard_spi = sdcard_spi;
+    g_pc_emmc = &emmc_dev;
+    g_pc_emmc_path = emmc_path;
+    g_pc_emmc_spi = emmc_spi;
+    harness_set_power_cycle_hook(emulator_power_cycle);
 
     /* Secure boot gate (opt-in): verify picobin HASH_DEF/SIGNATURE
      * metadata over the loaded flash image, like the RP2350 bootrom. */
@@ -1408,6 +1538,24 @@ skip_fuse:
             fprintf(stderr, "[Init] Save-state loaded: %s\n", load_state_path);
         else
             fprintf(stderr, "[Init] WARNING: save-state load failed: %s\n", load_state_path);
+    }
+
+    /* --capstone samples every executed instruction, which the JIT
+     * block path cannot guarantee, so it stays interpreter-only.
+     * --expect-bkpt needs no such restriction: the check lives in
+     * instr_bkpt(), reached identically from the interpreter
+     * dispatch and from JIT blocks (BKPT is terminal). */
+    if (capstone_check_enabled && !capstone_compiled()) {
+        fprintf(stderr, "[capstone] capstone support not compiled in (libcapstone not found: headers/library missing at build); checks disabled\n");
+        capstone_check_enabled = 0;
+    }
+    if (capstone_check_enabled && jit_mode) {
+        fprintf(stderr, "[Init] JIT disabled (--capstone needs the interpreter path)\n");
+        jit_mode = 0;
+    }
+    if (emulator_expect_bkpt_imm >= 0) {
+        fprintf(stderr, "[Init] expect-bkpt armed: BKPT #%d (0x%02X) -> PASS/exit 0 on match, exit 2 if unreached (ARM Thumb; RV32 cannot match)\n",
+                (int)emulator_expect_bkpt_imm, (unsigned)emulator_expect_bkpt_imm);
     }
 
     /* JIT basic block compilation */
@@ -1757,6 +1905,16 @@ skip_fuse:
     fprintf(stderr,"Executing...\n");
     fprintf(stderr,"═══════════════════════════════════════════════════════════\n\n");
 
+    /* Native TUI debugger owns the run loop in ARM cooperative mode. */
+    if (tui_mode) {
+        if (arch == ARCH_RV32 || threaded_mode) {
+            fprintf(stderr, "[TUI] requires ARM cooperative mode (not rv32/threaded)\n");
+            return EXIT_FAILURE;
+        }
+        picoemu_tui_set_dwarf(dwarf_path_arg);
+        return picoemu_tui_run() == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
+
     /* Execution loop */
     uint32_t instruction_count = 0;
     uint32_t step_count = 0;
@@ -1982,11 +2140,22 @@ skip_fuse:
                                      &emmc_dev, emmc_path, emmc_spi);
                 /* re-init RV harts after reboot (bootrom picobin
                  * re-entry, mirroring initial RV boot) */
-                bootrom_reapply_rv_entry();
+                bootrom_stage_reentry(1);
+            }
+            /* Harness power-cycle (flash-cut fired / monitor request) */
+            if (harness_service_power_cycle()) {
+                /* hook performed the full reset incl. RV re-entry */
             }
             fault_check(rv_cores[0].cycle_count);
             if ((step_count & 0x3FF) == 0) {
-                script_poll(1024);
+                /* Monotonic elapsed µs (mirrors the ARM loop's eus and
+                 * picoemu_wasm.c's RV call): script_poll compares against
+                 * absolute event times, so a constant 1024 meant any
+                 * event scheduled past 1ms never fired on this path. */
+                uint32_t eus = (timing_config.cycles_per_us > 0)
+                    ? (uint32_t)(rv_cores[0].cycle_count /
+                                 timing_config.cycles_per_us) : 0;
+                script_poll(eus);
                 if (sdcard_path) sdcard_flush(&sdcard);
                 if (emmc_path) emmc_flush(&emmc_dev);
             }
@@ -2061,6 +2230,13 @@ skip_fuse:
 
             /* Poll network, wire, vnet, and WiFi TAP */
             corepool_lock();
+            /* Scripted I/O (coop loop polls this; threaded mode never
+             * did, so -script GPIO/UART injection was dead here). */
+            if (script_enabled) {
+                uint32_t eus = (timing_config.cycles_per_us > 0)
+                    ? (uint32_t)(global_cycle_count / timing_config.cycles_per_us) : 0;
+                script_poll(eus);
+            }
             net_bridge_poll();
             wire_poll();
             cyw43_tap_poll();
@@ -2080,6 +2256,17 @@ skip_fuse:
             if ((step_count & 0x3FF) == 0) {
                 if (sdcard_path) sdcard_flush(&sdcard);
                 if (emmc_path) emmc_flush(&emmc_dev);
+            }
+
+            /* Harness power-cycle (flash-cut / monitor): stop the
+             * core threads first, then the full reset sequence. */
+            if (harness_take_power_cycle()) {
+                corepool_stop_threads();
+                harness_clear_ram();
+                emulator_power_cycle();
+                corepool_start_threads();
+                instruction_count = 0;
+                step_count = 0;
             }
 
             /* Watchdog reboot */
@@ -2113,6 +2300,9 @@ skip_fuse:
 
             /* Semihosting exit */
             if (semihost_exit_requested) break;
+
+            /* expect-bkpt match: stop promptly, clean exit 0 below */
+            if (emulator_expect_bkpt_hit) break;
 
             /* Safety limit */
             if (!stdin_enabled && max_steps > 0 && step_count > 1000000) {
@@ -2218,6 +2408,13 @@ skip_fuse:
                 fprintf(stderr,"\n");
             }
 
+            /* Harness power-cycle (flash-cut / monitor) */
+            if (harness_service_power_cycle()) {
+                instruction_count = 0;
+                step_count = 0;
+                continue;
+            }
+
             /* Watchdog reboot: reset all cores and re-start from flash */
             if (watchdog_reboot_pending) {
                 reboot_from_watchdog(tap_name, &sdcard, sdcard_path, sdcard_spi,
@@ -2235,6 +2432,9 @@ skip_fuse:
 
             /* Semihosting exit */
             if (semihost_exit_requested) break;
+
+            /* expect-bkpt match: stop promptly, clean exit 0 below */
+            if (emulator_expect_bkpt_hit) break;
 
             /* Safety limit: prevent infinite loops (disabled in interactive/GDB mode) */
             instruction_count = cores[CORE0].step_count + cores[CORE1].step_count;
@@ -2365,6 +2565,12 @@ skip_fuse:
     }
     if (script_enabled) script_cleanup();
     if (symbols_loaded) symbols_cleanup();
+    if (capstone_check_enabled) {
+        fprintf(stderr, "[capstone] checked=%u len_mismatch=%u mnem_mismatch=%u skipped_unclassified=%u stride=%u compiled_in=%d\n",
+                (unsigned)capstone_check_count(), (unsigned)capstone_mismatch_count(),
+                (unsigned)capstone_mnemonic_mismatch_count(), (unsigned)capstone_skipped_count(),
+                (unsigned)capstone_check_every, capstone_compiled());
+    }
 
     /* Determine exit code */
     int result = EXIT_SUCCESS;
@@ -2378,6 +2584,19 @@ skip_fuse:
     } else if (exit_code_enabled) {
         result = (int)mem_read32(exit_code_addr);
         fprintf(stderr, "[Exit] Code from 0x%08X: %d\n", exit_code_addr, result);
+    }
+    /* --expect-bkpt while armed: hit -> 0 (PASS already printed by
+     * emulator_bkpt_check; loops stopped on the hit flag), unreached
+     * -> 2 with a FAIL line, overriding timeout (124), -expect,
+     * semihost and -exit-code results computed above. */
+    if (emulator_expect_bkpt_imm >= 0) {
+        if (emulator_expect_bkpt_hit) {
+            result = 0;
+        } else {
+            fprintf(stderr, "[expect-bkpt] FAIL: BKPT #%d never executed\n",
+                    (int)emulator_expect_bkpt_imm);
+            result = 2;
+        }
     }
 
     return result;

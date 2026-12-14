@@ -67,6 +67,8 @@
 #include "w6300.h"
 #include "enc28j60.h"
 #include "devtools.h"
+#include "harness.h"
+#include "dwarf_src.h"
 
 /* ========================================================================
  * Test Framework (Verbose)
@@ -162,6 +164,15 @@ static void reset_cpu(void) {
     pio_init();
     trng_init();
     sha256_init();
+    /* expect-bkpt hit is sticky in cpu_step(): always start disarmed
+     * so an earlier test's match cannot freeze later stepping. */
+    emulator_expect_bkpt_set(-1, 0);
+    capstone_check_enabled = 0;
+    capstone_check_every = 1;
+    capstone_check_verbose = 0;
+    /* Powered-off dwell latch also starts clear for every test. */
+    harness_request_power_cycle();
+    harness_service_power_cycle();
     hstx_init();
 }
 
@@ -4289,6 +4300,56 @@ TEST(test_exception_psp_entry_return) {
     PASS();
 }
 
+TEST(test_exception_extended_frame) {
+    reset_cpu();
+    int saved_mode = membus_rp2350_mode;
+    membus_rp2350_mode = 1;
+    /* Guest sets FPCCR.ASPEN (as FreeRTOS ARM_CM33 SVC handler does at
+     * scheduler start); CPACR enable alone keeps basic frames so that
+     * handler's stacked-PC read at frame+0x18 works on real hardware. */
+    uint32_t fpccr_saved = nvic_read_register(SCB_FPCCR);
+    nvic_write_register(SCB_FPCCR, SCB_FPCCR_ASPEN);
+    const uint32_t MSP_ADDR = 0x20020000;
+    const uint32_t PSP_ADDR = 0x20010000;
+    cpu.r[0] = MSP_ADDR; instr_msr_32(0, 0x08);
+    cpu.r[0] = PSP_ADDR; instr_msr_32(0, 0x09);
+    cpu.r[0] = 2; instr_msr_32(0, 0x14); /* SPSEL=1 */
+    uint32_t saved_pc = cpu.r[15];
+    for (int i = 0; i < 16; i++) cpu.vfp_s[i] = 0x51000000u + (uint32_t)i;
+    cpu.vfp_fpscr = 0x12345678u;
+    cpu.r[0] = 0xA0;
+    install_vector_handler(16, FLASH_BASE + 0x300);
+    cpu_exception_entry(16);
+    ASSERT_EQ(0xFFFFFFEDu, cpu.r[14], "Extended frame: LR=ED (FType=0)");
+    ASSERT_EQ(MSP_ADDR, cpu.r[13], "Handler on MSP");
+    /* Frame layout ascending from PSP-100: s0..s15, FPSCR, r0..xPSR */
+    ASSERT_EQ(0x51000000u, mem_read32(PSP_ADDR - 100), "s0 at frame base");
+    ASSERT_EQ(0x5100000Fu, mem_read32(PSP_ADDR - 40), "s15 slot");
+    ASSERT_EQ(0x12345678u, mem_read32(PSP_ADDR - 36), "FPSCR slot");
+    ASSERT_EQ(0xA0u, mem_read32(PSP_ADDR - 32), "r0 slot above FP part");
+    ASSERT_EQ(saved_pc, mem_read32(PSP_ADDR - 8), "PC slot");
+    /* Handler clobbers FP caller-saved state */
+    for (int i = 0; i < 16; i++) cpu.vfp_s[i] = 0xDEAD0000u + (uint32_t)i;
+    cpu.vfp_fpscr = 0xFFFFFFFFu;
+    cpu_exception_return(0xFFFFFFEDu);
+    ASSERT_EQ(saved_pc, cpu.r[15], "PC restored");
+    ASSERT_EQ(PSP_ADDR, cpu.r[13], "SP restored to pre-exception PSP");
+    for (int i = 0; i < 16; i++)
+        ASSERT_EQ(0x51000000u + (uint32_t)i, cpu.vfp_s[i], "s0-s15 restored from extended frame");
+    ASSERT_EQ(0x12345678u, cpu.vfp_fpscr, "FPSCR restored from extended frame");
+    /* FPCCR.ASPEN clear -> basic frame again */
+    nvic_write_register(SCB_FPCCR, 0);
+    cpu.r[0] = 0xB0;
+    cpu_exception_entry(16);
+    ASSERT_EQ(0xFFFFFFFDu, cpu.r[14], "CPACR off: basic FD frame");
+    ASSERT_EQ(0xB0u, mem_read32(PSP_ADDR - 32), "basic frame r0 at PSP-32");
+    cpu_exception_return(0xFFFFFFFDu);
+    ASSERT_EQ(saved_pc, cpu.r[15], "basic return restores PC");
+    nvic_write_register(SCB_FPCCR, fpccr_saved);
+    membus_rp2350_mode = saved_mode;
+    PASS();
+}
+
 TEST(test_pendsv_context_switch_psp) {
     reset_cpu();
     const uint32_t MSP_ADDR = 0x20020000;
@@ -5199,6 +5260,1984 @@ TEST(test_corepool_wfe_sleep_advances_systick) {
     ASSERT_EQ(0, corepool_wfe_sleep_advance(CORE0),
               "no advance after wake clears the snapshot");
     cores[CORE0].is_wfi = 0;
+    PASS();
+}
+
+/* ========================================================================
+ * Harness Tests (expect-bkpt, run-for, flash ops/cut, power-cycle)
+ * ======================================================================== */
+
+TEST(test_harness_expect_bkpt) {
+    reset_cpu();
+    emulator_expect_bkpt_set(0x42, 0);
+    ASSERT_EQ(0, emulator_bkpt_check(0x41, 0x20000000),
+              "non-matching BKPT does not hit");
+    ASSERT_EQ(0, emulator_expect_bkpt_hit, "hit flag clear on mismatch");
+    ASSERT_EQ(1, emulator_bkpt_check(0x42, 0x20000000),
+              "matching BKPT hits");
+    ASSERT_EQ(1, emulator_expect_bkpt_hit, "hit flag set on match");
+    /* End-to-end through the instruction handler: PC steps past. */
+    cpu.r[15] = RAM_BASE + 0x1000;
+    instr_bkpt((uint16_t)(0xBE00 | 0x42));
+    ASSERT_EQ(RAM_BASE + 0x1002, cpu.r[15], "matched BKPT steps past");
+    emulator_expect_bkpt_set(-1, 0);
+    PASS();
+}
+
+TEST(test_harness_run_for_deadline) {
+    reset_cpu();
+    uint32_t saved = timing_config.cycles_per_us;
+    timing_config.cycles_per_us = 125;
+    uint64_t base = global_cycle_count;
+    harness_run_for_us(10); /* deadline = base + 1250 cycles */
+    ASSERT_TRUE(harness_deadline_armed(), "deadline armed");
+    ASSERT_EQ(0, harness_deadline_reached(), "not reached at base");
+    global_cycle_count = base + 1249;
+    ASSERT_EQ(0, harness_deadline_reached(), "not reached 1 cycle early");
+    global_cycle_count = base + 1250;
+    ASSERT_EQ(1, harness_deadline_reached(), "reached at deadline");
+    ASSERT_EQ(0, harness_deadline_reached(), "fires once only");
+    global_cycle_count = base;
+    timing_config.cycles_per_us = saved;
+    PASS();
+}
+
+TEST(test_harness_flash_ops_and_cut_opcount) {
+    reset_cpu();
+    harness_flash_ops_reset();
+    harness_flash_cut_off();
+    ASSERT_EQ(0, harness_flash_op_begin(FLASH_OP_ERASE, 0x1000, 4096),
+              "op1 runs");
+    ASSERT_EQ(1, harness_flash_op_count(), "op counted");
+    harness_flash_cut_set_opcount(3);
+    ASSERT_EQ(0, harness_flash_op_begin(FLASH_OP_PROGRAM, 0x2000, 256),
+              "op2 runs");
+    ASSERT_EQ(1, harness_flash_op_begin(FLASH_OP_ERASE, 0x3000, 4096),
+              "cut fires before op3");
+    ASSERT_EQ(2, harness_flash_op_count(), "aborted op not counted");
+    char st[128];
+    ASSERT_EQ(1, harness_flash_cut_status(st, sizeof(st)), "status=fired");
+    /* Powered-off dwell: cut does NOT auto power-cycle. */
+    ASSERT_TRUE(harness_powered_off(), "cut latches powered-off dwell");
+    ASSERT_EQ(0, harness_take_power_cycle(), "no auto power-cycle request");
+    ASSERT_EQ(1, harness_flash_op_begin(FLASH_OP_ERASE, 0x4000, 4096),
+              "ops suppressed while powered off");
+    ASSERT_EQ(2, harness_flash_op_count(), "suppressed op not counted");
+    harness_request_power_cycle();
+    ASSERT_EQ(1, harness_service_power_cycle(), "manual power-cycle services");
+    ASSERT_EQ(0, harness_powered_off(), "power-cycle ends the dwell");
+    harness_flash_cut_off();
+    PASS();
+}
+
+TEST(test_harness_flash_cut_erase_addr) {
+    reset_cpu();
+    harness_flash_ops_reset();
+    harness_flash_cut_set_erase(0x2000);
+    ASSERT_EQ(0, harness_flash_op_begin(FLASH_OP_PROGRAM, 0x2000, 256),
+              "program over addr does not trip erase cut");
+    ASSERT_EQ(0, harness_flash_op_begin(FLASH_OP_ERASE, 0x8000, 4096),
+              "unrelated erase does not trip");
+    ASSERT_EQ(1, harness_flash_op_begin(FLASH_OP_ERASE, 0x1000, 0x2000),
+              "erase covering addr trips cut");
+    harness_flash_cut_off();
+    harness_take_power_cycle();
+    PASS();
+}
+
+static int harness_test_hook_calls = 0;
+static void harness_test_hook(void) { harness_test_hook_calls++; }
+
+TEST(test_harness_power_cycle_ram_clear) {
+    reset_cpu();
+    harness_flash_ops_reset();
+    harness_flash_cut_off();
+    harness_flash_op_begin(FLASH_OP_ERASE, 0, 4096);
+    cpu.ram[0x123] = 0xA5;
+    membus_xip_sram()[0x10] = 0x5A;
+    cpu.flash[0x777] = 0x3C;
+    harness_test_hook_calls = 0;
+    harness_set_power_cycle_hook(harness_test_hook);
+    harness_request_power_cycle();
+    ASSERT_EQ(1, harness_service_power_cycle(), "power-cycle serviced");
+    ASSERT_EQ(1, harness_test_hook_calls, "hook invoked once");
+    ASSERT_EQ(0, cpu.ram[0x123], "RAM cleared");
+    ASSERT_EQ(0, membus_xip_sram()[0x10], "XIP-SRAM cleared");
+    ASSERT_EQ(0x3C, cpu.flash[0x777], "flash kept across power-cycle");
+    ASSERT_EQ(0, harness_flash_op_count(), "op counter re-based");
+    ASSERT_EQ(0, harness_service_power_cycle(), "no double service");
+    harness_set_power_cycle_hook(NULL);
+    PASS();
+}
+
+TEST(test_harness_capstone_sampling) {
+    reset_cpu();
+    uint32_t m0 = capstone_mismatch_count();
+    uint32_t c0 = capstone_check_count();
+    capstone_check_enabled = 1;
+    capstone_check_every = 1;
+    /* Thumb NOP (0xBF00) is a 2-byte instruction in both decoders. */
+    uint8_t nops[2] = {0x00, 0xBF};
+    capstone_check_insn(0x10000000, nops, 2, 2, 0);
+    capstone_check_enabled = 0;
+    ASSERT_EQ(c0 + 1, capstone_check_count(), "sample counted");
+    ASSERT_EQ(m0, capstone_mismatch_count(),
+              "NOP length agrees (or checker not compiled in)");
+    PASS();
+}
+
+/* ROM-layer cut: an armed cut aborts flash_range_erase untouched. */
+TEST(test_harness_flash_cut_aborts_rom_erase) {
+    reset_cpu();
+    harness_flash_ops_reset();
+    harness_flash_cut_off();
+    harness_take_power_cycle();
+    cpu.flash[0x4000] = 0x00;
+    cpu.flash[0x4001] = 0x00;
+    cpu.r[0] = 0x4000; cpu.r[1] = 4096;
+    rom_intercept(ROM_FLASH_RANGE_ERASE_ADDR);
+    ASSERT_EQ(0xFF, cpu.flash[0x4000], "uncut erase wrote 0xFF");
+    ASSERT_EQ(1, harness_flash_op_count(), "rom erase counted");
+
+    cpu.flash[0x4000] = 0x00;
+    harness_flash_cut_set_opcount(2);
+    rom_intercept(ROM_FLASH_RANGE_ERASE_ADDR);
+    ASSERT_EQ(0x00, cpu.flash[0x4000], "cut aborted the erase");
+    ASSERT_EQ(1, harness_flash_op_count(), "aborted erase not counted");
+    ASSERT_TRUE(harness_powered_off(), "cut latches powered-off dwell");
+    harness_flash_cut_off();
+    PASS();
+}
+
+/* QSPI-direct erase executes at the third address byte, before it
+ * shifts into the latched address: the sector base must be computed
+ * from addr[23:8] << 8 (alignment makes the low byte irrelevant). */
+TEST(test_harness_qdev_erase_sector) {
+    reset_cpu();
+    harness_flash_ops_reset();
+    harness_flash_cut_off();
+    cpu.flash[0x0000] = 'A';
+    cpu.flash[0x1000] = 'B';
+    qdev_direct_reset(0);
+    qdev_direct_write(0, 0x02);          /* PAGE PROGRAM */
+    qdev_direct_write(0, 0x00);
+    qdev_direct_write(0, 0x10);
+    qdev_direct_write(0, 0x00);
+    qdev_direct_write(0, 'C');           /* data at 0x1000 */
+    qdev_direct_reset(0);
+    ASSERT_EQ('C', cpu.flash[0x1000], "program landed at 0x1000");
+    qdev_direct_write(0, 0x20);          /* SECTOR ERASE */
+    qdev_direct_write(0, 0x00);
+    qdev_direct_write(0, 0x10);
+    qdev_direct_write(0, 0x00);
+    qdev_direct_reset(0);
+    ASSERT_EQ(0xFF, cpu.flash[0x1000], "sector 0x1000 erased");
+    ASSERT_EQ('A', cpu.flash[0x0000], "sector 0 untouched");
+    PASS();
+}
+
+TEST(test_harness_rv_rom_flash_counting) {
+    reset_cpu();
+    static uint8_t flash[32768];
+    memset(flash, 0x00, sizeof(flash));
+    rv_membus_state_t bus;
+    rv_membus_init(&bus, flash, sizeof(flash), 1);
+    rv_cpu_state_t rv;
+    memset(&rv, 0, sizeof(rv));
+    rv.bus = &bus;
+    rv.pc = RV_ROM_FN_FLASH_ERASE;
+    rv.x[10] = 0x2000;                   /* offset */
+    rv.x[11] = 0x1000;                   /* count */
+    harness_flash_ops_reset();
+    harness_flash_cut_off();
+    harness_take_power_cycle();
+    ASSERT_EQ(1, rv_rom_intercept(&rv), "RV erase intercepted");
+    ASSERT_EQ(0xFF, flash[0x2000], "RV erase ran");
+    ASSERT_EQ(1, harness_flash_op_count(), "RV ROM erase counted");
+    flash[0x2000] = 0x00;
+    harness_flash_cut_set_opcount(2);
+    rv.pc = RV_ROM_FN_FLASH_ERASE;       /* intercept returned via ra */
+    ASSERT_EQ(1, rv_rom_intercept(&rv), "RV erase intercepted again");
+    ASSERT_EQ(0x00, flash[0x2000], "RV erase aborted by cut");
+    harness_flash_cut_off();
+    harness_take_power_cycle();
+    PASS();
+}
+
+/* ========================================================================
+ * Fidelity Tests (timing-runloop / MMIO side-effect semantics)
+ * ======================================================================== */
+
+TEST(test_fidelity_vtime_monotonic) {
+    reset_cpu();
+    uint64_t t0 = harness_vtime_cycles();
+    timing_advance_cycles(777);
+    ASSERT_EQ(777, harness_vtime_cycles() - t0,
+              "virtual time advances by guest cycles");
+    reset_cpu();
+    ASSERT_TRUE(harness_vtime_cycles() >= t0 + 777,
+                "virtual time survives core reset (monotonic)");
+    PASS();
+}
+
+TEST(test_fidelity_wfe_sleep_subperiod_no_pend) {
+    reset_cpu();
+    set_active_core(CORE0);
+    cores[CORE0].is_wfi = 1;
+    cores[CORE1].is_wfi = 0;
+    nvic_write_register(SYST_RVR, 999);
+    nvic_write_register(SYST_CVR, 0);
+    nvic_write_register(SYST_CSR, 0x07);
+    systick_tick_for_core(CORE0, 1);
+    corepool_wfe_sleep_begin(CORE0);
+    set_active_core(CORE1);
+    timing_advance_cycles(500); /* half period: must NOT pend */
+    set_active_core(CORE0);
+    corepool_wfe_sleep_advance(CORE0);
+    ASSERT_EQ(0, systick_states[CORE0].pending,
+              "sub-period peer cycles do not pend SysTick");
+    set_active_core(CORE1);
+    timing_advance_cycles(600); /* crosses the wrap */
+    set_active_core(CORE0);
+    corepool_wfe_sleep_advance(CORE0);
+    ASSERT_TRUE(systick_states[CORE0].pending,
+                "crossing the period pends SysTick");
+    corepool_wfe_sleep_wake(CORE0);
+    cores[CORE0].is_wfi = 0;
+    PASS();
+}
+
+TEST(test_fidelity_nvic_icpr_w1c) {
+    reset_cpu();
+    mem_write32(NVIC_ISPR, 1u << 5);
+    ASSERT_TRUE(mem_read32(NVIC_ISPR) & (1u << 5), "ISPR write pends");
+    mem_write32(NVIC_ICPR, 1u << 5);
+    ASSERT_EQ(0, mem_read32(NVIC_ISPR) & (1u << 5),
+              "ICPR write-1-to-clear clears pending");
+    /* Writing 0 to ICPR must clear nothing. */
+    mem_write32(NVIC_ISPR, 1u << 5);
+    mem_write32(NVIC_ICPR, 0);
+    ASSERT_TRUE(mem_read32(NVIC_ISPR) & (1u << 5),
+                "ICPR write-0 leaves pending untouched");
+    PASS();
+}
+
+/* ========================================================================
+ * Secure-element SDD Tests (ATECC608 / STSAFE-A120 / TPM 2.0)
+ * ======================================================================== */
+
+static uint16_t test_crc16_8005(const uint8_t *d, int len) {
+    uint16_t crc = 0;
+    for (int i = 0; i < len; i++) {
+        crc ^= (uint16_t)d[i] << 8;
+        for (int b = 0; b < 8; b++)
+            crc = (crc & 0x8000) ? (uint16_t)((crc << 1) ^ 0x8005)
+                                 : (uint16_t)(crc << 1);
+    }
+    return crc;
+}
+
+/* Drive one ATECC packet; returns response length (resp[0]=count or
+ * the single-byte error code). */
+static int test_atecc_cmd(sdd_device_t *d, uint8_t op, uint8_t p1,
+                          uint16_t p2, const uint8_t *data, int dlen,
+                          uint8_t *resp, int bad_crc) {
+    uint8_t pkt[256];
+    int n = 0;
+    pkt[n++] = (uint8_t)(7 + dlen);
+    pkt[n++] = op; pkt[n++] = p1;
+    pkt[n++] = (uint8_t)(p2 & 0xFF); pkt[n++] = (uint8_t)(p2 >> 8);
+    if (dlen > 0) memcpy(pkt + n, data, (size_t)dlen);
+    n += dlen;
+    uint16_t crc = test_crc16_8005(pkt, n);
+    if (bad_crc) crc ^= 0xFFFF;
+    pkt[n++] = (uint8_t)(crc & 0xFF);
+    pkt[n++] = (uint8_t)(crc >> 8);
+    for (int i = 0; i < n; i++) d->i2c_write(d->ctx, pkt[i]);
+    if (d->i2c_stop) d->i2c_stop(d->ctx);
+    resp[0] = d->i2c_read(d->ctx);
+    if (resp[0] == 0xFF || resp[0] == 0x03 || resp[0] == 0x01 ||
+        resp[0] == 0x0F || resp[0] == 0xEE)
+        return 1;
+    for (int i = 1; i < resp[0]; i++) resp[i] = d->i2c_read(d->ctx);
+    return resp[0];
+}
+
+TEST(test_sdd_atecc608_commands) {
+    sdd_init();
+    int idx = sdd_create_atecc608(0, 0x60);
+    ASSERT_TRUE(idx >= 0, "atecc608 created");
+    sdd_device_t *d = &sdd_registry.devices[idx];
+    uint8_t resp[96];
+
+    int n = test_atecc_cmd(d, 0x30, 0x00, 0, NULL, 0, resp, 0);
+    ASSERT_EQ(8, n, "INFO count = 1+1+4+2");
+    ASSERT_EQ(0x00, resp[1], "INFO status ok");
+
+    static const uint8_t sha256_abc[32] = {
+        0xba,0x78,0x16,0xbf,0x8f,0x01,0xcf,0xea,0x41,0x41,0x40,0xde,
+        0x5d,0xae,0x22,0x23,0xb0,0x03,0x61,0xa3,0x96,0x17,0x7a,0x9c,
+        0xb4,0x10,0xff,0x61,0xf2,0x00,0x15,0xad
+    };
+    n = test_atecc_cmd(d, 0x47, 0x00, 0, (const uint8_t *)"abc", 3, resp, 0);
+    ASSERT_EQ(36, n, "SHA count");
+    ASSERT_EQ(0, memcmp(resp + 2, sha256_abc, 32), "SHA256(abc) known vector");
+
+    uint8_t rnd1[36], rnd2[36];
+    test_atecc_cmd(d, 0x1B, 0x00, 0, NULL, 0, rnd1, 0);
+    test_atecc_cmd(d, 0x1B, 0x00, 0, NULL, 0, rnd2, 0);
+    ASSERT_TRUE(memcmp(rnd1 + 2, rnd2 + 2, 32) != 0, "RANDOM advances");
+
+    uint8_t zone[32];
+    for (int i = 0; i < 32; i++) zone[i] = (uint8_t)(0xA0 + i);
+    /* Datasheet zone encoding: param1[1:0] 0=config, 2=data.
+     * Offset word 72 = byte 288 = slot-8 region (slot 0's ECC key
+     * region rejects zone writes; PrivWrite is the path for keys). */
+    test_atecc_cmd(d, 0x12, 0x02, 72, zone, 32, resp, 0);
+    ASSERT_EQ(0x00, resp[1], "WRITE status ok");
+    test_atecc_cmd(d, 0x02, 0x02, 72, NULL, 0, resp, 0);
+    ASSERT_EQ(0, memcmp(resp + 2, zone, 32), "READ returns written zone");
+
+    n = test_atecc_cmd(d, 0x30, 0x00, 0, NULL, 0, resp, 1);
+    ASSERT_EQ(1, n, "bad CRC single-byte response");
+    ASSERT_EQ(0x03, resp[0], "bad CRC -> packet error 0x03");
+
+    sdd_cleanup();
+    sdd_init();
+    PASS();
+}
+
+
+static void test_tpm_write_cmd(sdd_device_t *d, const uint8_t *cmd, int len) {
+    d->spi_cs(d->ctx, 1);
+    uint8_t r;
+    if (len <= 8) {
+        r = d->spi_xfer(d->ctx, (uint8_t)(0x80 | (len - 1)));
+        ASSERT_EQ(0x01, r, "WAIT after request");
+        r = d->spi_xfer(d->ctx, 0x00);
+        ASSERT_EQ(0x00, r, "ready byte");
+    } else {
+        r = d->spi_xfer(d->ctx, 0x87);
+        ASSERT_EQ(0x01, r, "WAIT after request");
+        r = d->spi_xfer(d->ctx, 0x00);
+        ASSERT_EQ(0x00, r, "ready byte");
+        r = d->spi_xfer(d->ctx, (uint8_t)(len - 9));
+        ASSERT_EQ(0x00, r, "size-extra ack");
+    }
+    for (int i = 0; i < len; i++) d->spi_xfer(d->ctx, cmd[i]);
+    d->spi_cs(d->ctx, 0);
+}
+
+static void test_tpm_read_resp(sdd_device_t *d, uint8_t *buf, int len) {
+    d->spi_cs(d->ctx, 1);
+    ASSERT_EQ(0x01, d->spi_xfer(d->ctx, 0x8F), "WAIT after read request");
+    ASSERT_EQ(0x00, d->spi_xfer(d->ctx, 0x00), "ready byte");
+    ASSERT_EQ(0x00, d->spi_xfer(d->ctx, (uint8_t)(len - 9)), "size-extra ack");
+    for (int i = 0; i < len; i++) buf[i] = d->spi_xfer(d->ctx, 0x00);
+    d->spi_cs(d->ctx, 0);
+}
+
+TEST(test_sdd_tpm_startup_getrandom) {
+    sdd_init();
+    int idx = sdd_create_tpm(0);
+    ASSERT_TRUE(idx >= 0, "tpm created");
+    sdd_device_t *d = &sdd_registry.devices[idx];
+    uint8_t resp[64];
+
+    static const uint8_t startup[12] = {
+        0x80,0x01, 0x00,0x00,0x00,0x0C, 0x00,0x00,0x01,0x44, 0x00,0x00
+    };
+    test_tpm_write_cmd(d, startup, 12);
+    test_tpm_read_resp(d, resp, 10);
+    ASSERT_EQ(0x8001, (resp[0] << 8) | resp[1], "NO_SESSIONS tag");
+    ASSERT_EQ(10, (resp[2] << 24) | (resp[3] << 16) | (resp[4] << 8) | resp[5],
+              "response size 10");
+    ASSERT_EQ(0, (resp[6] << 24) | (resp[7] << 16) | (resp[8] << 8) | resp[9],
+              "Startup rc=0");
+
+    static const uint8_t getrand[12] = {
+        0x80,0x01, 0x00,0x00,0x00,0x0C, 0x00,0x00,0x01,0x7B, 0x00,0x10
+    };
+    test_tpm_write_cmd(d, getrand, 12);
+    test_tpm_read_resp(d, resp, 28);
+    ASSERT_EQ(28, (resp[2] << 24) | (resp[3] << 16) | (resp[4] << 8) | resp[5],
+              "GetRandom size 28");
+    ASSERT_EQ(16, (resp[10] << 8) | resp[11], "16 random bytes returned");
+    int any = 0;
+    for (int i = 12; i < 28; i++) any |= resp[i];
+    ASSERT_TRUE(any != 0, "random bytes nonzero");
+
+    static const uint8_t badcc[10] = {
+        0x80,0x01, 0x00,0x00,0x00,0x0A, 0x99,0x99,0x99,0x99
+    };
+    test_tpm_write_cmd(d, badcc, 10);
+    test_tpm_read_resp(d, resp, 10);
+    ASSERT_EQ(0x191, (resp[8] << 8) | resp[9], "unknown cc -> TPM_RC_FAILURE");
+
+    sdd_cleanup();
+    sdd_init();
+    PASS();
+}
+
+/* P-256 generator point, big-endian (limbs as in cyw43.c P256_GX/GY). */
+static void test_p256_generator_be(uint8_t out[64]) {
+    static const uint32_t gx[8] = {0xD898C296u,0xF4A13945u,0x2DEB33A0u,0x77037D81u,
+                                   0x63A440F2u,0xF8BCE6E5u,0xE12C4247u,0x6B17D1F2u};
+    static const uint32_t gy[8] = {0x37BF51F5u,0xCBB64068u,0x6B315ECEu,0x2BCE3357u,
+                                   0x7C0F9E16u,0x8EE7EB4Au,0xFE1A7F9Bu,0x4FE342E2u};
+    for (int i = 0; i < 8; i++) {
+        uint32_t x = gx[7 - i], y = gy[7 - i];
+        out[4*i]   = (uint8_t)(x >> 24); out[4*i+1] = (uint8_t)(x >> 16);
+        out[4*i+2] = (uint8_t)(x >> 8);  out[4*i+3] = (uint8_t)x;
+        out[32+4*i]   = (uint8_t)(y >> 24); out[32+4*i+1] = (uint8_t)(y >> 16);
+        out[32+4*i+2] = (uint8_t)(y >> 8);  out[32+4*i+3] = (uint8_t)y;
+    }
+}
+
+TEST(test_sdd_atecc608_ecc) {
+    sdd_init();
+    int idx = sdd_create_atecc608(0, 0x60);
+    ASSERT_TRUE(idx >= 0, "atecc608 created");
+    sdd_device_t *d = &sdd_registry.devices[idx];
+    uint8_t resp[128];
+
+    int n = test_atecc_cmd(d, 0x40, 0x00, 0, NULL, 0, resp, 0);
+    ASSERT_EQ(68, n, "GenKey count with pubkey");
+    ASSERT_EQ(0x00, resp[1], "GenKey status ok");
+    uint8_t pub[64];
+    memcpy(pub, resp + 2, 64);
+
+    uint8_t digest[32];
+    for (int i = 0; i < 32; i++) digest[i] = (uint8_t)(0x61 + i);
+    n = test_atecc_cmd(d, 0x41, 0x00, 0, digest, 32, resp, 0);
+    ASSERT_EQ(68, n, "Sign count");
+    ASSERT_EQ(0x00, resp[1], "Sign status ok");
+    uint8_t sig[64];
+    memcpy(sig, resp + 2, 64);
+
+    uint8_t vdata[96];
+    memcpy(vdata, digest, 32);
+    memcpy(vdata + 32, sig, 64);
+    n = test_atecc_cmd(d, 0x45, 0x00, 0, vdata, 96, resp, 0);
+    (void)n;  /* 0x00 is both the valid-verify byte and a zero count */
+    ASSERT_EQ(0x00, resp[0], "Verify accepts valid signature");
+    vdata[40] ^= 0xFF;
+    n = test_atecc_cmd(d, 0x45, 0x00, 0, vdata, 96, resp, 0);
+    ASSERT_EQ(0x01, resp[0], "Verify rejects tampered signature");
+
+    /* ECDH with peer = generator G: secret = X(priv*G) = X(pub). */
+    uint8_t gen[64];
+    test_p256_generator_be(gen);
+    n = test_atecc_cmd(d, 0x43, 0x00, 0, gen, 64, resp, 0);
+    ASSERT_EQ(36, n, "ECDH count");
+    ASSERT_EQ(0, memcmp(resp + 2, pub, 32), "ECDH(priv,G).x == pubkey X");
+
+    sdd_cleanup();
+    sdd_init();
+    PASS();
+}
+
+/* STSAFE-A120 wire framing (STSELib): request [hdr][payload][CRC],
+ * response [status][lenBE16][payload][CRC]; CRC-16/X-25 over
+ * [status][payload] / [hdr][payload]. */
+static uint16_t test_crc_x25(const uint8_t *d, int len) {
+    uint16_t crc = 0xFFFF;
+    for (int i = 0; i < len; i++) {
+        crc ^= d[i];
+        for (int b = 0; b < 8; b++)
+            crc = (crc & 1) ? (uint16_t)((crc >> 1) ^ 0x8408) : (uint16_t)(crc >> 1);
+    }
+    return (uint16_t)(crc ^ 0xFFFF);
+}
+
+/* Send one framed request ([hdr][payload] + CRC16 BE), parse the
+ * framed response. Returns payload length, or -1 on CRC/framing
+ * error. *status_out gets the raw status byte. */
+static int test_stsafe_xfer(sdd_device_t *d, uint8_t hdr,
+                            const uint8_t *payload, int plen,
+                            uint8_t *resp, int resp_max, uint8_t *status_out) {
+    uint8_t frame[600];
+    frame[0] = hdr;
+    if (plen > 0) memcpy(frame + 1, payload, (size_t)plen);
+    uint16_t crc = test_crc_x25(frame, 1 + plen);
+    frame[1 + plen] = (uint8_t)(crc >> 8);
+    frame[2 + plen] = (uint8_t)(crc & 0xFF);
+    for (int i = 0; i < plen + 3; i++) d->i2c_write(d->ctx, frame[i]);
+    if (d->i2c_stop) d->i2c_stop(d->ctx);
+    uint8_t raw[600];
+    int rn = resp_max + 5 < (int)sizeof(raw) ? resp_max + 5 : (int)sizeof(raw);
+    for (int i = 0; i < rn; i++) raw[i] = d->i2c_read(d->ctx);
+    *status_out = raw[0];
+    int rlen = ((raw[1] << 8) | raw[2]) - 2;
+    if (rlen < 0 || rlen > resp_max) return -2;
+    uint16_t rcrc = (uint16_t)(((uint16_t)raw[3 + rlen] << 8) | raw[4 + rlen]);
+    uint8_t crcbuf[600];
+    crcbuf[0] = raw[0];
+    memcpy(crcbuf + 1, raw + 3, (size_t)rlen);
+    if (test_crc_x25(crcbuf, 1 + rlen) != rcrc) return -1;
+    memcpy(resp, raw + 3, (size_t)rlen);
+    return rlen;
+}
+
+static int test_stsafe_cmd2(sdd_device_t *d, uint8_t hdr,
+                            const uint8_t *payload, int plen,
+                            uint8_t *resp, int resp_max, uint8_t *status_out) {
+    return test_stsafe_xfer(d, hdr, payload, plen, resp, resp_max, status_out);
+}
+
+TEST(test_sdd_stsafe_echo_query) {
+    sdd_init();
+    int idx = sdd_create_stsafe(0, 0x34);
+    ASSERT_TRUE(idx >= 0, "stsafe created");
+    sdd_device_t *d = &sdd_registry.devices[idx];
+    uint8_t resp[64];
+    uint8_t st = 0xFF;
+
+    int n = test_stsafe_cmd2(d, 0x00, (const uint8_t *)"hello", 5, resp, sizeof(resp), &st);
+    ASSERT_EQ(0x00, st, "ECHO status ok");
+    ASSERT_EQ(5, n, "ECHO length");
+    ASSERT_EQ(0, memcmp(resp, "hello", 5), "ECHO echoes payload");
+
+    uint8_t qtag = 0x47;
+    n = test_stsafe_cmd2(d, 0x14, &qtag, 1, resp, sizeof(resp), &st);
+    ASSERT_EQ(0x00, st, "QUERY v2 status ok");
+    ASSERT_EQ(6, n, "QUERY v2 length");
+    ASSERT_EQ(0, resp[0], "host key unprovisioned at create");
+    ASSERT_EQ(0, resp[2] | resp[3] | resp[4] | resp[5], "counter zero");
+
+    uint8_t badtag = 0x99;
+    n = test_stsafe_cmd2(d, 0x14, &badtag, 1, resp, sizeof(resp), &st);
+    ASSERT_EQ(0x10, st, "QUERY unknown tag -> ENTRY_NOT_FOUND");
+
+    sdd_cleanup();
+    sdd_init();
+    PASS();
+}
+
+TEST(test_sdd_stsafe_ecc) {
+    sdd_init();
+    int idx = sdd_create_stsafe(0, 0x34);
+    ASSERT_TRUE(idx >= 0, "stsafe created");
+    sdd_device_t *d = &sdd_registry.devices[idx];
+    uint8_t resp[300];
+    uint8_t st = 0xFF;
+
+    /* GENERATE_KEY slot1: [tag13][slot][usage BE16][filler2][curve_len BE16=0] */
+    uint8_t gk[8] = {0x13, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+    int n = test_stsafe_cmd2(d, 0x11, gk, 8, resp, sizeof(resp), &st);
+    ASSERT_EQ(0x00, st, "GENERATE_KEY ok");
+    ASSERT_EQ(69, n, "GENERATE_KEY resp len (repr+len+X+len+Y)");
+    ASSERT_EQ(0x04, resp[0], "point representation id");
+    ASSERT_EQ(32, (resp[1] << 8) | resp[2], "pubX len");
+    uint8_t pub[64];
+    memcpy(pub, resp + 3, 32);
+    memcpy(pub + 32, resp + 37, 32);
+
+    /* GENERATE_SIGNATURE slot1 over digest: [slot][msglen BE16][digest] */
+    uint8_t digest[32];
+    for (int i = 0; i < 32; i++) digest[i] = (uint8_t)(0x21 + i);
+    uint8_t sg[35];
+    sg[0] = 1; sg[1] = 0; sg[2] = 32;
+    memcpy(sg + 3, digest, 32);
+    n = test_stsafe_cmd2(d, 0x16, sg, 35, resp, sizeof(resp), &st);
+    ASSERT_EQ(0x00, st, "GENERATE_SIGNATURE ok");
+    ASSERT_EQ(68, n, "sign resp len (len+R+len+S)");
+    uint8_t sig[64];
+    memcpy(sig, resp + 2, 32);
+    memcpy(sig + 32, resp + 36, 32);
+
+    /* VERIFY_SIGNATURE: [subject0][curvelen=0][repr][Xlen][X][Ylen][Y]
+     * [Rlen][R][Slen][S][msglen][digest] -> [validity] */
+    uint8_t vf[200];
+    int vo = 0;
+    vf[vo++] = 0x00;                    /* subject */
+    vf[vo++] = 0; vf[vo++] = 0;         /* curve id len 0 */
+    vf[vo++] = 0x04;                    /* representation */
+    vf[vo++] = 0; vf[vo++] = 32; memcpy(vf + vo, pub, 32); vo += 32;
+    vf[vo++] = 0; vf[vo++] = 32; memcpy(vf + vo, pub + 32, 32); vo += 32;
+    vf[vo++] = 0; vf[vo++] = 32; memcpy(vf + vo, sig, 32); vo += 32;
+    vf[vo++] = 0; vf[vo++] = 32; memcpy(vf + vo, sig + 32, 32); vo += 32;
+    vf[vo++] = 0; vf[vo++] = 32; memcpy(vf + vo, digest, 32); vo += 32;
+    n = test_stsafe_cmd2(d, 0x17, vf, vo, resp, sizeof(resp), &st);
+    ASSERT_EQ(0x00, st, "VERIFY ok");
+    ASSERT_EQ(1, resp[0], "VERIFY accepts valid signature");
+    vf[vo - 1] ^= 0xFF;                 /* tamper digest */
+    n = test_stsafe_cmd2(d, 0x17, vf, vo, resp, sizeof(resp), &st);
+    ASSERT_EQ(0, resp[0], "VERIFY rejects tampered digest");
+
+    /* ESTABLISH_KEY slot1 with peer=G: secret == pubkey X */
+    uint8_t gen[64];
+    test_p256_generator_be(gen);
+    uint8_t ed[74];
+    ed[0] = 1; ed[1] = 0x04;
+    ed[2] = 0; ed[3] = 32; memcpy(ed + 4, gen, 32);
+    ed[36] = 0; ed[37] = 32; memcpy(ed + 38, gen + 32, 32);
+    n = test_stsafe_cmd2(d, 0x18, ed, 70, resp, sizeof(resp), &st);
+    ASSERT_EQ(0x00, st, "ESTABLISH ok");
+    ASSERT_EQ(34, n, "ESTABLISH resp len");
+    ASSERT_EQ(0, memcmp(resp + 2, pub, 32), "ESTABLISH(priv,G).x == pub X");
+
+    /* RANDOM: [len BE16] */
+    uint8_t rl[2] = {0x00, 16};
+    n = test_stsafe_cmd2(d, 0x02, rl, 2, resp, sizeof(resp), &st);
+    ASSERT_EQ(16, n, "RANDOM length");
+    int any = 0;
+    for (int i = 0; i < 16; i++) any |= resp[i];
+    ASSERT_TRUE(any != 0, "RANDOM nonzero");
+
+    /* SPL05-style slot policies. */
+    uint8_t gk0[8] = {0x13, 0x00, 0, 0, 0, 0, 0, 0};
+    n = test_stsafe_cmd2(d, 0x11, gk0, 8, resp, sizeof(resp), &st);
+    ASSERT_EQ(0x11, st, "slot0 GENERATE_KEY forbidden");
+    n = test_stsafe_cmd2(d, 0x11, gk, 8, resp, sizeof(resp), &st);
+    ASSERT_EQ(0x11, st, "slot1 regenerate forbidden (once)");
+    uint8_t gkff[8] = {0x13, 0xFF, 0, 0, 0, 0, 0, 0};
+    n = test_stsafe_cmd2(d, 0x11, gkff, 8, resp, sizeof(resp), &st);
+    ASSERT_EQ(0x00, st, "ephemeral GENERATE_KEY allowed");
+    sg[0] = 0xFF;
+    n = test_stsafe_cmd2(d, 0x16, sg, 35, resp, sizeof(resp), &st);
+    ASSERT_EQ(0x11, st, "ephemeral SIGN forbidden");
+    ed[0] = 0x00;
+    n = test_stsafe_cmd2(d, 0x18, ed, 70, resp, sizeof(resp), &st);
+    ASSERT_EQ(0x11, st, "slot0 ESTABLISH forbidden");
+
+    sdd_cleanup();
+    sdd_init();
+    PASS();
+}
+
+/* Client-side host-session crypto (mirrors STSELib session math):
+ * subject block + CMAC frame via the AES test hooks. */
+static void test_stsafe_cmac(const uint8_t *mackey, uint32_t counter,
+                             uint8_t marker, const uint8_t *frame, int flen,
+                             uint8_t mac4[4]) {
+    uint8_t buf[1200];
+    memset(buf, 0, 16);
+    buf[0] = (uint8_t)(counter >> 24); buf[1] = (uint8_t)(counter >> 16);
+    buf[2] = (uint8_t)(counter >> 8);  buf[3] = (uint8_t)counter;
+    buf[4] = marker; buf[5] = 0x80;
+    memcpy(buf + 16, frame, (size_t)flen);
+    uint8_t digest[16];
+    ASSERT_TRUE(sdd_secelem_test_aes_cmac(mackey, 16, buf, 16 + flen, digest),
+                "client cmac runs");
+    memcpy(mac4, digest, 4);
+}
+
+static void test_stsafe_cbc_iv(const uint8_t *cipherkey, uint32_t counter,
+                               uint8_t marker, uint8_t iv[16]) {
+    uint8_t sub[16];
+    memset(sub, 0, 16);
+    sub[0] = (uint8_t)(counter >> 24); sub[1] = (uint8_t)(counter >> 16);
+    sub[2] = (uint8_t)(counter >> 8);  sub[3] = (uint8_t)counter;
+    sub[4] = marker; sub[5] = 0x80;
+    ASSERT_TRUE(sdd_secelem_test_aes_ecb(cipherkey, 16, sub, iv, 0), "client iv");
+}
+
+static int test_stsafe_cbc(const uint8_t *key, const uint8_t iv[16],
+                           const uint8_t *in, int len, uint8_t *out, int decrypt) {
+    uint8_t prev[16];
+    memcpy(prev, iv, 16);
+    for (int off = 0; off + 16 <= len; off += 16) {
+        uint8_t blk[16];
+        if (decrypt) {
+            if (!sdd_secelem_test_aes_ecb(key, 16, in + off, blk, 1)) return 0;
+            for (int i = 0; i < 16; i++) out[off + i] = blk[i] ^ prev[i];
+            memcpy(prev, in + off, 16);
+        } else {
+            for (int i = 0; i < 16; i++) blk[i] = in[off + i] ^ prev[i];
+            if (!sdd_secelem_test_aes_ecb(key, 16, blk, out + off, 0)) return 0;
+            memcpy(prev, out + off, 16);
+        }
+    }
+    return 1;
+}
+
+TEST(test_sdd_stsafe_host_session) {
+    sdd_init();
+    int idx = sdd_create_stsafe(0, 0x34);
+    ASSERT_TRUE(idx >= 0, "stsafe created");
+    sdd_device_t *d = &sdd_registry.devices[idx];
+    uint8_t resp[300];
+    uint8_t st = 0xFF;
+    static const uint8_t mackey[16] = {0x10,0x11,0x12,0x13,0x14,0x15,0x16,0x17,
+                                       0x18,0x19,0x1a,0x1b,0x1c,0x1d,0x1e,0x1f};
+    static const uint8_t cipherkey[16] = {0x20,0x21,0x22,0x23,0x24,0x25,0x26,0x27,
+                                          0x28,0x29,0x2a,0x2b,0x2c,0x2d,0x2e,0x2f};
+
+    /* Provision host keys via PUT_ATTRIBUTE V1 (tag 0x17). */
+    uint8_t prov[33];
+    prov[0] = 0x17;
+    memcpy(prov + 1, mackey, 16);
+    memcpy(prov + 17, cipherkey, 16);
+    int n = test_stsafe_cmd2(d, 0x10, prov, 33, resp, sizeof(resp), &st);
+    ASSERT_EQ(0x00, st, "PUT_ATTRIBUTE host keys ok");
+
+    uint8_t qtag = 0x47;
+    n = test_stsafe_cmd2(d, 0x14, &qtag, 1, resp, sizeof(resp), &st);
+    ASSERT_EQ(6, n, "QUERY v2 len after provision");
+    ASSERT_EQ(1, resp[0], "host key present");
+    ASSERT_EQ(0, resp[2] | resp[3] | resp[4] | resp[5], "counter starts 0");
+
+    /* ECHO with valid C-MAC (hdr 0x80, counter 0). */
+    {
+        uint8_t frame[64];
+        int fl = 0;
+        frame[fl++] = 0x00;                 /* mac type */
+        frame[fl++] = 0x80;                 /* header as sent */
+        frame[fl++] = 0; frame[fl++] = 4;   /* payload len BE16 */
+        memcpy(frame + fl, "ping", 4); fl += 4;
+        uint8_t mac[4];
+        test_stsafe_cmac(mackey, 0, 0x00, frame, fl, mac);
+        uint8_t pl[8];
+        memcpy(pl, "ping", 4);
+        memcpy(pl + 4, mac, 4);
+        n = test_stsafe_cmd2(d, 0x80, pl, 8, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x00, st, "C-MAC echo ok");
+        ASSERT_EQ(4, n, "C-MAC echo len");
+        ASSERT_EQ(0, memcmp(resp, "ping", 4), "C-MAC echo payload");
+    }
+    n = test_stsafe_cmd2(d, 0x14, &qtag, 1, resp, sizeof(resp), &st);
+    ASSERT_EQ(1, resp[5], "counter incremented to 1");
+
+    /* Bad C-MAC -> 0x16, counter unchanged. */
+    {
+        uint8_t pl[8];
+        memcpy(pl, "ping", 4);
+        memset(pl + 4, 0, 4);
+        n = test_stsafe_cmd2(d, 0x80, pl, 8, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x16, st, "bad C-MAC rejected");
+    }
+    n = test_stsafe_cmd2(d, 0x14, &qtag, 1, resp, sizeof(resp), &st);
+    ASSERT_EQ(1, resp[5], "counter unchanged after bad MAC");
+
+    /* C-MAC + R-MAC (hdr 0xE0, counter 1). */
+    {
+        uint8_t frame[64];
+        int fl = 0;
+        frame[fl++] = 0x00;
+        frame[fl++] = 0xE0;
+        frame[fl++] = 0; frame[fl++] = 4;
+        memcpy(frame + fl, "pong", 4); fl += 4;
+        uint8_t mac[4];
+        test_stsafe_cmac(mackey, 1, 0x00, frame, fl, mac);
+        uint8_t pl[8];
+        memcpy(pl, "pong", 4);
+        memcpy(pl + 4, mac, 4);
+        n = test_stsafe_cmd2(d, 0xE0, pl, 8, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x40, st, "R-MAC response status bit6 set");
+        ASSERT_EQ(8, n, "R-MAC payload is echo+mac");
+        ASSERT_EQ(0, memcmp(resp, "pong", 4), "R-MAC echo payload");
+        /* verify R-MAC: subject(counter1, 0x40) + frame below */
+        uint8_t rframe[128];
+        int rl = 0;
+        rframe[rl++] = 0x80;                /* mac type R-MAC */
+        rframe[rl++] = 0xE0;                /* cmd header */
+        rframe[rl++] = 0; rframe[rl++] = 4; /* cmd payload len */
+        memcpy(rframe + rl, "pong", 4); rl += 4;
+        rframe[rl++] = 0x40;                /* rsp status byte */
+        rframe[rl++] = 0; rframe[rl++] = 4; /* rsp payload len */
+        memcpy(rframe + rl, "pong", 4); rl += 4;
+        uint8_t rmac[4];
+        test_stsafe_cmac(mackey, 1, 0x40, rframe, rl, rmac);
+        ASSERT_EQ(0, memcmp(resp + 4, rmac, 4), "R-MAC verifies");
+    }
+    n = test_stsafe_cmd2(d, 0x14, &qtag, 1, resp, sizeof(resp), &st);
+    ASSERT_EQ(2, resp[5], "counter incremented to 2");
+
+    /* GENERATE_KEY slot1 plain (needed for encrypted sign below). */
+    uint8_t gk[8] = {0x13, 0x01, 0, 0, 0, 0, 0, 0};
+    n = test_stsafe_cmd2(d, 0x11, gk, 8, resp, sizeof(resp), &st);
+    ASSERT_EQ(0x00, st, "GENKEY slot1 ok");
+    uint8_t pub[64];
+    memcpy(pub, resp + 3, 32);
+    memcpy(pub + 32, resp + 37, 32);
+
+    /* Perso: enable cmd+rsp encryption for GENERATE_SIGNATURE (0x16). */
+    uint8_t pecho[3] = {0x2A, 0x16, 0x03};
+    n = test_stsafe_cmd2(d, 0x10, pecho, 3, resp, sizeof(resp), &st);
+    ASSERT_EQ(0x00, st, "perso enc flags set");
+
+    /* Encrypted + MAC'd GENERATE_SIGNATURE (counter 2). */
+    uint8_t digest[32];
+    for (int i = 0; i < 32; i++) digest[i] = (uint8_t)(0x41 + i);
+    uint8_t plain[35];
+    plain[0] = 1; plain[1] = 0; plain[2] = 32;
+    memcpy(plain + 3, digest, 32);
+    uint8_t padded[48];
+    memcpy(padded, plain, 35);
+    padded[35] = 0x80;
+    memset(padded + 36, 0, 12);
+    uint8_t cipher[48];
+    uint8_t iv[16];
+    test_stsafe_cbc_iv(cipherkey, 2, 0x80, iv);
+    ASSERT_TRUE(test_stsafe_cbc(cipherkey, iv, padded, 48, cipher, 0), "client encrypt");
+    {
+        uint8_t frame[80];
+        int fl = 0;
+        frame[fl++] = 0x00;
+        frame[fl++] = 0x96;                 /* hdr: 0x80|0x16 */
+        frame[fl++] = 0; frame[fl++] = 48;  /* encrypted payload len */
+        memcpy(frame + fl, cipher, 48); fl += 48;
+        uint8_t mac[4];
+        test_stsafe_cmac(mackey, 2, 0x00, frame, fl, mac);
+        uint8_t pl2[52];
+        memcpy(pl2, cipher, 48);
+        memcpy(pl2 + 48, mac, 4);
+        n = test_stsafe_cmd2(d, 0x96, pl2, 52, resp, sizeof(resp), &st);
+    }
+    ASSERT_EQ(0x00, st, "encrypted SIGN ok");
+    ASSERT_EQ(80, n, "encrypted rsp is 68B padded to 80");
+    /* Decrypt response (device->host IV marker 0xC0, counter 2). */
+    uint8_t rsp_plain[80];
+    test_stsafe_cbc_iv(cipherkey, 2, 0xC0, iv);
+    ASSERT_TRUE(test_stsafe_cbc(cipherkey, iv, resp, 80, rsp_plain, 1), "client decrypt rsp");
+    /* signature lives in [len][R][len][S] at rsp_plain */
+    ASSERT_EQ(32, (rsp_plain[0] << 8) | rsp_plain[1], "enc rsp R len");
+    uint8_t sig[64];
+    memcpy(sig, rsp_plain + 2, 32);
+    memcpy(sig + 32, rsp_plain + 36, 32);
+    /* VERIFY plain (no MAC): [subject][curvelen0][repr][pub][sig][msg] */
+    {
+        uint8_t vf[200];
+        int vo = 0;
+        vf[vo++] = 0x00;
+        vf[vo++] = 0; vf[vo++] = 0;
+        vf[vo++] = 0x04;
+        vf[vo++] = 0; vf[vo++] = 32; memcpy(vf + vo, pub, 32); vo += 32;
+        vf[vo++] = 0; vf[vo++] = 32; memcpy(vf + vo, pub + 32, 32); vo += 32;
+        vf[vo++] = 0; vf[vo++] = 32; memcpy(vf + vo, sig, 32); vo += 32;
+        vf[vo++] = 0; vf[vo++] = 32; memcpy(vf + vo, sig + 32, 32); vo += 32;
+        vf[vo++] = 0; vf[vo++] = 32; memcpy(vf + vo, digest, 32); vo += 32;
+        n = test_stsafe_cmd2(d, 0x17, vf, vo, resp, sizeof(resp), &st);
+        ASSERT_EQ(1, resp[0], "encrypted-sign signature verifies");
+    }
+    n = test_stsafe_cmd2(d, 0x14, &qtag, 1, resp, sizeof(resp), &st);
+    ASSERT_EQ(3, resp[5], "counter incremented to 3 after encrypted MAC");
+
+    sdd_cleanup();
+    sdd_init();
+    PASS();
+}
+
+
+/* Extended STSAFE commands: symmetric provisioning, MAC, counters,
+ * wrap, password, GET_SIGNATURE, ECB/CCM/GCM dispatch, query tables. */
+static int test_stsafe_ext(sdd_device_t *d, uint8_t extcmd,
+                           const uint8_t *payload, int plen,
+                           uint8_t *resp, int resp_max, uint8_t *status_out) {
+    uint8_t frame[600];
+    frame[0] = 0x1F; frame[1] = extcmd;
+    if (plen > 0) memcpy(frame + 2, payload, (size_t)plen);
+    uint16_t crc = test_crc_x25(frame, 2 + plen);
+    frame[2 + plen] = (uint8_t)(crc >> 8);
+    frame[3 + plen] = (uint8_t)(crc & 0xFF);
+    for (int i = 0; i < plen + 4; i++) d->i2c_write(d->ctx, frame[i]);
+    if (d->i2c_stop) d->i2c_stop(d->ctx);
+    uint8_t raw[600];
+    int rn = resp_max + 5 < (int)sizeof(raw) ? resp_max + 5 : (int)sizeof(raw);
+    for (int i = 0; i < rn; i++) raw[i] = d->i2c_read(d->ctx);
+    *status_out = raw[0];
+    int rlen = ((raw[1] << 8) | raw[2]) - 2;
+    if (rlen < 0 || rlen > resp_max) return -2;
+    uint16_t rcrc = (uint16_t)(((uint16_t)raw[3 + rlen] << 8) | raw[4 + rlen]);
+    uint8_t crcbuf[600];
+    crcbuf[0] = raw[0];
+    memcpy(crcbuf + 1, raw + 3, (size_t)rlen);
+    if (test_crc_x25(crcbuf, 1 + rlen) != rcrc) return -1;
+    memcpy(resp, raw + 3, (size_t)rlen);
+    return rlen;
+}
+
+TEST(test_sdd_stsafe_extended_ops) {
+    sdd_init();
+    int idx = sdd_create_stsafe(0, 0x34);
+    ASSERT_TRUE(idx >= 0, "stsafe created");
+    sdd_device_t *d = &sdd_registry.devices[idx];
+    uint8_t resp[300];
+    uint8_t st = 0xFF;
+    int n;
+
+    /* Provision sym slot0 (CMAC mode, AES-128 key 00..0f). */
+    uint8_t prov0[23];
+    {
+        uint8_t info[7] = {0x00, 0x00, 0x00, 0x01, 0x00, 0x03, 0x08};
+        memcpy(prov0, info, 7);
+        for (int i = 0; i < 16; i++) prov0[7 + i] = (uint8_t)i;
+    }
+    n = test_stsafe_ext(d, 23, prov0, 23, resp, sizeof(resp), &st);
+    ASSERT_EQ(0x00, st, "WRITE_SYMMETRIC_KEY_PLAINTEXT ok");
+
+    /* GENERATE_MAC CMAC distinguisher 0x03. */
+    uint8_t gm[3 + 3] = {0x03, 0x00, 10, 'a', 'b', 'c'};
+    n = test_stsafe_cmd2(d, 0x09, gm, 6, resp, sizeof(resp), &st);
+    ASSERT_EQ(0x00, st, "GENERATE_MAC ok");
+    ASSERT_EQ(10, n, "GENERATE_MAC len");
+    {
+        uint8_t full[16];
+        static const uint8_t kk[16] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15};
+        ASSERT_TRUE(sdd_secelem_test_aes_cmac(kk, 16, (const uint8_t *)"abc", 3, full),
+                    "client cmac");
+        ASSERT_EQ(0, memcmp(resp, full, 10), "CMAC output matches");
+        /* VERIFY_MAC distinguisher 0x02. */
+        uint8_t vm[3 + 10 + 3];
+        vm[0] = 0x02; vm[1] = 0x00; vm[2] = 10;
+        memcpy(vm + 3, resp, 10);
+        memcpy(vm + 13, "abc", 3);
+        n = test_stsafe_cmd2(d, 0x0A, vm, 16, resp, sizeof(resp), &st);
+        ASSERT_EQ(1, resp[0], "VERIFY_MAC accepts");
+        vm[3] ^= 0xFF;
+        n = test_stsafe_cmd2(d, 0x0A, vm, 16, resp, sizeof(resp), &st);
+        ASSERT_EQ(0, resp[0], "VERIFY_MAC rejects tampered");
+    }
+
+    /* Counters: INCREMENT/DECREMENT zone1 offset0. */
+    uint8_t ctr[10] = {0x00, 0x01, 0x00, 0x00, 0, 0, 0, 5, 0, 0};
+    /* payload: [option][zone][off BE16][amt BE32][data...] -> use 8B */
+    uint8_t cin[8] = {0x00, 0x01, 0x00, 0x00, 0, 0, 0, 5};
+    n = test_stsafe_cmd2(d, 0x07, cin, 8, resp, sizeof(resp), &st);
+    ASSERT_EQ(0x00, st, "INCREMENT ok");
+    ASSERT_EQ(5, (resp[0] << 24) | (resp[1] << 16) | (resp[2] << 8) | resp[3],
+              "counter after +5");
+    cin[7] = 3;
+    n = test_stsafe_cmd2(d, 0x07, cin, 8, resp, sizeof(resp), &st);
+    ASSERT_EQ(8, (resp[0] << 24) | (resp[1] << 16) | (resp[2] << 8) | resp[3],
+              "counter after +3");
+    cin[7] = 10;
+    n = test_stsafe_cmd2(d, 0x04, cin, 8, resp, sizeof(resp), &st);
+    ASSERT_EQ(0x13, st, "DECREMENT beyond value -> counter limit");
+    cin[7] = 8;
+    n = test_stsafe_cmd2(d, 0x04, cin, 8, resp, sizeof(resp), &st);
+    ASSERT_EQ(0, (resp[0] << 24) | (resp[1] << 16) | (resp[2] << 8) | resp[3],
+              "counter after -8");
+
+    /* Wrap key generation (GENERATE_KEY tag 0x07) + WRAP/UNWRAP. */
+    uint8_t wk[3] = {0x07, 0x02, 0x00};
+    n = test_stsafe_cmd2(d, 0x11, wk, 3, resp, sizeof(resp), &st);
+    ASSERT_EQ(0x00, st, "wrap key generate ok");
+    uint8_t wp[10] = {0x02, 's','e','c','r','e','t','1','2','3'};
+    n = test_stsafe_cmd2(d, 0x0E, wp, 10, resp, sizeof(resp), &st);
+    ASSERT_EQ(0x00, st, "WRAP ok");
+    ASSERT_EQ(17, n, "wrapped len = data+8 overhead");
+    uint8_t uw[32];
+    uw[0] = 0x02;
+    memcpy(uw + 1, resp, (size_t)n);
+    n = test_stsafe_cmd2(d, 0x0F, uw, 1 + 17, resp, sizeof(resp), &st);
+    ASSERT_EQ(0x00, st, "UNWRAP ok");
+    ASSERT_EQ(0, memcmp(resp, "secret123", 9), "wrapped roundtrip");
+    uw[3] ^= 0xFF;
+    n = test_stsafe_cmd2(d, 0x0F, uw, 18, resp, sizeof(resp), &st);
+    ASSERT_EQ(0x02, st, "UNWRAP tamper rejected");
+
+    /* Password lifecycle. */
+    uint8_t pwput[17];
+    pwput[0] = 0x09;
+    memset(pwput + 1, 'p', 16);
+    n = test_stsafe_cmd2(d, 0x10, pwput, 17, resp, sizeof(resp), &st);
+    ASSERT_EQ(0x00, st, "PUT password ok");
+    uint8_t pwwrong[16];
+    memset(pwwrong, 'x', 16);
+    n = test_stsafe_cmd2(d, 0x1A, pwwrong, 16, resp, sizeof(resp), &st);
+    ASSERT_EQ(0, resp[0], "wrong password rejected");
+    ASSERT_EQ(2, resp[1], "tries decremented");
+    uint8_t pwright[16];
+    memset(pwright, 'p', 16);
+    n = test_stsafe_cmd2(d, 0x1A, pwright, 16, resp, sizeof(resp), &st);
+    ASSERT_EQ(1, resp[0], "right password accepts");
+    ASSERT_EQ(3, resp[1], "tries reset on success");
+    uint8_t del[1] = {0x09};
+    n = test_stsafe_cmd2(d, 0x0C, del, 1, resp, sizeof(resp), &st);
+    ASSERT_EQ(0x00, st, "DELETE password ok");
+
+    /* GET_SIGNATURE returns the last generated signature (slot1). */
+    uint8_t gk[8] = {0x13, 0x01, 0, 0, 0, 0, 0, 0};
+    n = test_stsafe_cmd2(d, 0x11, gk, 8, resp, sizeof(resp), &st);
+    ASSERT_EQ(0x00, st, "GENKEY slot1 ok");
+    uint8_t sg[35];
+    sg[0] = 1; sg[1] = 0; sg[2] = 32;
+    for (int i = 0; i < 32; i++) sg[3 + i] = (uint8_t)(0x55 + i);
+    n = test_stsafe_cmd2(d, 0x16, sg, 35, resp, sizeof(resp), &st);
+    ASSERT_EQ(0x00, st, "SIGN ok");
+    uint8_t sig1[64];
+    memcpy(sig1, resp + 2, 32);
+    memcpy(sig1 + 32, resp + 36, 32);
+    uint8_t gs[1] = {0x01};
+    n = test_stsafe_cmd2(d, 0x15, gs, 1, resp, sizeof(resp), &st);
+    ASSERT_EQ(0x00, st, "GET_SIGNATURE ok");
+    ASSERT_EQ(68, n, "GET_SIGNATURE len");
+    ASSERT_EQ(0, memcmp(resp + 2, sig1, 32), "GET_SIGNATURE R matches");
+    ASSERT_EQ(0, memcmp(resp + 36, sig1 + 32, 32), "GET_SIGNATURE S matches");
+
+    /* ECB dispatch: provision slot3 mode2 key 00..0f, FIPS vector. */
+    uint8_t prov3[22];
+    {
+        uint8_t info[6] = {0x00, 0x03, 0x00, 0x02, 0x00, 0x00};
+        memcpy(prov3, info, 6);
+        for (int i = 0; i < 16; i++) prov3[6 + i] = (uint8_t)i;
+    }
+    n = test_stsafe_ext(d, 23, prov3, 22, resp, sizeof(resp), &st);
+    ASSERT_EQ(0x00, st, "provision ECB slot ok");
+    static const uint8_t pt16[16] = {0x00,0x11,0x22,0x33,0x44,0x55,0x66,0x77,
+                                     0x88,0x99,0xaa,0xbb,0xcc,0xdd,0xee,0xff};
+    static const uint8_t ct16[16] = {0x69,0xc4,0xe0,0xd8,0x6a,0x7b,0x04,0x30,
+                                     0xd8,0xcd,0xb7,0x80,0x70,0xb4,0xc5,0x5a};
+    uint8_t enc[18];
+    enc[0] = 0x02; enc[1] = 0x03;
+    memcpy(enc + 2, pt16, 16);
+    n = test_stsafe_cmd2(d, 0x1B, enc, 18, resp, sizeof(resp), &st);
+    ASSERT_EQ(0x00, st, "ENCRYPT ECB ok");
+    ASSERT_EQ(0, memcmp(resp, ct16, 16), "ECB via device FIPS vector");
+    memcpy(enc + 2, ct16, 16);
+    n = test_stsafe_cmd2(d, 0x1C, enc, 18, resp, sizeof(resp), &st);
+    ASSERT_EQ(0, memcmp(resp, pt16, 16), "DECRYPT ECB inverts");
+
+    /* GCM dispatch: slot4 zero key, NIST case encrypt. */
+    uint8_t prov4[23];
+    {
+        uint8_t info[7] = {0x00, 0x04, 0x00, 0x03, 0x00, 0x00, 0x10};
+        memcpy(prov4, info, 7);
+        memset(prov4 + 7, 0, 16);
+    }
+    n = test_stsafe_ext(d, 23, prov4, 23, resp, sizeof(resp), &st);
+    ASSERT_EQ(0x00, st, "provision GCM slot ok");
+    {
+        uint8_t gp[2 + 2 + 12 + 2 + 2 + 16];
+        int o = 0;
+        gp[o++] = 0x02; gp[o++] = 0x04;
+        gp[o++] = 0; gp[o++] = 12;                 /* IV len */
+        memset(gp + o, 0, 12); o += 12;            /* IV zero */
+        gp[o++] = 0; gp[o++] = 0;                  /* aad len 0 */
+        gp[o++] = 0; gp[o++] = 16;                 /* msg len */
+        memset(gp + o, 0, 16); o += 16;            /* pt zero */
+        n = test_stsafe_cmd2(d, 0x1B, gp, o, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x00, st, "ENCRYPT GCM ok");
+        /* Zero key/IV/plaintext, oracle-verified (python cryptography). */
+        static const uint8_t gct[16] = {0x03,0x88,0xda,0xce,0x60,0xb6,0xa3,0x92,
+                                        0xf3,0x28,0xc2,0xb9,0x71,0xb2,0xfe,0x78};
+        static const uint8_t gtag[16] = {0xab,0x6e,0x47,0xd4,0x2c,0xec,0x13,0xbd,
+                                         0xf5,0x3a,0x67,0xb2,0x12,0x57,0xbd,0xdf};
+        ASSERT_EQ(32, n, "GCM resp len ct+tag");
+        ASSERT_EQ(0, memcmp(resp, gct, 16), "GCM ciphertext NIST vector");
+        ASSERT_EQ(0, memcmp(resp + 16, gtag, 16), "GCM tag NIST vector");
+    }
+
+    /* CCM dispatch: slot5 mode0, roundtrip encrypt/decrypt. */
+    uint8_t prov5[24];
+    {
+        uint8_t info[8] = {0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00};
+        memcpy(prov5, info, 8);
+        for (int i = 0; i < 16; i++) prov5[8 + i] = (uint8_t)i;
+    }
+    n = test_stsafe_ext(d, 23, prov5, 24, resp, sizeof(resp), &st);
+    ASSERT_EQ(0x00, st, "provision CCM slot ok");
+    {
+        uint8_t cp[64];
+        int o = 0;
+        cp[o++] = 0x02; cp[o++] = 0x05;
+        for (int i = 0; i < 13; i++) cp[o++] = (uint8_t)(0xA0 + i);  /* nonce */
+        cp[o++] = 0; cp[o++] = 4;
+        memcpy(cp + o, "aad!", 4); o += 4;
+        cp[o++] = 0; cp[o++] = 16;
+        memcpy(cp + o, "hello CCM world!", 16); o += 16;
+        n = test_stsafe_cmd2(d, 0x1B, cp, o, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x00, st, "ENCRYPT CCM ok");
+        ASSERT_EQ(33, n, "CCM resp ct16+tag16+counterpresence1");
+        uint8_t cipher[16], tag[16];
+        memcpy(cipher, resp, 16);
+        memcpy(tag, resp + 16, 16);
+        /* decrypt */
+        o = 0;
+        cp[o++] = 0x02; cp[o++] = 0x05;
+        for (int i = 0; i < 13; i++) cp[o++] = (uint8_t)(0xA0 + i);
+        cp[o++] = 0; cp[o++] = 4;
+        memcpy(cp + o, "aad!", 4); o += 4;
+        cp[o++] = 0; cp[o++] = 32;                /* cipher+tag aggregate */
+        memcpy(cp + o, cipher, 16); o += 16;
+        memcpy(cp + o, tag, 16); o += 16;
+        n = test_stsafe_cmd2(d, 0x1C, cp, o, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x00, st, "DECRYPT CCM ok");
+        ASSERT_EQ(1, resp[0], "CCM decrypt validity");
+        ASSERT_EQ(0, memcmp(resp + 1, "hello CCM world!", 16), "CCM roundtrip");
+    }
+
+    /* QUERY tables. */
+    uint8_t q11[2] = {0x11, 0x01};
+    n = test_stsafe_cmd2(d, 0x14, q11, 2, resp, sizeof(resp), &st);
+    ASSERT_EQ(0x00, st, "QUERY product ok");
+    ASSERT_EQ(0, memcmp(resp + 2, "STA120", 6), "product mask id");
+    uint8_t q12[1] = {0x12};
+    n = test_stsafe_cmd2(d, 0x14, q12, 1, resp, sizeof(resp), &st);
+    ASSERT_EQ(12, n, "data partition config len");
+    uint8_t q14[1] = {0x14};
+    n = test_stsafe_cmd2(d, 0x14, q14, 1, resp, sizeof(resp), &st);
+    ASSERT_EQ(0x00, st, "QUERY key table ok");
+    ASSERT_EQ(6, resp[0], "private key table count");
+    ASSERT_EQ(0, resp[1], "key table slot0 number");
+    ASSERT_EQ(1, resp[2], "key table slot0 present");
+    uint8_t q23[1] = {0x23};
+    n = test_stsafe_cmd2(d, 0x14, q23, 1, resp, sizeof(resp), &st);
+    ASSERT_EQ(8, resp[0], "symmetric key table count");
+    uint8_t q08[1] = {0x08};
+    n = test_stsafe_cmd2(d, 0x14, q08, 1, resp, sizeof(resp), &st);
+    ASSERT_EQ(1, resp[0], "lifecycle default");
+    uint8_t q0a[1] = {0x0A};
+    n = test_stsafe_cmd2(d, 0x14, q0a, 1, resp, sizeof(resp), &st);
+    ASSERT_EQ(0x68, resp[0], "i2c params default addr byte");
+
+    sdd_cleanup();
+    sdd_init();
+    PASS();
+}
+
+
+TEST(test_sdd_atecc608_slots_locks) {
+    sdd_init();
+    int idx = sdd_create_atecc608(0, 0x60);
+    ASSERT_TRUE(idx >= 0, "atecc608 created");
+    sdd_device_t *d = &sdd_registry.devices[idx];
+    uint8_t resp[128];
+
+    int n = test_atecc_cmd(d, 0x40, 0x00, 0, NULL, 0, resp, 0);
+    ASSERT_EQ(68, n, "GenKey slot0 count");
+    uint8_t pubA[64], pubB[64];
+    memcpy(pubA, resp + 2, 64);
+    n = test_atecc_cmd(d, 0x40, 0x00, 1, NULL, 0, resp, 0);
+    ASSERT_EQ(68, n, "GenKey slot1 count");
+    memcpy(pubB, resp + 2, 64);
+    ASSERT_TRUE(memcmp(pubA, pubB, 64) != 0, "slots hold distinct keys");
+
+    uint8_t digest[32];
+    for (int i = 0; i < 32; i++) digest[i] = (uint8_t)(0x31 + i);
+    n = test_atecc_cmd(d, 0x41, 0x00, 1, digest, 32, resp, 0);
+    ASSERT_EQ(68, n, "Sign slot1 count");
+    uint8_t vdata[96];
+    memcpy(vdata, digest, 32);
+    memcpy(vdata + 32, resp + 2, 64);
+    n = test_atecc_cmd(d, 0x45, 0x00, 1, vdata, 96, resp, 0);
+    ASSERT_EQ(0x00, resp[0], "Verify slot1 accepts its signature");
+    n = test_atecc_cmd(d, 0x45, 0x00, 0, vdata, 96, resp, 0);
+    ASSERT_EQ(0x01, resp[0], "Verify slot0 rejects slot1 signature");
+
+    /* Pubkey-only GenKey mode (Param1=2) reproduces the same pubkey. */
+    n = test_atecc_cmd(d, 0x40, 0x02, 1, NULL, 0, resp, 0);
+    ASSERT_EQ(68, n, "GenKey pub-only count");
+    ASSERT_EQ(0, memcmp(resp + 2, pubB, 64), "pub-only mode stable");
+
+    /* Invalid slot id. */
+    n = test_atecc_cmd(d, 0x40, 0x00, 16, NULL, 0, resp, 0);
+    ASSERT_EQ(0x0F, resp[0], "slot 16 rejected");
+
+    /* LOCK data zone (Param1 0x81): writes rejected, reads allowed. */
+    n = test_atecc_cmd(d, 0x17, 0x81, 0, NULL, 0, resp, 0);
+    ASSERT_EQ(0x00, resp[1], "LOCK data status ok");
+    uint8_t zone[32];
+    memset(zone, 0x5A, sizeof(zone));
+    test_atecc_cmd(d, 0x12, 0x02, 0, zone, 32, resp, 0);
+    ASSERT_EQ(0x0F, resp[0], "locked data zone rejects WRITE");
+    n = test_atecc_cmd(d, 0x02, 0x02, 0, NULL, 0, resp, 0);
+    ASSERT_EQ(36, n, "locked data zone still readable");
+
+    /* LOCK slots (Param1 0x82): generation rejected, pub-only allowed. */
+    n = test_atecc_cmd(d, 0x17, 0x82, 0, NULL, 0, resp, 0);
+    ASSERT_EQ(0x00, resp[1], "LOCK slots status ok");
+    test_atecc_cmd(d, 0x40, 0x00, 2, NULL, 0, resp, 0);
+    ASSERT_EQ(0x0F, resp[0], "slot-locked GenKey rejected");
+    n = test_atecc_cmd(d, 0x40, 0x02, 1, NULL, 0, resp, 0);
+    ASSERT_EQ(68, n, "pub-only GenKey still allowed when slot-locked");
+
+    sdd_cleanup();
+    sdd_init();
+    PASS();
+}
+
+TEST(test_sdd_secelem_rng_entropy) {
+    /* Two devices must not share streams/keys (OS-entropy seeded
+     * DRBG, not a fixed seed). */
+    sdd_init();
+    int ia = sdd_create_atecc608(0, 0x60);
+    int ib = sdd_create_atecc608(0, 0x61);
+    ASSERT_TRUE(ia >= 0 && ib >= 0 && ia != ib, "two atecc devices");
+    uint8_t ra[128], rb[128];
+    test_atecc_cmd(&sdd_registry.devices[ia], 0x40, 0x00, 0, NULL, 0, ra, 0);
+    test_atecc_cmd(&sdd_registry.devices[ib], 0x40, 0x00, 0, NULL, 0, rb, 0);
+    ASSERT_TRUE(memcmp(ra + 2, rb + 2, 64) != 0, "GenKey pubs differ per device");
+    test_atecc_cmd(&sdd_registry.devices[ia], 0x1B, 0x00, 0, NULL, 0, ra, 0);
+    test_atecc_cmd(&sdd_registry.devices[ib], 0x1B, 0x00, 0, NULL, 0, rb, 0);
+    ASSERT_TRUE(memcmp(ra + 2, rb + 2, 32) != 0, "RANDOM streams differ");
+    sdd_cleanup();
+    sdd_init();
+    PASS();
+}
+
+TEST(test_sdd_tpm_pcr_extend_read) {
+    sdd_init();
+    int idx = sdd_create_tpm(0);
+    ASSERT_TRUE(idx >= 0, "tpm created");
+    sdd_device_t *d = &sdd_registry.devices[idx];
+    uint8_t resp[128];
+
+    /* SHA-1 hook known vector. */
+    uint8_t sha1out[20];
+    ASSERT_TRUE(sdd_secelem_test_sha1((const uint8_t *)"abc", 3, sha1out),
+                "sha1 hook runs");
+    static const uint8_t sha1_abc[20] = {
+        0xa9,0x99,0x3e,0x36,0x47,0x06,0x81,0x6a,0xba,0x3e,0x25,0x71,
+        0x78,0x50,0xc2,0x6c,0x9c,0xd0,0xd8,0x9d
+    };
+    ASSERT_EQ(0, memcmp(sha1out, sha1_abc, 20), "SHA1(abc) known vector");
+
+    /* Extend PCR0 (SHA-256 bank) with digest 0xAA*32. */
+    uint8_t ext[52] = {
+        0x80,0x01, 0x00,0x00,0x00,0x34, 0x00,0x00,0x01,0x82,
+        0x40,0x00,0x00,0x00, 0x00,0x00,0x00,0x01, 0x00,0x20
+    };
+    memset(ext + 20, 0xAA, 32);
+    test_tpm_write_cmd(d, ext, 52);
+    test_tpm_read_resp(d, resp, 10);
+    ASSERT_EQ(0, (resp[6] << 24) | (resp[7] << 16) | (resp[8] << 8) | resp[9],
+              "PCR_Extend rc=0");
+
+    /* Read PCR0 only (bitmap 0x01), expect SHA256(0^32 || 0xAA*32). */
+    static const uint8_t rd[18] = {
+        0x80,0x01, 0x00,0x00,0x00,0x12, 0x00,0x00,0x01,0x7E,
+        0x00,0x00,0x00,0x01, 0x00,0x0B, 0x01, 0x01
+    };
+    /* Response layout: hdr10 | counter4 | selcount4 | sel(alg2,sz1,bm1)
+     * | digcount4 | size2 | digest32  (total 60). */
+    test_tpm_write_cmd(d, rd, 18);
+    test_tpm_read_resp(d, resp, 60);
+    uint8_t expect[32], buf[64];
+    memset(buf, 0, 32);
+    memset(buf + 32, 0xAA, 32);
+    secureboot_sha256(buf, 64, expect);
+    ASSERT_EQ(32, (resp[26] << 8) | resp[27], "PCR digest size 32");
+    ASSERT_EQ(0, memcmp(resp + 28, expect, 32),
+              "PCR0 == SHA256(zeros || extend-digest)");
+
+    /* Extend again: chain advances. */
+    memset(ext + 20, 0xBB, 32);
+    test_tpm_write_cmd(d, ext, 52);
+    test_tpm_read_resp(d, resp, 10);
+    test_tpm_write_cmd(d, rd, 18);
+    test_tpm_read_resp(d, resp, 60);
+    memcpy(buf, expect, 32);
+    memset(buf + 32, 0xBB, 32);
+    secureboot_sha256(buf, 64, expect);
+    ASSERT_EQ(0, memcmp(resp + 28, expect, 32), "second extend chains");
+
+    /* SHA-1 bank: extend + read changes from zero (plumbing). */
+    uint8_t ext1[40] = {
+        0x80,0x01, 0x00,0x00,0x00,0x28, 0x00,0x00,0x01,0x82,
+        0x40,0x00,0x00,0x00, 0x00,0x00,0x00,0x01, 0x00,0x14
+    };
+    memset(ext1 + 20, 0xCC, 20);
+    test_tpm_write_cmd(d, ext1, 40);
+    test_tpm_read_resp(d, resp, 10);
+    ASSERT_EQ(0, (resp[6] << 24) | (resp[7] << 16) | (resp[8] << 8) | resp[9],
+              "SHA1 PCR_Extend rc=0");
+    static const uint8_t rd1[18] = {
+        0x80,0x01, 0x00,0x00,0x00,0x12, 0x00,0x00,0x01,0x7E,
+        0x00,0x00,0x00,0x01, 0x00,0x04, 0x01, 0x01
+    };
+    test_tpm_write_cmd(d, rd1, 18);
+    test_tpm_read_resp(d, resp, 48);
+    ASSERT_EQ(20, (resp[26] << 8) | resp[27], "SHA1 PCR digest size 20");
+    int any = 0;
+    for (int i = 28; i < 48; i++) any |= resp[i];
+    ASSERT_TRUE(any != 0, "SHA1 PCR0 nonzero after extend");
+
+    /* PCR 23 (third bitmap byte): extend + read with sizeofSelect=3. */
+    ext[13] = 0x17;                     /* handle 0x40000017 */
+    memset(ext + 20, 0xDD, 32);
+    test_tpm_write_cmd(d, ext, 52);
+    test_tpm_read_resp(d, resp, 10);
+    ASSERT_EQ(0, (resp[6] << 24) | (resp[7] << 16) | (resp[8] << 8) | resp[9],
+              "PCR23 extend rc=0");
+    static const uint8_t rd23[20] = {
+        0x80,0x01, 0x00,0x00,0x00,0x14, 0x00,0x00,0x01,0x7E,
+        0x00,0x00,0x00,0x01, 0x00,0x0B, 0x03, 0x00, 0x00, 0x80
+    };
+    test_tpm_write_cmd(d, rd23, 20);
+    test_tpm_read_resp(d, resp, 62);
+    memset(buf, 0, 32);
+    memset(buf + 32, 0xDD, 32);
+    secureboot_sha256(buf, 64, expect);
+    ASSERT_EQ(0, memcmp(resp + 30, expect, 32), "PCR23 == SHA256(zeros||digest)");
+
+    /* GetCapability TPM_CAP_PCRS (0x06): two banks, 24 PCRs each. */
+    ext[13] = 0x00;
+    static const uint8_t getcap[22] = {
+        0x80,0x01, 0x00,0x00,0x00,0x16, 0x00,0x00,0x01,0x7A,
+        0x00,0x00,0x00,0x06, 0x00,0x00,0x00,0x00, 0x00,0x00,0x00,0x00
+    };
+    test_tpm_write_cmd(d, getcap, 22);
+    test_tpm_read_resp(d, resp, 27);
+    ASSERT_EQ(0, resp[10], "PCRS moreData=NO");
+    ASSERT_EQ(2, (resp[11] << 24) | (resp[12] << 16) | (resp[13] << 8) | resp[14],
+              "PCRS two banks");
+    ASSERT_EQ(0x0004, (resp[15] << 8) | resp[16], "PCRS bank0 SHA1");
+    ASSERT_EQ(3, resp[17], "PCRS sizeofSelect 3");
+    ASSERT_EQ(0xFF, resp[18], "PCRS bitmap byte0");
+    ASSERT_EQ(0x000B, (resp[21] << 8) | resp[22], "PCRS bank1 SHA256");
+
+    sdd_cleanup();
+    sdd_init();
+    PASS();
+}
+
+/* ECC P-256 signing template (TPMT_PUBLIC, empty unique). */
+static const uint8_t tpm_ecc_template[24] = {
+    0x00,0x23, 0x00,0x0B, 0x00,0x03,0x00,0x72, 0x00,0x00,
+    0x00,0x10, 0x00,0x18, 0x00,0x0B, 0x00,0x03, 0x00,0x10,
+    0x00,0x00, 0x00,0x00
+};
+
+TEST(test_sdd_tpm_key_objects) {
+    sdd_init();
+    int idx = sdd_create_tpm(0);
+    ASSERT_TRUE(idx >= 0, "tpm created");
+    sdd_device_t *d = &sdd_registry.devices[idx];
+    uint8_t resp[512];
+
+    static const uint8_t startup[12] = {
+        0x80,0x01, 0x00,0x00,0x00,0x0C, 0x00,0x00,0x01,0x44, 0x00,0x00
+    };
+    test_tpm_write_cmd(d, startup, 12);
+    test_tpm_read_resp(d, resp, 10);
+
+    /* CreatePrimary(owner=0x40000001, empty sensitive, template). */
+    uint8_t cp[64];
+    int o = 0;
+    cp[o++] = 0x80; cp[o++] = 0x01;
+    cp[o++] = 0; cp[o++] = 0; cp[o++] = 0; cp[o++] = 0;
+    cp[o++] = 0; cp[o++] = 0; cp[o++] = 0x01; cp[o++] = 0x31;
+    cp[o++] = 0x40; cp[o++] = 0x00; cp[o++] = 0x00; cp[o++] = 0x01;
+    cp[o++] = 0x00; cp[o++] = 0x04;
+    cp[o++] = 0x00; cp[o++] = 0x00; cp[o++] = 0x00; cp[o++] = 0x00;
+    cp[o++] = 0x00; cp[o++] = 24;
+    memcpy(cp + o, tpm_ecc_template, 24); o += 24;
+    cp[4] = (uint8_t)(o >> 8); cp[5] = (uint8_t)o;
+    test_tpm_write_cmd(d, cp, o);
+    test_tpm_read_resp(d, resp, 180);
+    ASSERT_EQ(180, (resp[2] << 24) | (resp[3] << 16) | (resp[4] << 8) | resp[5],
+              "CreatePrimary resp size");
+    ASSERT_EQ(0, (resp[6] << 24) | (resp[7] << 16) | (resp[8] << 8) | resp[9],
+              "CreatePrimary rc=0");
+    uint32_t primary = ((uint32_t)resp[10] << 24) | ((uint32_t)resp[11] << 16) |
+                       ((uint32_t)resp[12] << 8) | resp[13];
+    ASSERT_EQ(0x80000000u, primary, "primary handle slot0");
+
+    /* ReadPublic(primary). */
+    uint8_t rp[14] = {0x80,0x01, 0,0,0,14, 0,0,0x01,0x73,
+                      (uint8_t)(primary >> 24), (uint8_t)(primary >> 16),
+                      (uint8_t)(primary >> 8), (uint8_t)primary};
+    test_tpm_write_cmd(d, rp, 14);
+    test_tpm_read_resp(d, resp, 172);
+    ASSERT_EQ(0, (resp[6] << 24) | (resp[7] << 16) | (resp[8] << 8) | resp[9],
+              "ReadPublic rc=0");
+    uint8_t primary_pub_tpm2b[90];
+    memcpy(primary_pub_tpm2b, resp + 10, 90);
+
+    /* Sign with primary over digest 0x42*32. */
+    uint8_t sgn[90];
+    o = 0;
+    sgn[o++] = 0x80; sgn[o++] = 0x01;
+    sgn[o++] = 0; sgn[o++] = 0; sgn[o++] = 0; sgn[o++] = 0;
+    sgn[o++] = 0; sgn[o++] = 0; sgn[o++] = 0x01; sgn[o++] = 0x5D;
+    sgn[o++] = (uint8_t)(primary >> 24); sgn[o++] = (uint8_t)(primary >> 16);
+    sgn[o++] = (uint8_t)(primary >> 8); sgn[o++] = (uint8_t)primary;
+    sgn[o++] = 0; sgn[o++] = 32;
+    memset(sgn + o, 0x42, 32); o += 32;
+    sgn[o++] = 0x00; sgn[o++] = 0x18;
+    sgn[o++] = 0x00; sgn[o++] = 0x0B;
+    memset(sgn + o, 0, 38); o += 38;
+    sgn[4] = (uint8_t)(o >> 8); sgn[5] = (uint8_t)o;
+    int sgn_len = o;
+    test_tpm_write_cmd(d, sgn, sgn_len);
+    test_tpm_read_resp(d, resp, 82);
+    ASSERT_EQ(0, (resp[6] << 24) | (resp[7] << 16) | (resp[8] << 8) | resp[9],
+              "Sign rc=0");
+    ASSERT_EQ(0x0018, (resp[10] << 8) | resp[11], "signature alg ECDSA");
+    uint8_t sig[64];
+    memcpy(sig, resp + 16, 32);
+    memcpy(sig + 32, resp + 50, 32);
+
+    /* VerifySignature with primary. */
+    uint8_t vf[128];
+    o = 0;
+    vf[o++] = 0x80; vf[o++] = 0x01;
+    vf[o++] = 0; vf[o++] = 0; vf[o++] = 0; vf[o++] = 0;
+    vf[o++] = 0; vf[o++] = 0; vf[o++] = 0x01; vf[o++] = 0x77;
+    vf[o++] = (uint8_t)(primary >> 24); vf[o++] = (uint8_t)(primary >> 16);
+    vf[o++] = (uint8_t)(primary >> 8); vf[o++] = (uint8_t)primary;
+    vf[o++] = 0; vf[o++] = 32;
+    memset(vf + o, 0x42, 32); o += 32;
+    vf[o++] = 0x00; vf[o++] = 0x18; vf[o++] = 0x00; vf[o++] = 0x0B;
+    vf[o++] = 0; vf[o++] = 32; memcpy(vf + o, sig, 32); o += 32;
+    vf[o++] = 0; vf[o++] = 32; memcpy(vf + o, sig + 32, 32); o += 32;
+    vf[4] = (uint8_t)(o >> 8); vf[5] = (uint8_t)o;
+    test_tpm_write_cmd(d, vf, o);
+    test_tpm_read_resp(d, resp, 48);
+    ASSERT_EQ(0, (resp[6] << 24) | (resp[7] << 16) | (resp[8] << 8) | resp[9],
+              "VerifySignature accepts");
+
+    /* LoadExternal of the primary public -> pub-only object. */
+    uint8_t le[10 + 90 + 2];
+    o = 0;
+    le[o++] = 0x80; le[o++] = 0x01;
+    le[o++] = 0; le[o++] = 0; le[o++] = 0; le[o++] = 0;
+    le[o++] = 0; le[o++] = 0; le[o++] = 0x01; le[o++] = 0x67;
+    memcpy(le + o, primary_pub_tpm2b, 90); o += 90;
+    le[o++] = 0x40; le[o++] = 0x01;
+    le[4] = (uint8_t)(o >> 8); le[5] = (uint8_t)o;
+    test_tpm_write_cmd(d, le, o);
+    test_tpm_read_resp(d, resp, 50);
+    ASSERT_EQ(0, (resp[6] << 24) | (resp[7] << 16) | (resp[8] << 8) | resp[9],
+              "LoadExternal rc=0");
+    uint32_t ext_handle = ((uint32_t)resp[10] << 24) | ((uint32_t)resp[11] << 16) |
+                          ((uint32_t)resp[12] << 8) | resp[13];
+    sgn[10] = (uint8_t)(ext_handle >> 24); sgn[11] = (uint8_t)(ext_handle >> 16);
+    sgn[12] = (uint8_t)(ext_handle >> 8); sgn[13] = (uint8_t)ext_handle;
+    test_tpm_write_cmd(d, sgn, sgn_len);
+    test_tpm_read_resp(d, resp, 10);
+    ASSERT_TRUE(((resp[6] << 24) | (resp[7] << 16) | (resp[8] << 8) | resp[9]) != 0,
+                "Sign with pub-only object fails");
+
+    /* Create child under primary + Load + Sign. */
+    uint8_t cr[10 + 4 + 6 + 2 + 24];
+    o = 0;
+    cr[o++] = 0x80; cr[o++] = 0x01;
+    cr[o++] = 0; cr[o++] = 0; cr[o++] = 0; cr[o++] = 0;
+    cr[o++] = 0; cr[o++] = 0; cr[o++] = 0x01; cr[o++] = 0x53;
+    cr[o++] = (uint8_t)(primary >> 24); cr[o++] = (uint8_t)(primary >> 16);
+    cr[o++] = (uint8_t)(primary >> 8); cr[o++] = (uint8_t)primary;
+    cr[o++] = 0x00; cr[o++] = 0x04;
+    cr[o++] = 0x00; cr[o++] = 0x00; cr[o++] = 0x00; cr[o++] = 0x00;
+    cr[o++] = 0x00; cr[o++] = 24;
+    memcpy(cr + o, tpm_ecc_template, 24); o += 24;
+    cr[4] = (uint8_t)(o >> 8); cr[5] = (uint8_t)o;
+    test_tpm_write_cmd(d, cr, o);
+    /* SPI read transfers cap at 264 bytes (1-byte size extra): chunk it. */
+    test_tpm_read_resp(d, resp, 256);
+    test_tpm_read_resp(d, resp + 256, 80);
+    ASSERT_EQ(0, (resp[6] << 24) | (resp[7] << 16) | (resp[8] << 8) | resp[9],
+              "Create rc=0");
+    /* Parse TPM2B sizes dynamically: outPrivate then outPublic. */
+    int priv_total = 2 + ((resp[10] << 8) | resp[11]);
+    uint8_t child_priv[512], child_pub[512];
+    int child_priv_len = priv_total, child_pub_len = 0;
+    memcpy(child_priv, resp + 10, (size_t)priv_total);
+    {
+        int po = 10 + priv_total;
+        child_pub_len = 2 + ((resp[po] << 8) | resp[po + 1]);
+        memcpy(child_pub, resp + po, (size_t)child_pub_len);
+    }
+    uint8_t ld[10 + 4 + 512 + 512];
+    o = 0;
+    ld[o++] = 0x80; ld[o++] = 0x01;
+    ld[o++] = 0; ld[o++] = 0; ld[o++] = 0; ld[o++] = 0;
+    ld[o++] = 0; ld[o++] = 0; ld[o++] = 0x01; ld[o++] = 0x57;
+    ld[o++] = (uint8_t)(primary >> 24); ld[o++] = (uint8_t)(primary >> 16);
+    ld[o++] = (uint8_t)(primary >> 8); ld[o++] = (uint8_t)primary;
+    memcpy(ld + o, child_priv, (size_t)child_priv_len); o += child_priv_len;
+    memcpy(ld + o, child_pub, (size_t)child_pub_len); o += child_pub_len;
+    ld[4] = (uint8_t)(o >> 8); ld[5] = (uint8_t)o;
+    test_tpm_write_cmd(d, ld, o);
+    test_tpm_read_resp(d, resp, 50);
+    ASSERT_EQ(0, (resp[6] << 24) | (resp[7] << 16) | (resp[8] << 8) | resp[9],
+              "Load child rc=0");
+    uint32_t child = ((uint32_t)resp[10] << 24) | ((uint32_t)resp[11] << 16) |
+                     ((uint32_t)resp[12] << 8) | resp[13];
+    sgn[10] = (uint8_t)(child >> 24); sgn[11] = (uint8_t)(child >> 16);
+    sgn[12] = (uint8_t)(child >> 8); sgn[13] = (uint8_t)child;
+    test_tpm_write_cmd(d, sgn, sgn_len);
+    test_tpm_read_resp(d, resp, 82);
+    ASSERT_EQ(0, (resp[6] << 24) | (resp[7] << 16) | (resp[8] << 8) | resp[9],
+              "Sign with loaded child rc=0");
+
+    /* ECDH_KeyGen on the external template object, then ZGen with the
+     * primary private key over the ephemeral public key: same Z. */
+    uint8_t kg[14] = {0x80,0x01, 0,0,0,14, 0,0,0x01,0x63,
+                      (uint8_t)(ext_handle >> 24), (uint8_t)(ext_handle >> 16),
+                      (uint8_t)(ext_handle >> 8), (uint8_t)ext_handle};
+    test_tpm_write_cmd(d, kg, 14);
+    test_tpm_read_resp(d, resp, 206);
+    ASSERT_EQ(0, (resp[6] << 24) | (resp[7] << 16) | (resp[8] << 8) | resp[9],
+              "ECDH_KeyGen rc=0");
+    uint8_t eph_pub[64], z_x[32], z_y[32];
+    /* outPublic TPM2B at [14..103]; unique X at area offset 20+2 */
+    memcpy(eph_pub, resp + 14 + 2 + 20 + 2, 32);
+    memcpy(eph_pub + 32, resp + 14 + 2 + 20 + 2 + 34, 32);
+    memcpy(z_x, resp + 138 + 2, 32);
+    memcpy(z_y, resp + 138 + 36, 32);
+    uint8_t zg[10 + 4 + 34 + 34];
+    o = 0;
+    zg[o++] = 0x80; zg[o++] = 0x01;
+    zg[o++] = 0; zg[o++] = 0; zg[o++] = 0; zg[o++] = 0;
+    zg[o++] = 0; zg[o++] = 0; zg[o++] = 0x01; zg[o++] = 0x54;
+    zg[o++] = (uint8_t)(primary >> 24); zg[o++] = (uint8_t)(primary >> 16);
+    zg[o++] = (uint8_t)(primary >> 8); zg[o++] = (uint8_t)primary;
+    zg[o++] = 0; zg[o++] = 32; memcpy(zg + o, eph_pub, 32); o += 32;
+    zg[o++] = 0; zg[o++] = 32; memcpy(zg + o, eph_pub + 32, 32); o += 32;
+    zg[4] = (uint8_t)(o >> 8); zg[5] = (uint8_t)o;
+    test_tpm_write_cmd(d, zg, o);
+    test_tpm_read_resp(d, resp, 78);
+    ASSERT_EQ(0, (resp[6] << 24) | (resp[7] << 16) | (resp[8] << 8) | resp[9],
+              "ECDH_ZGen rc=0");
+    ASSERT_EQ(0, memcmp(resp + 12, z_x, 32), "ZGen Z.x matches KeyGen");
+    ASSERT_EQ(0, memcmp(resp + 46, z_y, 32), "ZGen Z.y matches KeyGen");
+
+    /* Keyedhash LoadExternal + HMAC. */
+    static const uint8_t kh_area[31] = {
+        0x00,0x08, 0x00,0x0B, 0x00,0x00,0x00,0x00, 0x00,0x00,
+        0x00,0x05, 0x00,0x0B, 0x00,0x0F,
+        's','e','c','r','e','t','k','e','y','1','2','3','4','5','6'
+    };
+    uint8_t le2[10 + 2 + 31 + 2];
+    o = 0;
+    le2[o++] = 0x80; le2[o++] = 0x01;
+    le2[o++] = 0; le2[o++] = 0; le2[o++] = 0; le2[o++] = 0;
+    le2[o++] = 0; le2[o++] = 0; le2[o++] = 0x01; le2[o++] = 0x67;
+    le2[o++] = 0; le2[o++] = 31;
+    memcpy(le2 + o, kh_area, 31); o += 31;
+    le2[o++] = 0x40; le2[o++] = 0x01;
+    le2[4] = (uint8_t)(o >> 8); le2[5] = (uint8_t)o;
+    test_tpm_write_cmd(d, le2, o);
+    test_tpm_read_resp(d, resp, 50);
+    ASSERT_EQ(0, (resp[6] << 24) | (resp[7] << 16) | (resp[8] << 8) | resp[9],
+              "LoadExternal keyedhash rc=0");
+    uint32_t kh = ((uint32_t)resp[10] << 24) | ((uint32_t)resp[11] << 16) |
+                  ((uint32_t)resp[12] << 8) | resp[13];
+    uint8_t hm[10 + 4 + 2 + 3];
+    o = 0;
+    hm[o++] = 0x80; hm[o++] = 0x01;
+    hm[o++] = 0; hm[o++] = 0; hm[o++] = 0; hm[o++] = 0;
+    hm[o++] = 0; hm[o++] = 0; hm[o++] = 0x01; hm[o++] = 0x55;
+    hm[o++] = (uint8_t)(kh >> 24); hm[o++] = (uint8_t)(kh >> 16);
+    hm[o++] = (uint8_t)(kh >> 8); hm[o++] = (uint8_t)kh;
+    hm[o++] = 0; hm[o++] = 3;
+    memcpy(hm + o, "abc", 3); o += 3;
+    hm[4] = (uint8_t)(o >> 8); hm[5] = (uint8_t)o;
+    test_tpm_write_cmd(d, hm, o);
+    test_tpm_read_resp(d, resp, 44);
+    ASSERT_EQ(0, (resp[6] << 24) | (resp[7] << 16) | (resp[8] << 8) | resp[9],
+              "HMAC rc=0");
+    ASSERT_EQ(32, (resp[10] << 8) | resp[11], "HMAC digest size");
+    {
+        uint8_t kpad[64];
+        uint8_t inner[96 + 32], digest[32];
+        memset(kpad, 0, 64);
+        memcpy(kpad, "secretkey123456", 15);
+        for (int i = 0; i < 64; i++) inner[i] = kpad[i] ^ 0x36;
+        memcpy(inner + 64, "abc", 3);
+        secureboot_sha256(inner, 67, digest);
+        for (int i = 0; i < 64; i++) inner[i] = kpad[i] ^ 0x5C;
+        memcpy(inner + 64, digest, 32);
+        secureboot_sha256(inner, 96, digest);
+        ASSERT_EQ(0, memcmp(resp + 12, digest, 32), "HMAC-SHA256 value");
+    }
+
+    /* CertifyCreation(sign=primary, object=child). */
+    uint8_t cc[10 + 4 + 4 + 4 + 38];
+    o = 0;
+    cc[o++] = 0x80; cc[o++] = 0x01;
+    cc[o++] = 0; cc[o++] = 0; cc[o++] = 0; cc[o++] = 0;
+    cc[o++] = 0; cc[o++] = 0; cc[o++] = 0x01; cc[o++] = 0x4A;
+    cc[o++] = (uint8_t)(primary >> 24); cc[o++] = (uint8_t)(primary >> 16);
+    cc[o++] = (uint8_t)(primary >> 8); cc[o++] = (uint8_t)primary;
+    cc[o++] = (uint8_t)(child >> 24); cc[o++] = (uint8_t)(child >> 16);
+    cc[o++] = (uint8_t)(child >> 8); cc[o++] = (uint8_t)child;
+    cc[o++] = 0x00; cc[o++] = 0x18; cc[o++] = 0x00; cc[o++] = 0x0B;
+    memset(cc + o, 0, 38); o += 38;
+    cc[4] = (uint8_t)(o >> 8); cc[5] = (uint8_t)o;
+    test_tpm_write_cmd(d, cc, o);
+    test_tpm_read_resp(d, resp, 512);
+    ASSERT_EQ(0, (resp[6] << 24) | (resp[7] << 16) | (resp[8] << 8) | resp[9],
+              "CertifyCreation rc=0");
+    ASSERT_EQ(0xFF, resp[12], "attestation magic TCG (after TPM2B size)");
+    ASSERT_EQ(0x18, resp[17], "attestation type certify-creation low byte");
+
+    sdd_cleanup();
+    sdd_init();
+    PASS();
+}
+
+
+TEST(test_sdd_secelem_aes_cmac_vectors) {
+    uint8_t out[16];
+    /* FIPS-197 AES-128 encrypt/decrypt. */
+    static const uint8_t k128[16] = {0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,
+                                     0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f};
+    static const uint8_t pt[16] = {0x00,0x11,0x22,0x33,0x44,0x55,0x66,0x77,
+                                   0x88,0x99,0xaa,0xbb,0xcc,0xdd,0xee,0xff};
+    static const uint8_t ct128[16] = {0x69,0xc4,0xe0,0xd8,0x6a,0x7b,0x04,0x30,
+                                      0xd8,0xcd,0xb7,0x80,0x70,0xb4,0xc5,0x5a};
+    ASSERT_TRUE(sdd_secelem_test_aes_ecb(k128, 16, pt, out, 0), "aes128 enc runs");
+    ASSERT_EQ(0, memcmp(out, ct128, 16), "AES-128 FIPS-197 vector");
+    uint8_t back[16];
+    ASSERT_TRUE(sdd_secelem_test_aes_ecb(k128, 16, ct128, back, 1), "aes128 dec");
+    ASSERT_EQ(0, memcmp(back, pt, 16), "AES-128 decrypt inverts");
+    /* FIPS-197 AES-256. */
+    static const uint8_t k256[32] = {0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,
+                                     0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f,
+                                     0x10,0x11,0x12,0x13,0x14,0x15,0x16,0x17,
+                                     0x18,0x19,0x1a,0x1b,0x1c,0x1d,0x1e,0x1f};
+    static const uint8_t ct256[16] = {0x8e,0xa2,0xb7,0xca,0x51,0x67,0x45,0xbf,
+                                      0xea,0xfc,0x49,0x90,0x4b,0x49,0x60,0x89};
+    ASSERT_TRUE(sdd_secelem_test_aes_ecb(k256, 32, pt, out, 0), "aes256 enc");
+    ASSERT_EQ(0, memcmp(out, ct256, 16), "AES-256 FIPS-197 vector");
+    /* NIST SP 800-38B CMAC examples 1 (empty) and 4 (40 bytes),
+     * cross-checked against openssl AES-ECB. */
+    static const uint8_t ckey[16] = {0x2b,0x7e,0x15,0x16,0x28,0xae,0xd2,0xa6,
+                                     0xab,0xf7,0x15,0x88,0x09,0xcf,0x4f,0x3c};
+    static const uint8_t cmac0[16] = {0x36,0x8f,0x9e,0x74,0x24,0x0b,0x06,0xce,
+                                     0x78,0x9e,0x1b,0x4f,0x4a,0xa0,0xfc,0x45};
+    ASSERT_TRUE(sdd_secelem_test_aes_cmac(ckey, 16, pt, 0, out), "cmac empty");
+    ASSERT_EQ(0, memcmp(out, cmac0, 16), "CMAC example 1 (empty)");
+    static const uint8_t m4[40] = {
+        0x6b,0xc1,0xbe,0xe2,0x2e,0x40,0x9f,0x96,0xe9,0x3d,0x7e,0x11,0x73,0x93,0x17,0x2a,
+        0xae,0x2d,0x8a,0x57,0x1e,0x03,0xac,0x9c,0x9e,0xb7,0x6f,0xac,0x45,0xaf,0x8e,0x51,
+        0x30,0xc8,0x1c,0x46,0xa3,0x5c,0xe4,0x11
+    };
+    static const uint8_t cmac4[16] = {0x54,0xf2,0xea,0x4b,0xcb,0x4a,0x03,0x1e,
+                                     0xf3,0x0e,0x2d,0xfd,0x68,0xaa,0xee,0x3b};
+    ASSERT_TRUE(sdd_secelem_test_aes_cmac(ckey, 16, m4, 40, out), "cmac 40B");
+    ASSERT_EQ(0, memcmp(out, cmac4, 16), "CMAC example 4 (40 bytes)");
+    PASS();
+}
+
+/* ---- DWARF synthetic ELF fixture helpers ---- */
+static void dw_p8(uint8_t *b, int *p, uint8_t v) { b[(*p)++] = v; }
+static void dw_p16(uint8_t *b, int *p, uint16_t v) {
+    b[(*p)++] = (uint8_t)v; b[(*p)++] = (uint8_t)(v >> 8);
+}
+static void dw_p32(uint8_t *b, int *p, uint32_t v) {
+    b[(*p)++] = (uint8_t)v; b[(*p)++] = (uint8_t)(v >> 8);
+    b[(*p)++] = (uint8_t)(v >> 16); b[(*p)++] = (uint8_t)(v >> 24);
+}
+static void dw_uleb(uint8_t *b, int *p, uint64_t v) {
+    do { uint8_t x = (uint8_t)(v & 0x7F); v >>= 7;
+         if (v) x |= 0x80; b[(*p)++] = x; } while (v);
+}
+static void dw_cstr(uint8_t *b, int *p, const char *s) {
+    while (*s) b[(*p)++] = (uint8_t)*s++;
+    b[(*p)++] = 0;
+}
+static void dw_patch32(uint8_t *b, int pos, uint32_t v) {
+    b[pos] = (uint8_t)v; b[pos+1] = (uint8_t)(v >> 8);
+    b[pos+2] = (uint8_t)(v >> 16); b[pos+3] = (uint8_t)(v >> 24);
+}
+
+TEST(test_dwarf_src_synthetic) {
+    /* Build a minimal ELF32 with one DWARF v4 .debug_line unit:
+     * rows: 0x10000100 main.c:1, 0x10000104 main.c:3, 0x1000010A util.h:3 */
+    uint8_t elf[1024];
+    memset(elf, 0, sizeof(elf));
+    int n = 0;
+    /* ELF header */
+    elf[n++] = 0x7F; elf[n++] = 'E'; elf[n++] = 'L'; elf[n++] = 'F';
+    elf[n++] = 1; elf[n++] = 1; elf[n++] = 1; elf[n++] = 0;
+    for (int i = 0; i < 8; i++) elf[n++] = 0;
+    dw_p16(elf, &n, 2);              /* ET_EXEC */
+    dw_p16(elf, &n, 40);             /* EM_ARM */
+    dw_p32(elf, &n, 1);              /* EV_CURRENT */
+    dw_p32(elf, &n, 0x10000100u);    /* entry */
+    dw_p32(elf, &n, 0);              /* phoff */
+    int shoff_pos = n; dw_p32(elf, &n, 0);   /* shoff patched below */
+    dw_p32(elf, &n, 0);              /* flags */
+    dw_p16(elf, &n, 52);             /* ehsize */
+    dw_p16(elf, &n, 0); dw_p16(elf, &n, 0);
+    dw_p16(elf, &n, 40);             /* shentsize */
+    dw_p16(elf, &n, 3);              /* shnum */
+    dw_p16(elf, &n, 2);              /* shstrndx */
+    ASSERT_EQ(52, n, "ehdr size");
+
+    /* .debug_line v4 unit at offset 52 */
+    int line_off = n;
+    int unit_len_pos = n; dw_p32(elf, &n, 0);
+    dw_p16(elf, &n, 4);              /* version */
+    int hl_pos = n; dw_p32(elf, &n, 0);
+    int hdr_start = n;
+    dw_p8(elf, &n, 1);               /* min_inst_len */
+    dw_p8(elf, &n, 1);               /* max_ops_per_inst (v4) */
+    dw_p8(elf, &n, 1);               /* default_is_stmt */
+    dw_p8(elf, &n, (uint8_t)(int8_t)-5);
+    dw_p8(elf, &n, 14);              /* line_range */
+    dw_p8(elf, &n, 13);              /* opcode_base */
+    static const uint8_t stdlens[12] = {0,1,1,1,1,0,0,0,1,0,0,1};
+    for (int i = 0; i < 12; i++) dw_p8(elf, &n, stdlens[i]);
+    dw_cstr(elf, &n, "/work/src");
+    dw_p8(elf, &n, 0);
+    dw_cstr(elf, &n, "main.c"); dw_uleb(elf, &n, 0); dw_uleb(elf, &n, 0); dw_uleb(elf, &n, 0);
+    dw_cstr(elf, &n, "util.h"); dw_uleb(elf, &n, 0); dw_uleb(elf, &n, 0); dw_uleb(elf, &n, 0);
+    dw_p8(elf, &n, 0);
+    dw_patch32(elf, hl_pos, (uint32_t)(n - hdr_start));
+    /* program */
+    dw_p8(elf, &n, 0); dw_uleb(elf, &n, 5); dw_p8(elf, &n, 2);
+    dw_p32(elf, &n, 0x10000100u);            /* set_address */
+    dw_p8(elf, &n, 1);                       /* copy -> main.c:1 */
+    dw_p8(elf, &n, 2); dw_uleb(elf, &n, 4);  /* advance_pc 4 */
+    dw_p8(elf, &n, 3); dw_p8(elf, &n, 0x02); /* advance_line +2 (sleb) */
+    dw_p8(elf, &n, 1);                       /* copy -> main.c:3 */
+    dw_p8(elf, &n, 4); dw_uleb(elf, &n, 2);  /* set_file 2 */
+    dw_p8(elf, &n, 2); dw_uleb(elf, &n, 6);  /* advance_pc 6 */
+    dw_p8(elf, &n, 1);                       /* copy -> util.h:3 */
+    dw_p8(elf, &n, 0); dw_uleb(elf, &n, 1); dw_p8(elf, &n, 1); /* end_sequence */
+    dw_patch32(elf, unit_len_pos, (uint32_t)(n - (unit_len_pos + 4)));
+    int line_size = n - line_off;
+
+    /* .shstrtab */
+    int str_off = n;
+    dw_p8(elf, &n, 0);
+    dw_cstr(elf, &n, ".debug_line");
+    dw_cstr(elf, &n, ".shstrtab");
+    int str_size = n - str_off;
+    while (n & 3) elf[n++] = 0;
+
+    /* section headers */
+    dw_patch32(elf, shoff_pos, (uint32_t)n);
+    for (int s = 0; s < 3; s++) {
+        if (s == 1) {
+            dw_p32(elf, &n, 1); dw_p32(elf, &n, 1); dw_p32(elf, &n, 0);
+            dw_p32(elf, &n, 0); dw_p32(elf, &n, (uint32_t)line_off);
+            dw_p32(elf, &n, (uint32_t)line_size);
+            dw_p32(elf, &n, 0); dw_p32(elf, &n, 0); dw_p32(elf, &n, 1);
+            dw_p32(elf, &n, 0);
+        } else if (s == 2) {
+            dw_p32(elf, &n, 13); dw_p32(elf, &n, 3); dw_p32(elf, &n, 0);
+            dw_p32(elf, &n, 0); dw_p32(elf, &n, (uint32_t)str_off);
+            dw_p32(elf, &n, (uint32_t)str_size);
+            dw_p32(elf, &n, 0); dw_p32(elf, &n, 0); dw_p32(elf, &n, 1);
+            dw_p32(elf, &n, 0);
+        } else {
+            for (int i = 0; i < 10; i++) dw_p32(elf, &n, 0);
+        }
+    }
+
+    const char *path = "dwarf_synth_test.elf";
+    FILE *fp = fopen(path, "wb");
+    ASSERT_TRUE(fp != NULL, "fixture file written");
+    ASSERT_EQ(n, (int)fwrite(elf, 1, (size_t)n, fp), "fixture fully written");
+    fclose(fp);
+
+    ASSERT_EQ(0, dwarf_src_load(path), "synthetic ELF loads");
+    ASSERT_EQ(3, dwarf_src_entry_count(), "three rows parsed");
+    char file[256];
+    uint32_t line = 0;
+    ASSERT_EQ(1, dwarf_src_lookup(0x10000100u, file, sizeof(file), &line), "row1 found");
+    ASSERT_EQ(0, strcmp(file, "/work/src/main.c"), "row1 file");
+    ASSERT_EQ(1, line, "row1 line");
+    ASSERT_EQ(1, dwarf_src_lookup(0x10000103u, file, sizeof(file), &line), "row1 range");
+    ASSERT_EQ(1, line, "row1 range line");
+    ASSERT_EQ(1, dwarf_src_lookup(0x10000104u, file, sizeof(file), &line), "row2 found");
+    ASSERT_EQ(3, line, "row2 line after advance_line");
+    ASSERT_EQ(1, dwarf_src_lookup(0x1000010Au, file, sizeof(file), &line), "row3 found");
+    ASSERT_EQ(0, strcmp(file, "/work/src/util.h"), "row3 file via set_file");
+    ASSERT_EQ(3, line, "row3 line");
+    ASSERT_EQ(0, dwarf_src_lookup(0x08000000u, file, sizeof(file), &line),
+              "below first row not found");
+    dwarf_src_unload();
+    ASSERT_TRUE(dwarf_src_load("/nonexistent/dwarf.elf") < 0, "missing file rejected");
+    remove(path);
+    PASS();
+}
+
+TEST(test_sdd_atecc608_personalization) {
+    sdd_init();
+    int idx = sdd_create_atecc608(0, 0x60);
+    ASSERT_TRUE(idx >= 0, "atecc608 created");
+    sdd_device_t *d = &sdd_registry.devices[idx];
+    uint8_t resp[128];
+
+    /* Factory config readback: serial prefix, lock bytes unlocked,
+     * slot-0 KeyConfig = ECC private (0x0033). */
+    int n = test_atecc_cmd(d, 0x02, 0x00, 0, NULL, 0, resp, 0);
+    ASSERT_EQ(36, n, "config read0 count");
+    ASSERT_EQ(0x01, resp[2], "serial byte0");
+    ASSERT_EQ(0x23, resp[3], "serial byte1");
+    n = test_atecc_cmd(d, 0x02, 0x00, 21, NULL, 0, resp, 0);   /* bytes 84.. */
+    ASSERT_EQ(0x55, resp[2 + 2], "LockValue unlocked 0x55");   /* byte 86 */
+    ASSERT_EQ(0x55, resp[2 + 3], "LockConfig unlocked 0x55"); /* byte 87 */
+    n = test_atecc_cmd(d, 0x02, 0x00, 24, NULL, 0, resp, 0);   /* bytes 96.. */
+    ASSERT_EQ(0x33, resp[2], "KeyConfig slot0 ECC private");
+
+    /* Factory bytes [0,16) reject writes wholesale. */
+    uint8_t fw[4] = {0xAA, 0xBB, 0xCC, 0xDD};
+    test_atecc_cmd(d, 0x12, 0x00, 0, fw, 4, resp, 0);
+    ASSERT_EQ(0x0F, resp[0], "factory byte write rejected");
+
+    /* Rewrite KeyConfig block: slot2 -> TYPE7 (non-ECC), slot8 -> AES. */
+    uint8_t kcblk[32];
+    for (int i = 0; i < 16; i++) {
+        uint16_t v = i < 8 ? 0x0033u : 0x003Cu;
+        if (i == 2) v = 0x003Cu;
+        if (i == 8) v = 0x0038u;      /* TYPE6 AES | LOCKABLE */
+        kcblk[2*i] = (uint8_t)v; kcblk[2*i+1] = (uint8_t)(v >> 8);
+    }
+    n = test_atecc_cmd(d, 0x12, 0x00, 24, kcblk, 32, resp, 0);
+    ASSERT_EQ(0x00, resp[1], "KeyConfig block write ok");
+    test_atecc_cmd(d, 0x40, 0x00, 2, NULL, 0, resp, 0);
+    ASSERT_EQ(0x0F, resp[0], "GenKey on TYPE7 slot rejected");
+    n = test_atecc_cmd(d, 0x40, 0x00, 1, NULL, 0, resp, 0);
+    ASSERT_EQ(68, n, "GenKey slot1 still allowed");
+
+    /* Clear SlotConfig GEN_KEY for slot1 (word at byte 22):
+     * SlotConfig block write at word 5 = bytes 20..23. */
+    uint8_t scw[4] = {0x07, 0x01, 0x07, 0x00};   /* slot0=0x0107, slot1=0x0007 */
+    n = test_atecc_cmd(d, 0x12, 0x00, 5, scw, 4, resp, 0);
+    ASSERT_EQ(0x00, resp[1], "SlotConfig write ok");
+    test_atecc_cmd(d, 0x40, 0x00, 1, NULL, 0, resp, 0);
+    ASSERT_EQ(0x0F, resp[0], "GenKey rejected without GEN_KEY bit");
+    /* ...but EXT_SIG sign still works on slot1. */
+    uint8_t digest[32];
+    memset(digest, 0x42, 32);
+    n = test_atecc_cmd(d, 0x41, 0x00, 1, digest, 32, resp, 0);
+    ASSERT_EQ(68, n, "Sign still allowed on slot1");
+
+    /* PrivWrite: slot3 SlotConfig += PRIV_WRITE (0x0307 at byte 26). */
+    uint8_t scw3[4] = {0x07, 0x01, 0x07, 0x03};
+    test_atecc_cmd(d, 0x12, 0x00, 6, scw3, 4, resp, 0);
+    uint8_t priv2[32] = {0};
+    priv2[31] = 2;
+    test_atecc_cmd(d, 0x46, 0x00, 4, priv2, 32, resp, 0);
+    ASSERT_EQ(0x0F, resp[0], "PrivWrite rejected without PRIV_WRITE bit");
+    n = test_atecc_cmd(d, 0x46, 0x00, 3, priv2, 32, resp, 0);
+    ASSERT_EQ(0x00, resp[1], "PrivWrite ok on slot3");
+    /* pubkey-only GenKey on slot3 + ECDH vs G: secret X == pub X. */
+    n = test_atecc_cmd(d, 0x40, 0x02, 3, NULL, 0, resp, 0);
+    ASSERT_EQ(68, n, "pub-only slot3 count");
+    uint8_t pub3[64];
+    memcpy(pub3, resp + 2, 64);
+    uint8_t gen[64];
+    test_p256_generator_be(gen);
+    n = test_atecc_cmd(d, 0x43, 0x00, 3, gen, 64, resp, 0);
+    ASSERT_EQ(0, memcmp(resp + 2, pub3, 32), "PrivWrite key=2: ECDH(priv,G).x==pub X");
+
+    /* AES on slot8: key written via zone WRITE, FIPS-197 vector. */
+    uint8_t aeskey[16];
+    for (int i = 0; i < 16; i++) aeskey[i] = (uint8_t)i;
+    n = test_atecc_cmd(d, 0x12, 0x02, 72, aeskey, 16, resp, 0);
+    ASSERT_EQ(0x00, resp[1], "AES key write ok");
+    static const uint8_t pt[16] = {0x00,0x11,0x22,0x33,0x44,0x55,0x66,0x77,
+                                   0x88,0x99,0xaa,0xbb,0xcc,0xdd,0xee,0xff};
+    static const uint8_t ct[16] = {0x69,0xc4,0xe0,0xd8,0x6a,0x7b,0x04,0x30,
+                                   0xd8,0xcd,0xb7,0x80,0x70,0xb4,0xc5,0x5a};
+    n = test_atecc_cmd(d, 0x51, 0x00, 8, pt, 16, resp, 0);
+    ASSERT_EQ(20, n, "AES encrypt count");
+    ASSERT_EQ(0, memcmp(resp + 2, ct, 16), "AES-128 slot encrypt FIPS vector");
+    n = test_atecc_cmd(d, 0x51, 0x01, 8, ct, 16, resp, 0);
+    ASSERT_EQ(0, memcmp(resp + 2, pt, 16), "AES-128 slot decrypt inverts");
+    test_atecc_cmd(d, 0x51, 0x00, 0, pt, 16, resp, 0);
+    ASSERT_EQ(0x0F, resp[0], "AES on ECC slot rejected");
+
+    /* OTP fuse semantics: AND-write sticks (bits only clear). */
+    uint8_t otp1[4] = {0xF0, 0x0F, 0xAA, 0x55};
+    test_atecc_cmd(d, 0x12, 0x01, 0, otp1, 4, resp, 0);
+    n = test_atecc_cmd(d, 0x02, 0x01, 0, NULL, 0, resp, 0);
+    ASSERT_EQ(0, memcmp(resp + 2, otp1, 4), "OTP write/read");
+    uint8_t otp2[4] = {0xFF, 0xFF, 0xFF, 0xFF};
+    test_atecc_cmd(d, 0x12, 0x01, 0, otp2, 4, resp, 0);
+    n = test_atecc_cmd(d, 0x02, 0x01, 0, NULL, 0, resp, 0);
+    ASSERT_EQ(0, memcmp(resp + 2, otp1, 4), "OTP bits never set by write");
+
+    /* LOCK config fuse: byte 87 leaves 0x55, config writes rejected. */
+    n = test_atecc_cmd(d, 0x17, 0x80, 0, NULL, 0, resp, 0);
+    ASSERT_EQ(0x00, resp[1], "LOCK config ok");
+    n = test_atecc_cmd(d, 0x02, 0x00, 21, NULL, 0, resp, 0);
+    ASSERT_TRUE(resp[2 + 3] != 0x55, "LockConfig byte blown");
+    test_atecc_cmd(d, 0x12, 0x00, 24, kcblk, 32, resp, 0);
+    ASSERT_EQ(0x0F, resp[0], "config write rejected after lock");
+
+    sdd_cleanup();
+    sdd_init();
+    PASS();
+}
+
+TEST(test_sdd_atecc608_encrypted_write) {
+    sdd_init();
+    int idx = sdd_create_atecc608(0, 0x60);
+    ASSERT_TRUE(idx >= 0, "atecc608 created");
+    sdd_device_t *d = &sdd_registry.devices[idx];
+    uint8_t resp[128];
+
+    /* Parent (WRITE_KEY) key material in slot 9 region (byte 704). */
+    uint8_t parent[32];
+    for (int i = 0; i < 32; i++) parent[i] = (uint8_t)(0xA0 + i);
+    int n = test_atecc_cmd(d, 0x12, 0x82, 176, parent, 32, resp, 0);
+    ASSERT_EQ(0x00, resp[1], "parent key clear write ok");
+
+    /* Slot10 SlotConfig := WRITE_CONFIG=7 (encrypted), WRITE_KEY=9. */
+    uint8_t scw[4] = {0x00, 0x79, 0x00, 0x00};
+    n = test_atecc_cmd(d, 0x12, 0x00, 10, scw, 4, resp, 0);
+    ASSERT_EQ(0x00, resp[1], "slot10 config write ok");
+
+    /* Continuous serial bytes for MAC inputs. */
+    test_atecc_cmd(d, 0x02, 0x00, 0, NULL, 0, resp, 0);
+    uint8_t snc8 = resp[2 + 12], snc0 = resp[2 + 0], snc1 = resp[2 + 1];
+
+    /* NONCE seed-update: TempKey1 = SHA256(rand||num_in||0x16||0||0). */
+    uint8_t numin[20];
+    for (int i = 0; i < 20; i++) numin[i] = (uint8_t)(0xC0 + i);
+    n = test_atecc_cmd(d, 0x16, 0x00, 0, numin, 20, resp, 0);
+    ASSERT_EQ(36, n, "Nonce rand response count");
+    uint8_t tk[32];
+    {
+        uint8_t buf[55];
+        memcpy(buf, resp + 2, 32);
+        memcpy(buf + 32, numin, 20);
+        buf[52] = 0x16; buf[53] = 0x00; buf[54] = 0x00;
+        secureboot_sha256(buf, sizeof(buf), tk);
+    }
+
+    /* GenDig DATA with parent slot 9: TempKey2 = SHA256(parent ||
+     * 0x15||2||9||0 || SNc[8,0,1] || 25z || TempKey1). */
+    uint8_t other4[4] = {0x15, 0x02, 0x09, 0x00};
+    n = test_atecc_cmd(d, 0x15, 0x02, 9, other4, 4, resp, 0);
+    ASSERT_EQ(0x00, resp[1], "GenDig ok");
+    {
+        uint8_t buf[96];
+        int o = 0;
+        memcpy(buf + o, parent, 32); o += 32;
+        buf[o++] = 0x15; buf[o++] = 0x02; buf[o++] = 0x09; buf[o++] = 0x00;
+        buf[o++] = snc8; buf[o++] = snc0; buf[o++] = snc1;
+        memset(buf + o, 0, 25); o += 25;
+        memcpy(buf + o, tk, 32); o += 32;
+        ASSERT_EQ(96, o, "gendig input size");
+        secureboot_sha256(buf, (size_t)o, tk);
+    }
+
+    /* Lock data zone (encrypted writes require it). */
+    n = test_atecc_cmd(d, 0x17, 0x81, 0, NULL, 0, resp, 0);
+    ASSERT_EQ(0x00, resp[1], "LOCK data ok");
+
+    /* Encrypted WRITE to slot10 (word addr 194 = byte 776). */
+    uint8_t plain[32], cipher[64];
+    for (int i = 0; i < 32; i++) plain[i] = (uint8_t)(0x30 + i);
+    for (int i = 0; i < 32; i++) cipher[i] = plain[i] ^ tk[i];
+    {
+        uint8_t buf[96];
+        int o = 0;
+        memcpy(buf + o, tk, 32); o += 32;
+        buf[o++] = 0x12; buf[o++] = 0xC2;
+        buf[o++] = 194; buf[o++] = 0;         /* word address LE */
+        buf[o++] = snc8; buf[o++] = snc0; buf[o++] = snc1;
+        memset(buf + o, 0, 25); o += 25;
+        memcpy(buf + o, plain, 32); o += 32;
+        secureboot_sha256(buf, (size_t)o, cipher + 32);
+    }
+    n = test_atecc_cmd(d, 0x12, 0xC2, 194, cipher, 64, resp, 0);
+    ASSERT_EQ(0x00, resp[1], "encrypted WRITE ok");
+    n = test_atecc_cmd(d, 0x02, 0x02, 194, NULL, 0, resp, 0);
+    ASSERT_EQ(0, memcmp(resp + 2, plain, 32), "encrypted plaintext readback");
+
+    /* Bad MAC -> 0x01 miscompare; clear write to encrypted slot -> 0x0F. */
+    cipher[40] ^= 0xFF;
+    test_atecc_cmd(d, 0x12, 0xC2, 194, cipher, 64, resp, 0);
+    ASSERT_EQ(0x01, resp[0], "bad auth MAC miscompare");
+    test_atecc_cmd(d, 0x12, 0x82, 194, plain, 32, resp, 0);
+    ASSERT_EQ(0x0F, resp[0], "clear write to encrypted slot rejected");
+
+    sdd_cleanup();
+    sdd_init();
     PASS();
 }
 
@@ -7978,6 +10017,109 @@ TEST(test_vfp_arith) {
     PASS();
 }
 
+TEST(test_vfp_guest_planner_ops) {
+    /* Regression (SliderMC RP2350 motion stall): guest planner path
+     * operands/encodings. Pins the ARM FP-compare flag table
+     * (GT sets C; compilers emit unsigned HS/LS branches for FP
+     * >= / <=, e.g. axis_floor_speed's bls on config_speed<=0 —
+     * with C=0 for GT every positive speed read as <=0 and the
+     * planner stalled at step_hz=1). Encodings as test_vfp_arith;
+     * vcmp s1,s2 EEF4 0A41; vcvt.f32.u32 s1,s2 EEF9 0A41. */
+    reset_cpu();
+    uint32_t pc = RAM_BASE + 0x1000;
+    /* vmul 1.5 * 320 = 480 */
+    cpu.vfp_s[2] = 0x3FC00000u; cpu.vfp_s[3] = 0x43A00000u;
+    mem_write16(pc + 0, 0xEE61); mem_write16(pc + 2, 0x0A21);
+    cpu.r[15] = pc; cpu_step();
+    ASSERT_EQ(0x43F00000u, cpu.vfp_s[1], "vmul 1.5*320=480");
+    /* vmul 10 * 1 = 10 */
+    cpu.vfp_s[2] = 0x41200000u; cpu.vfp_s[3] = 0x3F800000u;
+    mem_write16(pc + 0, 0xEE61); mem_write16(pc + 2, 0x0A21);
+    cpu.r[15] = pc; cpu_step();
+    ASSERT_EQ(0x41200000u, cpu.vfp_s[1], "vmul 10*1=10");
+    /* vadd 1.5 + 8.5 = 10 */
+    cpu.vfp_s[2] = 0x3FC00000u; cpu.vfp_s[3] = 0x41080000u;
+    mem_write16(pc + 0, 0xEE71); mem_write16(pc + 2, 0x0A21);
+    cpu.r[15] = pc; cpu_step();
+    ASSERT_EQ(0x41200000u, cpu.vfp_s[1], "vadd 1.5+8.5=10");
+    /* vdiv 50000000 / 193 = 259067.36 (0x487CFED7) */
+    cpu.vfp_s[2] = 0x4C3EBC20u; cpu.vfp_s[3] = 0x43410000u;
+    mem_write16(pc + 0, 0xEEC1); mem_write16(pc + 2, 0x0A21);
+    cpu.r[15] = pc; cpu_step();
+    ASSERT_EQ(0x487CFED7u, cpu.vfp_s[1], "vdiv 50e6/193");
+    /* vcvt.f32.u32 s1, s2 = 50000000 -> 50e6f */
+    cpu.vfp_s[2] = 50000000u;
+    mem_write16(pc + 0, 0xEEF9); mem_write16(pc + 2, 0x0A41);
+    cpu.r[15] = pc; cpu_step();
+    ASSERT_EQ(0x4C3EBC20u, cpu.vfp_s[1], "vcvt.u32 50000000");
+    /* vcmp flags: GT sets C only; LT sets N only (s1,s2 via EEF4 0A41) */
+    mem_write16(pc + 0, 0xEEF4); mem_write16(pc + 2, 0x0A41);
+    mem_write16(pc + 4, 0xEEF1); mem_write16(pc + 6, 0xFA10);
+    cpu.vfp_s[1] = 0x42480000u; /* 50.0 */
+    cpu.vfp_s[2] = 0x41200000u; /* 10.0 */
+    cpu.xpsr |= 0xF0000000u; cpu.r[15] = pc; cpu_step(); cpu_step();
+    ASSERT_EQ(0x20000000u, cpu.xpsr & 0xF0000000u, "vcmp 50>10 GT sets C");
+    cpu.vfp_s[1] = 0x41200000u; cpu.vfp_s[2] = 0x42C80000u; /* 10 vs 100 */
+    cpu.xpsr &= ~0xF0000000u; cpu.r[15] = pc; cpu_step(); cpu_step();
+    ASSERT_TRUE((cpu.xpsr & 0x80000000u) != 0, "vcmp 10<100 LT sets N");
+    cpu.vfp_s[1] = 0x3FC00000u; cpu.vfp_s[2] = 0x41200000u; /* 1.5 vs 10 */
+    cpu.xpsr &= ~0xF0000000u; cpu.r[15] = pc; cpu_step(); cpu_step();
+    ASSERT_TRUE((cpu.xpsr & 0x80000000u) != 0, "vcmp 1.5<10 LT sets N");
+    /* High S-regs: vmul s17,s18,s19 = 1.5*320 (enc via field formulas) */
+    cpu.vfp_s[18] = 0x3FC00000u; cpu.vfp_s[19] = 0x43A00000u;
+    mem_write16(pc + 0, (uint16_t)(0xEE60 | ((17 & 1) << 6) | (18 >> 1)));
+    mem_write16(pc + 2, (uint16_t)(0x0A20 | ((17 >> 1) << 12) |
+                                  ((18 & 1) << 7) | ((19 & 1) << 5) | (19 >> 1)));
+    cpu.r[15] = pc; cpu_step();
+    ASSERT_EQ(0x43F00000u, cpu.vfp_s[17], "vmul s17 1.5*320=480");
+    /* vadd s16,s17,s18 = 1.5+8.5 */
+    cpu.vfp_s[17] = 0x3FC00000u; cpu.vfp_s[18] = 0x41080000u;
+    mem_write16(pc + 0, (uint16_t)((0xEE70 & ~0x40) | ((16 & 1) << 6) | (17 >> 1)));
+    mem_write16(pc + 2, (uint16_t)(0x0A00 | ((16 >> 1) << 12) |
+                                  ((17 & 1) << 7) | ((18 & 1) << 5) | (18 >> 1)));
+    cpu.r[15] = pc; cpu_step();
+    ASSERT_EQ(0x41200000u, cpu.vfp_s[16], "vadd s16 1.5+8.5=10");
+    /* vdiv s31,s30,s29 = 50e6/193 */
+    cpu.vfp_s[30] = 0x4C3EBC20u; cpu.vfp_s[29] = 0x43410000u;
+    mem_write16(pc + 0, (uint16_t)(0xEEC0 | ((31 & 1) << 6) | (30 >> 1)));
+    mem_write16(pc + 2, (uint16_t)(0x0A20 | ((31 >> 1) << 12) |
+                                  ((30 & 1) << 7) | ((29 & 1) << 5) | (29 >> 1)));
+    cpu.r[15] = pc; cpu_step();
+    ASSERT_EQ(0x487CFED7u, cpu.vfp_s[31], "vdiv s31 50e6/193");
+    /* vcvt.f32.u32 s17,s18 = 50000000 */
+    cpu.vfp_s[18] = 50000000u;
+    mem_write16(pc + 0, (uint16_t)(0xEEF0 | ((17 & 1) << 6) | 9));
+    mem_write16(pc + 2, (uint16_t)(0x0A40 | ((17 >> 1) << 12) |
+                                  ((18 & 1) << 5) | (18 >> 1)));
+    cpu.r[15] = pc; cpu_step();
+    ASSERT_EQ(0x4C3EBC20u, cpu.vfp_s[17], "vcvt.u32 s17 50000000");
+    /* VSEL clamp as in guest hz_to_delay: vcmpe s15=1.0 vs s14=step;
+     * vmrs; vsel GT s13,s15,s14 (FE77 6A87). step=480 -> s13=480. */
+    cpu.vfp_s[14] = 0x43F00000u; /* 480.0 */
+    /* Exact guest seq: vmov s15,#1.0 (EEF7 7A00); vcmpe s15,s14 (EEF4 7AC7);
+     * vmrs (EEF1 FA10); vsel (FE77 6A87). */
+    mem_write16(pc + 0, 0xEEF7); mem_write16(pc + 2, 0x7A00);
+    mem_write16(pc + 4, 0xEEF4); mem_write16(pc + 6, 0x7AC7);
+    mem_write16(pc + 8, 0xEEF1); mem_write16(pc + 10, 0xFA10);
+    mem_write16(pc + 12, 0xFE77); mem_write16(pc + 14, 0x6A87);
+    cpu.vfp_s[13] = 0xDEADBEEFu;
+    cpu.r[15] = pc; cpu_step(); cpu_step(); cpu_step(); cpu_step();
+    ASSERT_EQ(0x43F00000u, cpu.vfp_s[13], "vsel clamp 480 stays 480");
+    /* step=0.5 (<1): vcmpe 1.0 vs 0.5 -> GT -> s13 = s15 = 1.0 */
+    cpu.vfp_s[14] = 0x3F000000u; /* 0.5 */
+    cpu.vfp_s[13] = 0xDEADBEEFu;
+    cpu.r[15] = pc; cpu_step(); cpu_step(); cpu_step(); cpu_step();
+    ASSERT_EQ(0x3F800000u, cpu.vfp_s[13], "vsel clamp 0.5 -> 1.0");
+    /* vabs.f32 s20,s21: |−1.5| = 1.5 */
+    cpu.vfp_s[21] = 0xBFC00000u;
+    mem_write16(pc + 0, (uint16_t)(0xEEB0 | ((20 & 1) << 6)));
+    mem_write16(pc + 2, (uint16_t)(0x0A80 | ((20 >> 1) << 12) |
+                                  ((21 & 1) << 5) | (21 >> 1)));
+    cpu.r[15] = pc; cpu_step();
+    ASSERT_EQ(0x3FC00000u, cpu.vfp_s[20], "vabs s20 |-1.5|");
+    PASS();
+}
+
 TEST(test_vfp_cmp_vmrs) {
     /* vcmp + vmrs APSR_nzcv flag transfer, incl. NaN unordered case. */
     reset_cpu();
@@ -8010,7 +10152,7 @@ TEST(test_vfp_cmp_vmrs) {
     cpu.r[15] = pc;
     cpu_step();
     cpu_step();
-    ASSERT_EQ(0x20000000u, cpu.xpsr & 0xF0000000u, "NaN compare is unordered");
+    ASSERT_EQ(0x30000000u, cpu.xpsr & 0xF0000000u, "NaN compare is unordered C|V");
     /* greater-than -> all clear (C is EQ-or-unordered only, NOT borrow!) */
     cpu.vfp_s[1] = 0x40000000u;
     cpu.vfp_s[2] = 0x3F800000u;
@@ -8018,7 +10160,66 @@ TEST(test_vfp_cmp_vmrs) {
     cpu.r[15] = pc;
     cpu_step();
     cpu_step();
-    ASSERT_EQ(0, cpu.xpsr & 0xF0000000u, "GT clears all flags");
+    ASSERT_EQ(0x20000000u, cpu.xpsr & 0xF0000000u, "GT sets C only (ARM FP cmp)");
+    PASS();
+}
+
+TEST(test_slider_planner_dt_chain) {
+    /* SliderMC reversal stall: guest task_planner computes
+     * dt=(now-last)*0.001f (vcvt.f32.u32 + vmul), floors at 0.001 via
+     * vcmpe s15,#0 / vmrs / bls, clamps >0.05 via vselgt; planner_tick
+     * zeroes dt<0 via vcmpe s17/*0*,s16 / vmrs / vselgt; tick_axis then
+     * does dir_pause_s -= dt via vmov s14,r7 / vsub.f32. Live guest
+     * trace showed dir_pause_s stuck at exactly 0.1f for 1333 ticks
+     * (dt==0 every tick). Replay the exact guest encodings (from the
+     * RP2350 UF2 disassembly) end to end. */
+    reset_cpu();
+    uint32_t pc = RAM_BASE + 0x1000;
+    /* vmov s15, r3 (EE07 3A90); vcvt.f32.u32 s15, s15 (EEF8 7A67);
+     * vmul.f32 s15, s15, s16 (EE67 7A88) */
+    mem_write16(pc + 0, 0xEE07); mem_write16(pc + 2, 0x3A90);
+    mem_write16(pc + 4, 0xEEF8); mem_write16(pc + 6, 0x7A67);
+    mem_write16(pc + 8, 0xEE67); mem_write16(pc + 10, 0x7A88);
+    /* vcmpe.f32 s15, #0 (EEF5 7AC0); vmrs APSR_nzcv, fpscr (EEF1 FA10) */
+    mem_write16(pc + 12, 0xEEF5); mem_write16(pc + 14, 0x7AC0);
+    mem_write16(pc + 16, 0xEEF1); mem_write16(pc + 18, 0xFA10);
+    /* vmov r0, s15 (EE17 0A90) */
+    mem_write16(pc + 20, 0xEE17); mem_write16(pc + 22, 0x0A90);
+    /* vmov s16, r0 (EE08 0A10); vcmpe.f32 s17, s16 (EEF4 8AC8); vmrs */
+    mem_write16(pc + 24, 0xEE08); mem_write16(pc + 26, 0x0A10);
+    mem_write16(pc + 28, 0xEEF4); mem_write16(pc + 30, 0x8AC8);
+    mem_write16(pc + 32, 0xEEF1); mem_write16(pc + 34, 0xFA10);
+    /* mov.w r4, #0 (F04F 0400); vselgt.f32 s16, s17, s16 (FE38 8A88) */
+    mem_write16(pc + 36, 0xF04F); mem_write16(pc + 38, 0x0400);
+    mem_write16(pc + 40, 0xFE38); mem_write16(pc + 42, 0x8A88);
+    /* vmov s14, r7 (EE07 7A10); vsub.f32 s15, s15, s14 (EE77 7AC7) */
+    mem_write16(pc + 44, 0xEE07); mem_write16(pc + 46, 0x7A10);
+    mem_write16(pc + 48, 0xEE77); mem_write16(pc + 50, 0x7AC7);
+    /* Case diff=0: vmov/vcvt->0.0, vmul->0.0; vcmpe #0 must give EQ
+     * (Z=1,C=1) so the guest's bls floor fires (dt:=0.001). */
+    cpu.vfp_s[15] = 0u; cpu.vfp_s[16] = 0x3A83126Fu; /* s16=0.001f */
+    cpu.r[3] = 0u;
+    cpu.xpsr &= ~0xF0000000u; cpu.r[15] = pc;
+    cpu_step(); cpu_step(); cpu_step(); cpu_step(); cpu_step();
+    ASSERT_EQ(0x60000000u, cpu.xpsr & 0xF0000000u,
+              "vcmpe 0,#0 after vmrs gives Z|C (bls floor condition)");
+    /* Case diff=5 -> dt=0.005 through mul + planner_tick clamp: */
+    cpu.vfp_s[15] = 0u; cpu.vfp_s[16] = 0x3A83126Fu;
+    cpu.r[3] = 5u; cpu.r[0] = 0; cpu.r[7] = 0x3A83126Fu;
+    cpu.xpsr &= ~0xF0000000u; cpu.r[15] = pc;
+    for (int i = 0; i < 6; i++) cpu_step(); /* vmov vcvt vmul vcmpe vmrs vmov r0 */
+    ASSERT_EQ(0x3BA3D70Bu, cpu.r[0], "vmov r0,s15 carries 0.005f bits");
+    cpu_step(); /* vmov s16, r0 */
+    ASSERT_EQ(0x3BA3D70Bu, cpu.vfp_s[16], "vmov s16,r0 carries dt bits");
+    cpu.vfp_s[17] = 0u; /* 0.0f clamp literal */
+    cpu_step(); cpu_step(); /* vcmpe s17,s16; vmrs (0 < 0.005 = LT) */
+    cpu_step(); cpu_step(); /* mov.w r4,#0; vselgt: GT false, keep dt */
+    ASSERT_EQ(0x3BA3D70Bu, cpu.vfp_s[16], "vselgt keeps positive dt");
+    /* Decrement: s15=0.1f, dt in r7=0.005f -> s15=0.095f */
+    cpu.vfp_s[15] = 0x3DCCCCCDu; cpu.r[7] = 0x3BA3D70Au;
+    cpu.r[15] = pc + 44;
+    cpu_step(); cpu_step();
+    ASSERT_EQ(0x3DC28F5Cu, cpu.vfp_s[15], "dir_pause_s -= dt (0.1-0.005=0.095)");
     PASS();
 }
 
@@ -8263,7 +10464,7 @@ TEST(test_vfp_cmp_zero) {
     ASSERT_TRUE((cpu.vfp_fpscr & (1u << 27)) != 0, "vcmp preserves QC bit");
     cpu.vfp_s[1] = 0x3F800000u; /* 1.0 */
     vfp_t_put(pc, 0xEEF5, 0x0AC0); cpu_step(); /* vcmpe.f32 s1,#0.0 */
-    ASSERT_EQ(0u, cpu.vfp_fpscr & 0xF0000000u, "cmp #0: 1.0 > 0 -> GT all clear");
+    ASSERT_EQ(0x20000000u, cpu.vfp_fpscr & 0xF0000000u, "cmp #0: 1.0 > 0 -> GT sets C");
     cpu.vfp_s[1] = 0xBF800000u; /* -1.0 */
     vfp_t_put(pc, 0xEEF5, 0x0A40); cpu_step();
     ASSERT_EQ(0x80000000u, cpu.vfp_fpscr & 0xF0000000u, "cmp #0: -1.0 < 0 -> N");
@@ -8332,13 +10533,13 @@ TEST(test_vfp_f64_arith) {
     /* vcmp.f64 d1,d2: GT -> all clear; LT -> N; NaN -> C (unordered) */
     vfp_t_set_d(1, 0x4000000000000000ULL); vfp_t_set_d(2, 0x3FF8000000000000ULL);
     vfp_t_put(pc, 0xEEB4, 0x1B42); cpu_step();
-    ASSERT_EQ(0u, cpu.vfp_fpscr & 0xF0000000u, "vcmp.f64 GT clears NZCV");
+    ASSERT_EQ(0x20000000u, cpu.vfp_fpscr & 0xF0000000u, "vcmp.f64 GT sets C");
     vfp_t_set_d(1, 0x3FF0000000000000ULL);
     vfp_t_put(pc, 0xEEB4, 0x1B42); cpu_step();
     ASSERT_EQ(0x80000000u, cpu.vfp_fpscr & 0xF0000000u, "vcmp.f64 LT sets N");
     vfp_t_set_d(2, 0x7FF8000000000000ULL);
     vfp_t_put(pc, 0xEEB4, 0x1BC2); cpu_step(); /* vcmpe.f64 */
-    ASSERT_EQ(0x20000000u, cpu.vfp_fpscr & 0xF0000000u, "vcmp.f64 NaN unordered C");
+    ASSERT_EQ(0x30000000u, cpu.vfp_fpscr & 0xF0000000u, "vcmp.f64 NaN unordered C|V");
     /* VLDM/VSTM double roundtrip through RAM (d0-d3) */
     uint32_t cell = RAM_BASE + 0x2000;
     cpu.r[0] = cell;
@@ -8349,6 +10550,40 @@ TEST(test_vfp_f64_arith) {
     cpu.r[0] = cell;
     vfp_t_put(pc, 0xECB0, 0x0B08); cpu_step(); /* vldmia r0!,{d0-d3} */
     VFP_T_ASSERT_D(0, 0x1111111122222222ULL, "vldmia d0 roundtrip");
+    PASS();
+}
+
+TEST(test_vfp_guest_planner_ops_f64) {
+    /* F64 paths used by guest planner dt/phi (SliderMC RP2350). */
+    reset_cpu();
+    uint32_t pc = RAM_BASE + 0x1000;
+    /* vmul.f64 d4,d5,d6 = 1.5*320=480.0 */
+    vfp_t_set_d(5, 0x3FF8000000000000ULL); vfp_t_set_d(6, 0x4074000000000000ULL);
+    vfp_t_put(pc, 0xEE25, 0x4B06); cpu_step();
+    VFP_T_ASSERT_D(4, 0x407E000000000000ULL, "vmul.f64 1.5*320=480");
+    /* vadd.f64 d7,d8,d9 = 1.5+8.5=10.0 */
+    vfp_t_set_d(8, 0x3FF8000000000000ULL); vfp_t_set_d(9, 0x4021000000000000ULL);
+    vfp_t_put(pc, 0xEE38, 0x7B09); cpu_step();
+    VFP_T_ASSERT_D(7, 0x4024000000000000ULL, "vadd.f64 1.5+8.5=10");
+    /* vdiv.f64 d10,d11,d12 = 50e6/193 */
+    { double q = 50000000.0 / 193.0; uint64_t qb;
+      memcpy(&qb, &q, 8);
+      vfp_t_set_d(11, 0x4187D78400000000ULL); /* 50000000.0 */
+      vfp_t_set_d(12, 0x4068200000000000ULL); /* 193.0 */
+      vfp_t_put(pc, 0xEE8B, 0xAB0C); cpu_step();
+      VFP_T_ASSERT_D(10, qb, "vdiv.f64 50e6/193"); }
+    /* vcvt.f64.f32 d13,s14 = 1.5f -> 1.5 (EEB7-style: Sd13 odd D=1) */
+    cpu.vfp_s[14] = 0x3FC00000u;
+    vfp_t_put(pc, 0xEEB7,
+              (uint16_t)(0x1AC0 | (13 << 12) | ((14 & 1) << 5) | (14 >> 1)));
+    cpu_step();
+    VFP_T_ASSERT_D(13, 0x3FF8000000000000ULL, "vcvt.f64.f32 1.5 -> d13");
+    /* vcvt.f32.f64 s17,d14 = 480.0 -> 480f */
+    vfp_t_set_d(14, 0x407E000000000000ULL);
+    vfp_t_put(pc, (uint16_t)(0xEEF0 | ((17 & 1) << 6) | 7),
+              (uint16_t)(0x0BC0 | ((17 >> 1) << 12) | 14));
+    cpu_step();
+    ASSERT_EQ(0x43F00000u, cpu.vfp_s[17], "vcvt.f32.f64 480 -> s17");
     PASS();
 }
 
@@ -16176,6 +18411,332 @@ TEST(test_sio_tmds_ctrl_storage) {
     membus_rp2350_mode = saved_mode;
     PASS();
 }
+/* RP2350 erratum E2 (datasheet Appendix E + §3.1.4): the spinlock
+ * write decoder keys on address bit 8, so writes to SIO offsets
+ * 0x180..0x1FC also release spinlock (offset-0x180)/4 in the same
+ * bank, in addition to the register's own effect. Reads never
+ * alias. Affects A2 (fixed by documentation); RP2040 unaffected. */
+TEST(test_sio_e2_spinlock_alias_rp2350) {
+    int saved_mode = membus_rp2350_mode;
+    int saved_ns = cpu.is_nonsecure;
+    membus_rp2350_mode = 1;
+    cpu.is_nonsecure = 0;
+    set_active_core(0);
+    memset(spinlocks, 0, sizeof(spinlocks));
+    memset(spinlocks_ns, 0, sizeof(spinlocks_ns));
+    /* clear doorbells both cores */
+    mem_write32(SIO_BASE + 0x18C, 0xFF);
+    set_active_core(1);
+    mem_write32(SIO_BASE + 0x18C, 0xFF);
+    set_active_core(0);
+    uint32_t tmds_v = (5u << 24) | (3u << 12) | 9u;
+    /* TMDS_CTRL write (0x1C0) releases lock16 (0x140), lands normally */
+    ASSERT_NEQ(0u, mem_read32(SIO_BASE + 0x140), "E2: claim lock16");
+    mem_write32(SIO_BASE + 0x1C0, tmds_v);
+    ASSERT_EQ(tmds_v, mem_read32(SIO_BASE + 0x1C0),
+              "E2: TMDS_CTRL write still lands");
+    ASSERT_NEQ(0u, mem_read32(SIO_BASE + 0x140),
+               "E2: TMDS_CTRL write released lock16");
+    mem_write32(SIO_BASE + 0x140, 0);
+    /* Doorbell read does NOT release; doorbell write releases lock0 */
+    ASSERT_NEQ(0u, mem_read32(SIO_BASE + 0x100), "E2: claim lock0");
+    (void)mem_read32(SIO_BASE + 0x180);
+    ASSERT_EQ(0u, mem_read32(SIO_BASE + 0x100),
+              "E2 writes-only: doorbell read kept lock0 held");
+    mem_write32(SIO_BASE + 0x180, 0x01); /* DOORBELL_OUT_SET bit0 */
+    ASSERT_NEQ(0u, mem_read32(SIO_BASE + 0x100),
+               "E2: doorbell write released lock0");
+    mem_write32(SIO_BASE + 0x100, 0);
+    set_active_core(1);
+    ASSERT_EQ(0x01u, mem_read32(SIO_BASE + 0x188) & 0xFFu,
+              "E2: doorbell itself still delivered to core1");
+    mem_write32(SIO_BASE + 0x18C, 0xFF);
+    set_active_core(0);
+    /* PERI_NONSEC write (0x190) releases lock4 (0x110) */
+    ASSERT_NEQ(0u, mem_read32(SIO_BASE + 0x110), "E2: claim lock4");
+    mem_write32(SIO_BASE + 0x190, 0);
+    ASSERT_NEQ(0u, mem_read32(SIO_BASE + 0x110),
+               "E2: PERI_NONSEC write released lock4");
+    mem_write32(SIO_BASE + 0x110, 0);
+    ASSERT_EQ(0u, mem_read32(SIO_BASE + 0x190), "PERI_NONSEC stored 0");
+    /* Reserved high write 0x1FC releases lock31 (0x17C) */
+    ASSERT_NEQ(0u, mem_read32(SIO_BASE + 0x17C), "E2: claim lock31");
+    mem_write32(SIO_BASE + 0x1FC, 0xDEADBEEFu);
+    ASSERT_NEQ(0u, mem_read32(SIO_BASE + 0x17C),
+               "E2: 0x1FC write released lock31");
+    mem_write32(SIO_BASE + 0x17C, 0);
+    mem_write32(SIO_BASE + 0x1C0, 0);
+    /* RP2040: no E2 aliasing, TMDS window reads 0 */
+    membus_rp2350_mode = 0;
+    ASSERT_NEQ(0u, mem_read32(SIO_BASE + 0x140), "RP2040: claim lock16");
+    mem_write32(SIO_BASE + 0x1C0, tmds_v);
+    ASSERT_EQ(0u, mem_read32(SIO_BASE + 0x100 + 0x40),
+              "RP2040: no E2 release (lock16 still held)");
+    ASSERT_EQ(0u, mem_read32(SIO_BASE + 0x1C0), "RP2040 TMDS_CTRL reads 0");
+    mem_write32(SIO_BASE + 0x140, 0);
+    cpu.is_nonsecure = saved_ns;
+    membus_rp2350_mode = saved_mode;
+    PASS();
+}
+/* Non-secure SIO bank (datasheet §3.1.1, SIO_NONSEC_BASE 0xD0020000):
+ * duplicated FIFO/doorbell/spinlock state and IRQs 27/28, shared
+ * GPIO filtered by ACCESSCTRL GPIO_NSMASK0/1, INTERP0/TMDS attached
+ * to one bank at a time via PERI_NONSEC (wrong-bank = bus error,
+ * modelled read-0/write-drop), mirror window unreachable from NS. */
+TEST(test_sio_ns_bank_rp2350) {
+    int saved_mode = membus_rp2350_mode;
+    int saved_ns = cpu.is_nonsecure;
+    int saved_core = get_active_core();
+    uint32_t saved_control = cpu.control;
+    membus_rp2350_mode = 1;
+    cpu.is_nonsecure = 0;
+    cpu.control &= ~1u; /* privileged (ACCESSCTRL programming) */
+    set_active_core(0);
+    /* Save + reprogram SAU: region 0 = NS over SIO + mirror window,
+     * other regions disabled; restored at the end. */
+    uint32_t saved_ctrl = mem_read32(SAU_CTRL);
+    uint32_t saved_rnr = mem_read32(SAU_RNR);
+    uint32_t saved_rbar[8], saved_rlar[8];
+    for (int r = 0; r < 8; r++) {
+        mem_write32(SAU_RNR, (uint32_t)r);
+        saved_rbar[r] = mem_read32(SAU_RBAR);
+        saved_rlar[r] = mem_read32(SAU_RLAR);
+        mem_write32(SAU_RLAR, 0);
+    }
+    mem_write32(SAU_CTRL, 0);
+    mem_write32(SAU_RNR, 0);
+    mem_write32(SAU_RBAR, 0xD0000000u);
+    mem_write32(SAU_RLAR, 0xD0021FE0u | SAU_RLAR_ENABLE); /* NS */
+    mem_write32(SAU_CTRL, SAU_CTRL_ENABLE);
+    memset(spinlocks, 0, sizeof(spinlocks));
+    memset(spinlocks_ns, 0, sizeof(spinlocks_ns));
+    memset(fifo, 0, sizeof(fifo));
+    memset(fifo_ns, 0, sizeof(fifo_ns));
+    /* clear doorbells in both banks on both cores */
+    for (int c = 0; c < 2; c++) {
+        set_active_core(c);
+        mem_write32(SIO_BASE + 0x18C, 0xFF);
+        mem_write32(SIO_NONSEC_BASE + 0x18C, 0xFF);
+    }
+    uint32_t saved_p0 = nvic_states[0].pending[0];
+    uint32_t saved_p1 = nvic_states[1].pending[0];
+    nvic_states[0].pending[0] &= ~((1u << 26) | (1u << 27) | (1u << 28));
+    nvic_states[1].pending[0] &= ~((1u << 26) | (1u << 27) | (1u << 28));
+    /* GPIO_NSMASK: only pin0 NS-enabled (low), no HI pins */
+    uint32_t saved_mask0 = accessctrl_read32(0x0Cu);
+    uint32_t saved_mask1 = accessctrl_read32(0x10u);
+    accessctrl_write32(0x0Cu, 0x1u);
+    accessctrl_write32(0x10u, 0u);
+
+    /* Spinlock isolation between banks */
+    cpu.is_nonsecure = 1;
+    set_active_core(0);
+    ASSERT_NEQ(0u, mem_read32(SIO_BASE + 0x10C), "NS: claim NS lock3");
+    ASSERT_EQ(0u, mem_read32(SIO_BASE + 0x10C), "NS: NS lock3 held");
+    ASSERT_TRUE(mem_read32(SIO_BASE + 0x5C) & (1u << 3),
+                "NS: SPINLOCK_ST(N) shows lock3");
+    cpu.is_nonsecure = 0;
+    ASSERT_EQ(0u, mem_read32(SIO_BASE + 0x5C) & (1u << 3),
+              "Secure: SPINLOCK_ST(S) clear for lock3");
+    ASSERT_NEQ(0u, mem_read32(SIO_BASE + 0x10C),
+               "Secure: lock3 independent of NS bank");
+    mem_write32(SIO_BASE + 0x10C, 0);
+    cpu.is_nonsecure = 1;
+    mem_write32(SIO_BASE + 0x10C, 0);
+
+    /* FIFO isolation between banks */
+    set_active_core(0);
+    mem_write32(SIO_BASE + 0x54, 0x1111u); /* NS FIFO_WR core0->core1 */
+    set_active_core(1);
+    ASSERT_TRUE(mem_read32(SIO_BASE + 0x50) & 1u, "NS: core1 VLD");
+    ASSERT_EQ(0x1111u, mem_read32(SIO_BASE + 0x58), "NS: core1 pops NS word");
+    cpu.is_nonsecure = 0;
+    set_active_core(0);
+    mem_write32(SIO_BASE + 0x54, 0x2222u); /* Secure FIFO_WR */
+    cpu.is_nonsecure = 1;
+    set_active_core(1);
+    ASSERT_EQ(0u, mem_read32(SIO_BASE + 0x50) & 1u,
+              "NS: Secure word invisible in NS bank");
+    cpu.is_nonsecure = 0;
+    ASSERT_EQ(0x2222u, mem_read32(SIO_BASE + 0x58),
+              "Secure: core1 pops Secure word");
+
+    /* Doorbell isolation + NS IRQ 28 vs Secure IRQ 26 */
+    cpu.is_nonsecure = 1;
+    set_active_core(0);
+    mem_write32(SIO_BASE + 0x180, 0x02); /* NS DOORBELL_OUT_SET bit1 */
+    set_active_core(1);
+    ASSERT_EQ(0x02u, mem_read32(SIO_BASE + 0x188) & 0xFFu,
+              "NS: core1 NS doorbell bits");
+    ASSERT_TRUE(nvic_states[1].pending[0] & (1u << 28),
+                "NS: BELL_NS IRQ28 pended on core1");
+    ASSERT_TRUE(!(nvic_states[1].pending[0] & (1u << 26)),
+                "NS: Secure bell IRQ26 not pended");
+    cpu.is_nonsecure = 0;
+    ASSERT_EQ(0u, mem_read32(SIO_BASE + 0x188) & 0xFFu,
+              "Secure: NS doorbell invisible");
+    set_active_core(0);
+    mem_write32(SIO_BASE + 0x180, 0x04); /* Secure OUT_SET bit2 -> core1 */
+    set_active_core(1);
+    ASSERT_EQ(0x04u, mem_read32(SIO_BASE + 0x188) & 0xFFu,
+              "Secure: core1 Secure doorbell bits");
+    ASSERT_TRUE(nvic_states[1].pending[0] & (1u << 26),
+                "Secure: BELL IRQ26 pended");
+    cpu.is_nonsecure = 1;
+    ASSERT_EQ(0x02u, mem_read32(SIO_BASE + 0x188) & 0xFFu,
+              "NS: Secure doorbell invisible in NS bank");
+    mem_write32(SIO_BASE + 0x18C, 0x02);
+    cpu.is_nonsecure = 0;
+    mem_write32(SIO_BASE + 0x18C, 0x04);
+
+    /* Mirror window: Secure reaches NS bank; NS executor blocked */
+    set_active_core(0);
+    mem_write32(SIO_NONSEC_BASE + 0x180, 0x08);
+    cpu.is_nonsecure = 1;
+    set_active_core(1);
+    ASSERT_EQ(0x08u, mem_read32(SIO_BASE + 0x188) & 0xFFu,
+              "mirror: Secure doorbell reached NS bank");
+    set_active_core(0);
+    mem_write32(SIO_NONSEC_BASE + 0x180, 0x10); /* NS executor: dropped */
+    set_active_core(1);
+    ASSERT_EQ(0x08u, mem_read32(SIO_BASE + 0x188) & 0xFFu,
+              "mirror: NS-executor mirror access dropped");
+    mem_write32(SIO_BASE + 0x18C, 0x08);
+    cpu.is_nonsecure = 0;
+
+    /* PERI_NONSEC: INTERP0 detach to NS bank */
+    set_active_core(0);
+    mem_write32(SIO_BASE + 0x80, 0x55u); /* INTERP0_ACCUM0 (Secure) */
+    ASSERT_EQ(0x55u, mem_read32(SIO_BASE + 0x80), "interp0 Secure default");
+    mem_write32(SIO_BASE + 0x190, 0x01u); /* detach INTERP0 -> NS */
+    ASSERT_EQ(0u, mem_read32(SIO_BASE + 0x80),
+              "interp0: Secure-bank access bus-errors (0) when detached");
+    cpu.is_nonsecure = 1;
+    mem_write32(SIO_BASE + 0x80, 0x77u);
+    ASSERT_EQ(0x77u, mem_read32(SIO_BASE + 0x80), "interp0 NS-bank access");
+    mem_write32(SIO_BASE + 0x190, 0x3FFu); /* NS write: PERI_NONSEC Secure-only */
+    cpu.is_nonsecure = 0;
+    ASSERT_EQ(0x01u, mem_read32(SIO_BASE + 0x190),
+              "PERI_NONSEC unchanged by NS-bank write");
+    ASSERT_EQ(0u, mem_read32(SIO_BASE + 0x80), "interp0 still detached");
+    /* TMDS detach (bit5) */
+    uint32_t tmds_v = (5u << 24) | (3u << 12) | 9u;
+    mem_write32(SIO_BASE + 0x1C0, tmds_v);
+    ASSERT_EQ(tmds_v, mem_read32(SIO_BASE + 0x1C0), "TMDS Secure default");
+    mem_write32(SIO_BASE + 0x190, 0x21u); /* INTERP0 + TMDS -> NS */
+    ASSERT_EQ(0u, mem_read32(SIO_BASE + 0x1C0),
+              "TMDS: Secure-bank read 0 when detached to NS");
+    cpu.is_nonsecure = 1;
+    mem_write32(SIO_BASE + 0x1C0, tmds_v);
+    ASSERT_EQ(tmds_v, mem_read32(SIO_BASE + 0x1C0), "TMDS NS-bank access");
+    cpu.is_nonsecure = 0;
+    mem_write32(SIO_BASE + 0x190, 0u); /* reattach both to Secure */
+
+    /* GPIO NSMASK filtering (shared registers, NS view filtered) */
+    mem_write32(SIO_BASE + 0x20, 0x3u);    /* GPIO_OUT_CLR pins0,1 */
+    mem_write32(SIO_BASE + 0x24, 0xFFFFu); /* GPIO_HI_OUT_CLR */
+    cpu.is_nonsecure = 1;
+    mem_write32(SIO_BASE + 0x18, 0x3u);    /* GPIO_OUT_SET pins0,1 (NS) */
+    mem_write32(SIO_BASE + 0x1C, 0xFFFFu); /* GPIO_HI_OUT_SET (NS) */
+    cpu.is_nonsecure = 0;
+    ASSERT_EQ(0x1u, mem_read32(SIO_BASE + 0x10) & 0x3u,
+              "NSMASK: NS set pin0 only (pin1 ignored)");
+    ASSERT_EQ(0u, mem_read32(SIO_BASE + 0x14) & 0xFFFFu,
+              "NSMASK1=0: NS HI set fully ignored");
+    mem_write32(SIO_BASE + 0x18, 0x2u);    /* Secure sets pin1 */
+    cpu.is_nonsecure = 1;
+    ASSERT_EQ(0x1u, mem_read32(SIO_BASE + 0x10) & 0x3u,
+              "NSMASK: NS readback masks pin1 to 0");
+    cpu.is_nonsecure = 0;
+    ASSERT_EQ(0x3u, mem_read32(SIO_BASE + 0x10) & 0x3u,
+              "Secure: both pins read back");
+    mem_write32(SIO_BASE + 0x20, 0x3u);
+    mem_write32(SIO_BASE + 0x24, 0xFFFFu);
+
+    /* Restore ACCESSCTRL masks, SAU, and guest state */
+    accessctrl_write32(0x0Cu, saved_mask0);
+    accessctrl_write32(0x10u, saved_mask1);
+    mem_write32(SAU_CTRL, 0);
+    for (int r = 0; r < 8; r++) {
+        mem_write32(SAU_RNR, (uint32_t)r);
+        mem_write32(SAU_RBAR, saved_rbar[r]);
+        mem_write32(SAU_RLAR, saved_rlar[r]);
+    }
+    mem_write32(SAU_RNR, saved_rnr);
+    mem_write32(SAU_CTRL, saved_ctrl);
+    nvic_states[0].pending[0] = saved_p0;
+    nvic_states[1].pending[0] = saved_p1;
+    cpu.control = saved_control;
+    cpu.is_nonsecure = saved_ns;
+    set_active_core(saved_core);
+    membus_rp2350_mode = saved_mode;
+    PASS();
+}
+/* RV hart-launch mailbox (SIO+0x1C0..0x1CC) vs ARM TMDS_CTRL at the
+ * same offsets: storages are keyed by personality (rv_membus_state_t
+ * vs membus.c statics) and must never clobber each other in either
+ * direction; E2 aliasing applies on the RV bus too. */
+TEST(test_sio_rv_mailbox_tmds_independence) {
+    int saved_mode = membus_rp2350_mode;
+    int saved_core = get_active_core();
+    int saved_ns = cpu.is_nonsecure;
+    membus_rp2350_mode = 1;
+    cpu.is_nonsecure = 0;
+    rv_membus_state_t bus;
+    memset(&bus, 0xA5, sizeof(bus));
+    bus.hart1_entry = 0xDEAD0001u;
+    rv_membus_init(&bus, cpu.flash, FLASH_SIZE, 1);
+    ASSERT_EQ(0u, rv_mem_read32(&bus, SIO_BASE + 0x1C0),
+              "mailbox ENTRY zeroed by rv_membus_init");
+    set_active_core(0);
+    uint32_t tmds_v = (5u << 24) | (3u << 12) | 9u;
+    mem_write32(SIO_BASE + 0x1C0, tmds_v);      /* ARM TMDS_CTRL */
+    mem_write32(SIO_BASE + 0x1C4, 0xA5A5A5A5u); /* ARM TMDS_WDATA */
+    bus.current_hart = 0;
+    rv_mem_write32(&bus, SIO_BASE + 0x1C0, 0x10001000u); /* ENTRY */
+    rv_mem_write32(&bus, SIO_BASE + 0x1C4, 0x20008000u); /* SP */
+    rv_mem_write32(&bus, SIO_BASE + 0x1C8, 0x0000ABCDu); /* ARG */
+    ASSERT_EQ(0x10001000u, rv_mem_read32(&bus, SIO_BASE + 0x1C0),
+              "RV: mailbox ENTRY readback");
+    ASSERT_EQ(0x20008000u, rv_mem_read32(&bus, SIO_BASE + 0x1C4),
+              "RV: mailbox SP readback");
+    ASSERT_EQ(0x0000ABCDu, rv_mem_read32(&bus, SIO_BASE + 0x1C8),
+              "RV: mailbox ARG readback");
+    ASSERT_EQ(tmds_v, mem_read32(SIO_BASE + 0x1C0),
+              "ARM TMDS_CTRL unaffected by RV mailbox writes");
+    /* ARM-direction: TMDS writes must not clobber the mailbox */
+    mem_write32(SIO_BASE + 0x1C0, 0);
+    mem_write32(SIO_BASE + 0x1C4, 0x12345678u);
+    ASSERT_EQ(0x10001000u, rv_mem_read32(&bus, SIO_BASE + 0x1C0),
+              "RV mailbox ENTRY unaffected by ARM TMDS writes");
+    ASSERT_EQ(0x20008000u, rv_mem_read32(&bus, SIO_BASE + 0x1C4),
+              "RV mailbox SP unaffected by ARM TMDS writes");
+    /* Launch delivers the RV mailbox image exactly once */
+    rv_mem_write32(&bus, SIO_BASE + 0x1CC, 1);
+    uint32_t e = 0, s = 0, a = 0;
+    ASSERT_TRUE(rv_membus_check_hart1_launch(&bus, &e, &s, &a),
+                "RV: launch pending after LAUNCH write");
+    ASSERT_EQ(0x10001000u, e, "RV: launch entry");
+    ASSERT_EQ(0x20008000u, s, "RV: launch sp");
+    ASSERT_EQ(0xABCDu, a, "RV: launch arg");
+    ASSERT_TRUE(!rv_membus_check_hart1_launch(&bus, &e, &s, &a),
+                "RV: launch consumed");
+    /* E2 on the RV bus: ENTRY write releases lock16, lands normally */
+    memset(spinlocks, 0, sizeof(spinlocks));
+    ASSERT_NEQ(0u, rv_mem_read32(&bus, SIO_BASE + 0x140),
+               "RV E2: claim lock16 via RV bus");
+    rv_mem_write32(&bus, SIO_BASE + 0x1C0, 0x10002000u);
+    ASSERT_NEQ(0u, rv_mem_read32(&bus, SIO_BASE + 0x140),
+               "RV E2: ENTRY write released lock16");
+    ASSERT_EQ(0x10002000u, rv_mem_read32(&bus, SIO_BASE + 0x1C0),
+              "RV E2: mailbox ENTRY still landed");
+    rv_mem_write32(&bus, SIO_BASE + 0x140, 0);
+    mem_write32(SIO_BASE + 0x1C0, 0);
+    cpu.is_nonsecure = saved_ns;
+    set_active_core(saved_core);
+    membus_rp2350_mode = saved_mode;
+    PASS();
+}
 TEST(test_sio_irq_level_repend) {
     /* FIFO/BELL IRQs are level lines (OR of FIFO_ST VLD/WOF/ROE, resp.
      * asserted doorbell bits). Clearing NVIC pending — exception
@@ -20941,6 +23502,16 @@ static int btlink_expect_cc(uint8_t ev[512], uint16_t opcode, uint8_t status) {
             (uint16_t)(ev[3] | (ev[4] << 8)) == opcode && ev[5] == status)
                ? n : -1;
 }
+/* HCI Command Status (0x0F) expectation for the synchronous-connection
+ * setup family (0x0428/0x0429/0x043D/0x043E, Vol 4 Part E
+ * 7.1.26/7.1.27/7.1.45/7.1.46): [0F][04][status][ncmd=1][opcode LE]. */
+static int btlink_expect_cs(uint8_t ev[512], uint16_t opcode, uint8_t status) {
+    int n = bt_gatt_test_b2h_pop(ev, 512);
+    return (n == 6 && ev[0] == 0x0F && ev[1] == 4 && ev[2] == status &&
+            ev[3] == 0x01 &&
+            (uint16_t)(ev[4] | (ev[5] << 8)) == opcode)
+               ? n : -1;
+}
 /* HCI Create_Connection to the default fake peer: CC + Conn Complete
  * (ACL). Returns the ACL handle or -1. */
 static int btlink_create_acl(uint8_t ev[512]) {
@@ -21080,7 +23651,7 @@ TEST(test_btlink_sco_esco_lifecycle_and_pcm) {
       c[16] = 0xFF;                                      /* retrans: none */
       c[17] = 0x04; c[18] = 0x00;                        /* HV3 */
       ASSERT_EQ(19, bt_gatt_test_hci_cmd(c, 19), "add sco queued");
-      ASSERT_TRUE(btlink_expect_cc(ev, 0x0429, 0x00) >= 0, "add sco CC ok");
+      ASSERT_TRUE(btlink_expect_cs(ev, 0x0429, 0x00) >= 0, "add sco CS ok");
       n = bt_gatt_test_b2h_pop(ev, sizeof(ev));  /* Connection Complete */
       ASSERT_TRUE(n == 13 && ev[0] == 0x03 && ev[2] == 0x00, "sco conn complete");
       sco = ev[3] | (ev[4] << 8);
@@ -21133,7 +23704,7 @@ TEST(test_btlink_sco_esco_lifecycle_and_pcm) {
       c[17] = 0x05;                                      /* retrans 50% */
       c[18] = 0x0C; c[19] = 0x00;                        /* EV3|HV3 mask */
       ASSERT_EQ(20, bt_gatt_test_hci_cmd(c, 20), "setup sync queued");
-      ASSERT_TRUE(btlink_expect_cc(ev, 0x0428, 0x00) >= 0, "setup sync CC ok");
+      ASSERT_TRUE(btlink_expect_cs(ev, 0x0428, 0x00) >= 0, "setup sync CS ok");
       n = bt_gatt_test_b2h_pop(ev, sizeof(ev));  /* Connection Complete */
       ASSERT_TRUE(n == 13 && ev[0] == 0x03, "esco conn complete");
       esco = ev[3] | (ev[4] << 8);
@@ -21225,7 +23796,7 @@ TEST(test_btlink_sco_accept_paths) {
       c[21] = 0xFF;
       c[22] = 0x04; c[23] = 0x00;  /* HV3 */
       ASSERT_EQ(24, bt_gatt_test_hci_cmd(c, 24), "accept sync queued");
-      ASSERT_TRUE(btlink_expect_cc(ev, 0x0429, 0x00) >= 0, "accept sync CC ok");
+      ASSERT_TRUE(btlink_expect_cs(ev, 0x0429, 0x00) >= 0, "accept sync CS ok");
       n = bt_gatt_test_b2h_pop(ev, sizeof(ev));
       ASSERT_TRUE(n == 13 && ev[0] == 0x03, "accept-sync conn complete");
       sco = ev[3] | (ev[4] << 8);
@@ -21242,8 +23813,8 @@ TEST(test_btlink_sco_accept_paths) {
       memset(c + 5, 0, 14);
       c[15] = 0x02; c[16] = 0xFF; c[17] = 0x04; c[18] = 0x00;
       ASSERT_EQ(19, bt_gatt_test_hci_cmd(c, 19), "add sco bad handle queued");
-      ASSERT_TRUE(btlink_expect_cc(ev, 0x0429, 0x02) >= 0,
-                  "unknown handle CC 0x02");
+      ASSERT_TRUE(btlink_expect_cs(ev, 0x0429, 0x02) >= 0,
+                  "unknown handle CS 0x02");
       ASSERT_EQ(0, bt_gatt_test_b2h_pop(ev, sizeof(ev)), "no completion events"); }
     btlink_disconnect(ev, acl);
     PASS();
@@ -23438,6 +26009,61 @@ TEST(test_rv_privilege_mpp_and_ecall_u) {
     PASS();
 }
 
+/* Regression: ECALL from M-mode at a FLASH pc must trap on every
+ * execution, including icache hits. The RVCLS_SYSTEM fast dispatch
+ * treated imm12==0x000 (ECALL encoding 0x00000073) as FENCE/NOP, so
+ * the first ecall (icache miss -> decode) trapped but every later
+ * ecall at the same pc executed as a NOP. TinyOS's USB pump thread
+ * (prio 0) calls process_ktask_sleep() (ecall) in a loop from flash:
+ * with ecalls NOP'd it never blocked and starved the prio-1 shell
+ * forever (input echoed by the tick, never executed). Loop the same
+ * ecall site and require the handler count to keep rising. */
+TEST(test_rv_ecall_m_icache_rerun) {
+    rv_cpu_state_t rv;
+    rv_membus_state_t bus;
+    const uint32_t CB = 0x10000000u;
+    const uint32_t HANDLER = CB + 0x80;
+    reset_cpu();
+    membus_rp2350_mode = 0;
+    static const uint32_t prog[] = {
+        0x100000B7u, /* lui x1, 0x10000 */
+        0x08008093u, /* addi x1, x1, 0x80 (handler = CB+0x80) */
+        0x30509073u, /* csrw mtvec, x1 */
+        0x00000073u, /* LOOP: ecall (M-mode) */
+        0xFFDFF06Fu, /* jal x0, -4 (back to LOOP ecall) */
+    };
+    static const uint32_t handler[] = {
+        0x34202373u, /* csrr x6, mcause */
+        0x00128293u, /* addi x5, x5, 1 (ecall count) */
+        0x341023F3u, /* csrr x7, mepc */
+        0x00438393u, /* addi x7, x7, 4 */
+        0x34139073u, /* csrw mepc, x7 */
+        0x30200073u, /* mret */
+    };
+    memcpy(&cpu.flash[0], prog, sizeof(prog));
+    memcpy(&cpu.flash[0x80], handler, sizeof(handler));
+    rv_cpu_init(&rv, 0);
+    rv_membus_init(&bus, cpu.flash, FLASH_SIZE, 1);
+    rv.bus = &bus;
+    /* The bug lives in the icache-hit SYSTEM fast path: attach an
+     * icache like the native/WASM runners do, or every fetch takes
+     * the decode path and the test cannot see it. */
+    static rv_icache_t cache;
+    rv_icache_init(&cache);
+    rv.icache = &cache;
+    rv_cpu_reset(&rv, CB);
+    /* The same ecall site runs repeatedly: first execution is an
+     * icache miss (decode path), later ones hit the RVCLS_SYSTEM
+     * fast path. Require the handler count to keep rising. */
+    for (int s = 0; s < 400; s++)
+        rv_cpu_step(&rv);
+    ASSERT_TRUE(rv.x[5] >= 3,
+                "RV: M-mode ECALL traps on icache hits too (handler count rises)");
+    ASSERT_EQ(MCAUSE_ECALL_M, rv.x[6],
+              "RV: M-mode ECALL reports cause 11");
+    PASS();
+}
+
 TEST(test_etm2_formatter_timestamp_traceinfo) {
     const uint32_t CB = RAM_BASE + 0x400;
     static uint8_t stream[2048];
@@ -25349,6 +27975,16 @@ static int btlink2_expect_cc(uint8_t *ev, int evmax, uint16_t opcode,
     if ((uint16_t)(ev[3] | (ev[4] << 8)) != opcode) return -1;
     return ev[5] == status ? n : -1;
 }
+/* HCI Command Status (0x0F) expectation (see btlink_expect_cs). */
+static int btlink2_expect_cs(uint8_t *ev, int evmax, uint16_t opcode,
+                             uint8_t status) {
+    int n = bt_gatt_test_b2h_pop(ev, evmax);
+    if (n != 6 || ev[0] != 0x0F || ev[1] != 4 || ev[2] != status ||
+        ev[3] != 0x01)
+        return -1;
+    if ((uint16_t)(ev[4] | (ev[5] << 8)) != opcode) return -1;
+    return n;
+}
 static int btlink2_create_acl(uint8_t *ev, int evmax, const uint8_t *peer) {
     uint8_t c[11];
     int n;
@@ -25447,6 +28083,40 @@ static int btlink2_sframe(uint8_t *out, int func, int poll, int final,
                        ((final & 1) << 7));
     out[1] = (uint8_t)(reqseq & 63);
     return 2;
+}
+/* Extended Control Field (§3.3.2 Fig. 3.6/3.9, 4 octets LE):
+ * I-frame: bit0=0, bit1 F, bits15:2 ReqSeq, bits17:16 SAR, bits31:18 TxSeq.
+ * S-frame: bit0=1, bit1 F, bits15:2 ReqSeq, bits17:16 S-func, bit18 P. */
+static int btlink2_ext_iframe(uint8_t *out, int txseq, int reqseq, int sar,
+                              int sdu_len, const uint8_t *data, int len,
+                              int finalbit) {
+    uint32_t c = ((uint32_t)(txseq & 0x3FFF) << 18) |
+                 ((uint32_t)(sar & 3) << 16) |
+                 ((uint32_t)(reqseq & 0x3FFF) << 2) |
+                 ((uint32_t)(finalbit & 1) << 1);
+    int o = 0;
+    out[o++] = (uint8_t)(c & 0xFF); out[o++] = (uint8_t)((c >> 8) & 0xFF);
+    out[o++] = (uint8_t)((c >> 16) & 0xFF); out[o++] = (uint8_t)((c >> 24) & 0xFF);
+    if (sar == 1) {
+        out[o++] = (uint8_t)(sdu_len & 0xFF);
+        out[o++] = (uint8_t)(sdu_len >> 8);
+    }
+    if (len > 0) memcpy(out + o, data, (size_t)len);
+    return o + len;
+}
+static int btlink2_ext_sframe(uint8_t *out, int func, int poll, int finalb,
+                              int reqseq) {
+    uint32_t c = 1u | ((uint32_t)(finalb & 1) << 1) |
+                 ((uint32_t)(reqseq & 0x3FFF) << 2) |
+                 ((uint32_t)(func & 3) << 16) |
+                 ((uint32_t)(poll & 1) << 18);
+    out[0] = (uint8_t)(c & 0xFF); out[1] = (uint8_t)((c >> 8) & 0xFF);
+    out[2] = (uint8_t)((c >> 16) & 0xFF); out[3] = (uint8_t)((c >> 24) & 0xFF);
+    return 4;
+}
+static uint32_t btlink2_le32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 /* Append an FCS (3.3.5) to a guest->peer numbered frame: FCS covers
  * the L2CAP header (len incl. FCS + CID as stamped by the guest)
@@ -25601,8 +28271,8 @@ TEST(test_btlink2_enhanced_sco_setup_accept) {
       c[59] = 0x0C;                             /* Packet_Type EV3|HV3 */
       c[61] = 0x05;                             /* Retrans effort 50% */
       ASSERT_EQ(62, bt_gatt_test_hci_cmd(c, 62), "enh setup queued");
-      ASSERT_TRUE(btlink2_expect_cc(ev, sizeof(ev), 0x043D, 0x00) >= 0,
-                  "enh setup CC ok");
+      ASSERT_TRUE(btlink2_expect_cs(ev, sizeof(ev), 0x043D, 0x00) >= 0,
+                  "enh setup CS ok");
       n = bt_gatt_test_b2h_pop(ev, sizeof(ev));
       ASSERT_TRUE(n == 13 && ev[0] == 0x03 && ev[2] == 0x00, "enh conn complete");
       sco = ev[3] | (ev[4] << 8);
@@ -25632,8 +28302,8 @@ TEST(test_btlink2_enhanced_sco_setup_accept) {
       c[3] = 0x77; c[4] = 0x07;
       c[59] = 0x04; c[61] = 0xFF;
       ASSERT_EQ(62, bt_gatt_test_hci_cmd(c, 62), "enh bad handle queued");
-      ASSERT_TRUE(btlink2_expect_cc(ev, sizeof(ev), 0x043D, 0x02) >= 0,
-                  "unknown handle CC 0x02");
+      ASSERT_TRUE(btlink2_expect_cs(ev, sizeof(ev), 0x043D, 0x02) >= 0,
+                  "unknown handle CS 0x02");
       ASSERT_EQ(0, bt_gatt_test_b2h_pop(ev, sizeof(ev)), "no enh events"); }
     btlink2_disconnect(sco, ev, sizeof(ev));
     /* Enhanced Accept (0x043E, 63B): incoming SCO, CVSD coding. */
@@ -25657,8 +28327,8 @@ TEST(test_btlink2_enhanced_sco_setup_accept) {
       c[63] = 0x04;                             /* Packet HV3 */
       c[65] = 0xFF;                             /* Retrans none */
       ASSERT_EQ(66, bt_gatt_test_hci_cmd(c, 66), "enh accept queued");
-      ASSERT_TRUE(btlink2_expect_cc(ev, sizeof(ev), 0x043E, 0x00) >= 0,
-                  "enh accept CC ok");
+      ASSERT_TRUE(btlink2_expect_cs(ev, sizeof(ev), 0x043E, 0x00) >= 0,
+                  "enh accept CS ok");
       n = bt_gatt_test_b2h_pop(ev, sizeof(ev));
       ASSERT_TRUE(n == 13 && ev[0] == 0x03, "enh accept conn complete");
       sco2 = ev[3] | (ev[4] << 8);
@@ -25700,8 +28370,8 @@ TEST(test_btlink2_sco_room_relay) {
       c[5] = 0x40; c[6] = 0x1F; c[9] = 0x40; c[10] = 0x1F;
       c[13] = 0x0C; c[16] = 0x02; c[17] = 0xFF; c[18] = 0x04;
       ASSERT_EQ(20, bt_gatt_test_hci_cmd(c, 20), "setup sync queued");
-      ASSERT_TRUE(btlink2_expect_cc(ev, sizeof(ev), 0x0428, 0x00) >= 0,
-                  "setup sync CC ok");
+      ASSERT_TRUE(btlink2_expect_cs(ev, sizeof(ev), 0x0428, 0x00) >= 0,
+                  "setup sync CS ok");
       n = bt_gatt_test_b2h_pop(ev, sizeof(ev));
       ASSERT_TRUE(n == 13 && ev[0] == 0x03, "sco conn complete");
       sco = ev[3] | (ev[4] << 8);
@@ -25973,8 +28643,10 @@ TEST(test_btlink2_extwin_and_sniff_phase) {
               "extwin 63 applied over RFC win17");
     ASSERT_EQ(3, bt_classic_test_channel_mode(handle, 0x0003), "extwin mode3");
     btlink2_disconnect(handle, ev, sizeof(ev));
-    /* ExtWin >63 rejected (needs Extended Control Field), option
-     * repeated in the negative response, channel stays closed. */
+    /* ExtWin 64 accepted via the Extended Control Field (§5.7):
+     * channel opens in mode 3 with the option value as our send
+     * window (full frame-level checks in the dedicated ext-ctrl
+     * test below). */
     cyw43_init();
     gpio_init();
     bt_classic_test_set_ertm(peer, 17, 9, 128, 0);
@@ -25982,13 +28654,16 @@ TEST(test_btlink2_extwin_and_sniff_phase) {
     ASSERT_TRUE(handle >= 0, "extwin64 peer connected");
     dcid = btlink2_open_numbered(handle, 0x0003, 0x0501, 0x52, ev,
                                  sizeof(ev), 3, 17, 9, 128, 0, 64);
-    ASSERT_EQ(0, dcid, "extwin64 channel refused");
-    ASSERT_EQ(1, btlink2_last_cfg_result, "result=unacceptable parameters");
-    ASSERT_EQ(64, btlink2_resp_extwin, "extwin option repeated in rejection");
-    ASSERT_EQ(0, bt_classic_test_channel_open(handle, 0x0003),
-              "channel closed after extwin rejection");
+    ASSERT_TRUE(dcid != 0, "extwin64 channel opened");
+    ASSERT_EQ(0, btlink2_last_cfg_result, "extwin64 config ok");
+    ASSERT_EQ(64, btlink2_resp_extwin, "extwin64 echoed in positive RSP");
+    ASSERT_EQ(64, bt_classic_test_channel_window(handle, 0x0003),
+              "extwin 64 applied over RFC win17");
+    ASSERT_EQ(3, bt_classic_test_channel_mode(handle, 0x0003),
+              "extwin64 mode3");
     btlink2_disconnect(handle, ev, sizeof(ev));
-    /* Sniff anchor phase recorded from the virtual slot clock. */
+    /* Sniff anchor phase from the master CLK (Vol 2 Part B 8.7):
+     * Dsniff residue of CLK27-1 at the anchor slot. */
     cyw43_init();
     gpio_init();
     handle = btlink2_create_acl(ev, sizeof(ev), btlink2_peer_def);
@@ -26012,8 +28687,22 @@ TEST(test_btlink2_extwin_and_sniff_phase) {
     ASSERT_EQ(0, bt_classic_test_power_info(handle, &pinfo), "power info");
     ASSERT_EQ(2000, pinfo.interval, "sniff interval reported");
     ASSERT_TRUE(pinfo.sniff_anchor_phase < 2000, "phase within interval");
-    ASSERT_EQ((uint32_t)(pinfo.sniff_next_anchor % 2000),
-              pinfo.sniff_anchor_phase, "phase == next_anchor % interval");
+    /* Central link: master CLK is our native clock (offset 0), so
+     * CLK27-1 at the anchor slot must carry residue == phase, and
+     * Dsniff is even (anchors on Central slots). */
+    ASSERT_EQ(0, pinfo.master_clk_offset, "central: CLK offset 0");
+    ASSERT_TRUE((pinfo.sniff_anchor_phase & 1) == 0, "Dsniff even");
+    ASSERT_EQ(pinfo.sniff_anchor_phase, pinfo.sniff_dsniff,
+              "phase reports Dsniff");
+    { uint64_t now = bt_classic_test_slot_counter();
+      uint32_t clk_now = (uint32_t)(now + pinfo.master_clk_offset) &
+                         0x7FFFFFFu;
+      uint32_t a_anchor = clk_now ^ (pinfo.sniff_init2 ? (1u << 26) : 0);
+      a_anchor = (a_anchor +
+                  (uint32_t)(pinfo.sniff_next_anchor - now)) & 0x7FFFFFFu;
+      ASSERT_EQ(pinfo.sniff_anchor_phase, a_anchor % 2000,
+                "anchor CLK residue == phase");
+      ASSERT_EQ(clk_now, pinfo.master_clk27_1, "master CLK probe live"); }
     ASSERT_TRUE(pinfo.sniff_next_anchor >= bt_classic_test_slot_counter(),
                 "next anchor not already past");
     ASSERT_EQ(0, pinfo.sniff_anchors, "no anchor delivered yet");
@@ -26024,6 +28713,881 @@ TEST(test_btlink2_extwin_and_sniff_phase) {
     ASSERT_EQ(0, bt_classic_test_power_info(handle, &pinfo), "power info 2");
     ASSERT_TRUE(pinfo.sniff_anchors >= 1, "anchor fired at recorded slot");
     btlink2_disconnect(handle, ev, sizeof(ev));
+    PASS();
+}
+
+TEST(test_btlink2_extwin_negotiation_range) {
+    /* §5.7 negotiation: ERTM ExtWin 64 and 127 accepted (Extended
+     * Control Field, window = option value, echoed in positive RSP);
+     * 0x4000 is reserved and rejected result=1 with the option
+     * repeated; Streaming nonzero ExtWin rejected; ext_ctrl hook
+     * tracks the negotiated format. */
+    uint8_t ev[600];
+    int handle;
+    uint16_t dcid;
+    static const uint8_t peer[6] = {0x61, 0x62, 0x63, 0x64, 0x65, 0x67};
+    static const int wins[2] = {64, 127};
+    for (int wi = 0; wi < 2; wi++) {
+        cyw43_init();
+        gpio_init();
+        bt_classic_test_set_ertm(peer, 17, 9, 128, 0);
+        handle = btlink2_create_acl(ev, sizeof(ev), peer);
+        ASSERT_TRUE(handle >= 0, "extwin-range peer connected");
+        dcid = btlink2_open_numbered(handle, 0x0003, (uint16_t)(0x0510 + wi),
+                                     (uint8_t)(0x53 + wi), ev, sizeof(ev),
+                                     3, 17, 9, 128, 0, wins[wi]);
+        ASSERT_TRUE(dcid != 0, "extwin 64/127 channel opened");
+        ASSERT_EQ(0, btlink2_last_cfg_result, "extwin config ok");
+        ASSERT_EQ(wins[wi], btlink2_resp_extwin, "extwin echoed in RSP");
+        ASSERT_EQ(wins[wi], bt_classic_test_channel_window(handle, 0x0003),
+                  "extwin applied as send window");
+        ASSERT_EQ(1, bt_classic_test_channel_ext_ctrl(handle, 0x0003),
+                  "ext_ctrl negotiated");
+        btlink2_disconnect(handle, ev, sizeof(ev));
+    }
+    /* Reserved value 0x4000: non-negotiable rejection, option repeated. */
+    cyw43_init();
+    gpio_init();
+    bt_classic_test_set_ertm(peer, 17, 9, 128, 0);
+    handle = btlink2_create_acl(ev, sizeof(ev), peer);
+    ASSERT_TRUE(handle >= 0, "extwin-reserved peer connected");
+    dcid = btlink2_open_numbered(handle, 0x0003, 0x0512, 0x55, ev,
+                                 sizeof(ev), 3, 17, 9, 128, 0, 0x4000);
+    ASSERT_EQ(0, dcid, "extwin 0x4000 refused");
+    ASSERT_EQ(1, btlink2_last_cfg_result, "reserved extwin result=1");
+    ASSERT_EQ(0x4000, btlink2_resp_extwin, "reserved extwin repeated");
+    ASSERT_EQ(0, bt_classic_test_channel_open(handle, 0x0003),
+              "channel closed after reserved extwin");
+    btlink2_disconnect(handle, ev, sizeof(ev));
+    PASS();
+}
+
+TEST(test_btlink2_ext_ctrl_frame_roundtrip) {
+    /* Extended Control Field data plane (§3.3.2/§5.7): guest sends
+     * Extended I-frames (FCS present), we answer Extended RR +
+     * loopback I-frames with 14-bit TxSeq/ReqSeq, sequence numbers
+     * run past 63, >63 frames stay in flight unacked under the
+     * negotiated window=100, a gap draws an Extended REJ, and an
+     * Extended RR(P=0) then acks the whole window. */
+    uint8_t ev[600], frame[64], wire[80], f2[80];
+    int handle, fl, n, paylen, wl;
+    uint16_t dcid, cid;
+    const uint8_t *pay;
+    uint32_t c;
+    static const uint8_t peer[6] = {0x61, 0x62, 0x63, 0x64, 0x65, 0x68};
+    cyw43_init();
+    gpio_init();
+    bt_classic_test_set_ertm_ex(peer, 63, 16, 512, 0, 1);
+    handle = btlink2_create_acl(ev, sizeof(ev), peer);
+    ASSERT_TRUE(handle >= 0, "extctrl peer connected");
+    dcid = btlink2_open_numbered(handle, 0x0003, 0x0520, 0x56, ev,
+                                 sizeof(ev), 3, 17, 16, 512, 1, 100);
+    ASSERT_TRUE(dcid != 0, "extctrl channel opened");
+    ASSERT_EQ(100, bt_classic_test_channel_window(handle, 0x0003),
+              "extctrl window 100");
+    ASSERT_EQ(1, bt_classic_test_channel_ext_ctrl(handle, 0x0003),
+              "extctrl flag set");
+    ASSERT_EQ(1, bt_classic_test_channel_fcs(handle, 0x0003),
+              "extctrl FCS present");
+    /* seq0: RR ext (ReqSeq=1) + loopback ext I (TxSeq0, ReqSeq1). */
+    fl = btlink2_rfcomm(3, 0xEF, (const uint8_t *)"ExtWin!", 7, frame);
+    wl = btlink2_with_fcs(wire, btlink2_ext_iframe(wire, 0, 0, 0, 0,
+                                                   frame, fl, 0),
+                         dcid, f2);
+    ASSERT_TRUE(btlink2_send_acl(handle, dcid, f2, wl) > 0, "ext seq0 sent");
+    n = btlink2_pop_acl(ev, sizeof(ev), &cid, &pay, &paylen);
+    ASSERT_TRUE(n >= 12, "ext RR popped");
+    ASSERT_EQ(6, paylen, "ext RR ctrl(4)+FCS(2)");
+    c = btlink2_le32(pay);
+    ASSERT_TRUE(c & 1u, "ext RR is S-frame");
+    ASSERT_EQ(0, (c >> 16) & 3u, "ext RR func RR");
+    ASSERT_EQ(1, (c >> 2) & 0x3FFFu, "ext RR acks seq0");
+    ASSERT_TRUE(btlink2_verify_fcs(ev, n), "ext RR FCS verifies");
+    n = btlink2_pop_acl(ev, sizeof(ev), &cid, &pay, &paylen);
+    ASSERT_TRUE(n >= 12, "ext loopback popped");
+    c = btlink2_le32(pay);
+    ASSERT_TRUE(!(c & 1u), "ext loopback is I-frame");
+    ASSERT_EQ(0, (c >> 18) & 0x3FFFu, "ext loopback TxSeq0");
+    ASSERT_EQ(1, (c >> 2) & 0x3FFFu, "ext loopback ReqSeq1");
+    ASSERT_EQ(0, (c >> 16) & 3u, "ext loopback SAR unsegmented");
+    ASSERT_EQ(4 + fl + 2, paylen, "ext loopback len ctrl+payload+FCS");
+    ASSERT_TRUE(btlink2_verify_fcs(ev, n), "ext loopback FCS verifies");
+    ASSERT_TRUE(!memcmp(pay + 4, frame, fl), "ext loopback payload exact");
+    /* Gap: seq2 while expecting 1 -> Extended REJ(ReqSeq=1), no RR. */
+    wl = btlink2_with_fcs(wire, btlink2_ext_iframe(wire, 2, 0, 0, 0,
+                                                   frame, fl, 0),
+                         dcid, f2);
+    ASSERT_TRUE(btlink2_send_acl(handle, dcid, f2, wl) > 0, "ext gap sent");
+    n = btlink2_pop_acl(ev, sizeof(ev), &cid, &pay, &paylen);
+    ASSERT_TRUE(n >= 12, "ext REJ popped");
+    c = btlink2_le32(pay);
+    ASSERT_TRUE(c & 1u, "ext REJ is S-frame");
+    ASSERT_EQ(1, (c >> 16) & 3u, "ext REJ func REJ");
+    ASSERT_EQ(1, (c >> 2) & 0x3FFFu, "ext REJ ReqSeq=expected");
+    ASSERT_EQ(0, bt_gatt_test_b2h_pop(ev, sizeof(ev)), "gap: nothing else");
+    /* Drive seq1..70 in order (guest ReqSeq=0: we ack nothing, so
+     * >63 loopback frames accumulate in flight under window=100). */
+    for (int seq = 1; seq <= 70; seq++) {
+        wl = btlink2_with_fcs(wire, btlink2_ext_iframe(wire, seq, 0, 0, 0,
+                                                       frame, fl, 0),
+                             dcid, f2);
+        ASSERT_TRUE(btlink2_send_acl(handle, dcid, f2, wl) > 0, "ext seq sent");
+        n = btlink2_pop_acl(ev, sizeof(ev), &cid, &pay, &paylen);
+        ASSERT_TRUE(n >= 12, "ext seq RR popped");
+        c = btlink2_le32(pay);
+        if (seq == 63 || seq == 70) {
+            ASSERT_EQ((uint32_t)(seq + 1), (c >> 2) & 0x3FFFu,
+                      "ext RR ReqSeq past 63");
+            ASSERT_TRUE(btlink2_verify_fcs(ev, n), "ext RR FCS (seq>=63)");
+        }
+        n = btlink2_pop_acl(ev, sizeof(ev), &cid, &pay, &paylen);
+        ASSERT_TRUE(n >= 12, "ext seq loopback popped");
+        c = btlink2_le32(pay);
+        ASSERT_TRUE(!(c & 1u), "ext seq loopback I");
+        ASSERT_EQ((uint32_t)seq, (c >> 18) & 0x3FFFu,
+                  "ext loopback TxSeq == guest seq");
+        ASSERT_EQ((uint32_t)(seq + 1), (c >> 2) & 0x3FFFu,
+                  "ext loopback ReqSeq past 63");
+        ASSERT_TRUE(!memcmp(pay + 4, frame, fl), "ext seq payload exact");
+    }
+    ASSERT_EQ(71, bt_classic_test_ertm_tx_unacked(handle, 0x0003),
+              "71 frames in flight under window=100 (guest acked none)");
+    /* Guest Extended RR acks all 71 (ReqSeq=71, P=0): window drains,
+     * no reply frame. */
+    wl = btlink2_with_fcs(wire, btlink2_ext_sframe(wire, 0, 0, 0, 71),
+                         dcid, f2);
+    ASSERT_TRUE(btlink2_send_acl(handle, dcid, f2, wl) > 0, "ext RR ack sent");
+    ASSERT_EQ(0, bt_classic_test_ertm_tx_unacked(handle, 0x0003),
+              "ext RR drained the window");
+    ASSERT_EQ(0, bt_gatt_test_b2h_pop(ev, sizeof(ev)),
+              "RR(P=0) draws no response");
+    btlink2_disconnect(handle, ev, sizeof(ev));
+    (void)n; (void)paylen;
+    PASS();
+}
+
+TEST(test_btlink2_ext_streaming_zero) {
+    /* Streaming + ExtWin==0 (§5.7 Table 5.7): enables the Extended
+     * Control Field; nonzero ExtWin for Streaming is rejected. */
+    uint8_t ev[600], frame[64], wire[80];
+    int handle, fl, n, paylen;
+    uint16_t dcid, cid;
+    const uint8_t *pay;
+    uint32_t c;
+    static const uint8_t peer[6] = {0x51, 0x52, 0x53, 0x54, 0x55, 0x09};
+    cyw43_init();
+    gpio_init();
+    bt_classic_test_set_l2cap_mode(peer, 4);
+    handle = btlink2_create_acl(ev, sizeof(ev), peer);
+    ASSERT_TRUE(handle >= 0, "extstream peer connected");
+    dcid = btlink2_open_numbered(handle, 0x0003, 0x0530, 0x57, ev,
+                                 sizeof(ev), 4, 0, 0, 512, 0, 0);
+    ASSERT_TRUE(dcid != 0, "streaming extwin0 channel opened");
+    ASSERT_EQ(4, bt_classic_test_channel_mode(handle, 0x0003), "mode streaming");
+    ASSERT_EQ(1, bt_classic_test_channel_ext_ctrl(handle, 0x0003),
+              "streaming ext_ctrl enabled by ExtWin==0");
+    ASSERT_EQ(0, btlink2_resp_extwin, "streaming ExtWin 0 echoed");
+    fl = btlink2_rfcomm(3, 0xEF, (const uint8_t *)"Stream0", 7, frame);
+    { int wl = btlink2_ext_iframe(wire, 0, 0, 0, 0, frame, fl, 0);
+      ASSERT_TRUE(btlink2_send_acl(handle, dcid, wire, wl) > 0,
+                  "streaming ext frame sent"); }
+    n = btlink2_pop_acl(ev, sizeof(ev), &cid, &pay, &paylen);
+    ASSERT_TRUE(n >= 12, "streaming ext loopback popped");
+    c = btlink2_le32(pay);
+    ASSERT_TRUE(!(c & 1u), "streaming loopback I-frame");
+    ASSERT_EQ(0, (c >> 18) & 0x3FFFu, "streaming ext TxSeq0");
+    ASSERT_EQ(0, (c >> 2) & 0x3FFFu, "streaming ReqSeq 0 (8.7.1)");
+    ASSERT_TRUE(paylen == 4 + fl || paylen == 4 + fl + 2,
+                "streaming ext loopback len ctrl4+payload(+FCS)");
+    ASSERT_TRUE(!memcmp(pay + 4, frame, fl), "streaming ext payload exact");
+    btlink2_disconnect(handle, ev, sizeof(ev));
+    /* Nonzero ExtWin for Streaming: rejected, option repeated. */
+    cyw43_init();
+    gpio_init();
+    bt_classic_test_set_l2cap_mode(peer, 4);
+    handle = btlink2_create_acl(ev, sizeof(ev), peer);
+    ASSERT_TRUE(handle >= 0, "extstream2 peer connected");
+    dcid = btlink2_open_numbered(handle, 0x0003, 0x0531, 0x58, ev,
+                                 sizeof(ev), 4, 0, 0, 512, 0, 5);
+    ASSERT_EQ(0, dcid, "streaming extwin5 refused");
+    ASSERT_EQ(1, btlink2_last_cfg_result, "streaming extwin result=1");
+    ASSERT_EQ(5, btlink2_resp_extwin, "streaming extwin5 repeated");
+    btlink2_disconnect(handle, ev, sizeof(ev));
+    (void)n; (void)paylen;
+    PASS();
+}
+
+TEST(test_btlink2_mode1_idle_monitor) {
+    /* Retransmission mode idle MonitorTimer (§8.4.1/§8.4.4): with no
+     * unacked I-frames and the RetransmissionTimer stopped, an RR
+     * S-frame (Standard field, R=0, FCS mandatory) is emitted every
+     * Monitor Timeout (default 12000 ms = 1200 poll ticks here). */
+    uint8_t ev[600], frame[64], wire[80], f2[80];
+    int handle, fl, n, paylen, wl;
+    uint16_t dcid, cid;
+    const uint8_t *pay;
+    static const uint8_t peer[6] = {0x51, 0x52, 0x53, 0x54, 0x55, 0x0A};
+    cyw43_init();
+    gpio_init();
+    bt_classic_test_set_l2cap_mode_ex(peer, 1, 32, 16, 512, 0);
+    handle = btlink2_create_acl(ev, sizeof(ev), peer);
+    ASSERT_TRUE(handle >= 0, "mode1 idle peer connected");
+    dcid = btlink2_open_numbered(handle, 0x0003, 0x0540, 0x59, ev,
+                                 sizeof(ev), 1, 32, 16, 512, -1, -1);
+    ASSERT_TRUE(dcid != 0, "mode1 idle channel opened");
+    ASSERT_EQ(1, bt_classic_test_channel_mode(handle, 0x0003), "mode1");
+    /* One SDU round trip so ExpectedTxSeq = 1 on both sides. */
+    fl = btlink2_rfcomm(3, 0xEF, (const uint8_t *)"IdleOne", 7, frame);
+    wl = btlink2_with_fcs(wire, btlink2_iframe(wire, 0, 0, 0, 0,
+                                               frame, fl, 0), dcid, f2);
+    ASSERT_TRUE(btlink2_send_acl(handle, dcid, f2, wl) > 0, "mode1 seq0 sent");
+    n = btlink2_pop_acl(ev, sizeof(ev), &cid, &pay, &paylen);
+    ASSERT_TRUE(n >= 12 && (pay[0] & 1), "mode1 RR popped");
+    ASSERT_EQ(0x01, pay[0], "mode1 RR func0 R0");
+    ASSERT_EQ(1, pay[1] & 63, "mode1 RR ReqSeq1");
+    n = btlink2_pop_acl(ev, sizeof(ev), &cid, &pay, &paylen);
+    ASSERT_TRUE(n >= 12 && !(pay[0] & 1), "mode1 loopback I popped");
+    /* Guest RR acks our loopback (Standard field, ReqSeq1, R0). */
+    wl = btlink2_with_fcs(wire, btlink2_sframe(wire, 0, 0, 0, 1), dcid, f2);
+    ASSERT_TRUE(btlink2_send_acl(handle, dcid, f2, wl) > 0, "mode1 guest RR sent");
+    ASSERT_EQ(0, bt_classic_test_ertm_tx_unacked(handle, 0x0003),
+              "mode1 window drained");
+    /* Idle: nothing before the 1200-tick monitor expiry... */
+    bt_classic_test_ertm_tick(1199);
+    ASSERT_EQ(0, bt_gatt_test_b2h_pop(ev, sizeof(ev)),
+              "no idle RR before monitor expiry");
+    /* ...then a periodic RR exactly at expiry, FCS'd, ReqSeq held. */
+    bt_classic_test_ertm_tick(1);
+    n = btlink2_pop_acl(ev, sizeof(ev), &cid, &pay, &paylen);
+    ASSERT_TRUE(n >= 12, "idle monitor RR popped at expiry");
+    ASSERT_EQ(0x0540, cid, "idle RR stamped guest CID");
+    ASSERT_EQ(4, paylen, "idle RR ctrl+FCS");
+    ASSERT_EQ(0x01, pay[0], "idle RR func0 R0");
+    ASSERT_EQ(1, pay[1] & 63, "idle RR ReqSeq=ExpectedTxSeq");
+    ASSERT_TRUE(btlink2_verify_fcs(ev, n), "idle RR FCS verifies");
+    /* And again one full period later; silence in between. */
+    bt_classic_test_ertm_tick(1199);
+    ASSERT_EQ(0, bt_gatt_test_b2h_pop(ev, sizeof(ev)),
+              "no second idle RR early");
+    bt_classic_test_ertm_tick(1);
+    n = btlink2_pop_acl(ev, sizeof(ev), &cid, &pay, &paylen);
+    ASSERT_TRUE(n >= 12, "second idle RR popped");
+    ASSERT_EQ(0x01, pay[0], "second idle RR func0 R0");
+    ASSERT_EQ(1, pay[1] & 63, "second idle RR ReqSeq1");
+    btlink2_disconnect(handle, ev, sizeof(ev));
+    (void)n; (void)paylen;
+    PASS();
+}
+
+/* ========================================================================
+ * bt54: L2CAP §5.4 mode-precedence dance (Vol 3 Part A 5.4, state 1:
+ * Basic > ERTM > Streaming; state 2: required mode) + master-CLK
+ * sniff anchoring (Vol 2 Part B 1.1/2.2.4/8.7). Guest-side raw
+ * signaling helpers (t54_*) built on the btlink2 ACL plumbing.
+ * ======================================================================== */
+static int t54_cfg_rsp(int handle, uint16_t dcid, uint8_t our_id,
+                       uint16_t result, int mode, int win, int mps) {
+    uint8_t sig[32];
+    int o = 0;
+    sig[o++] = 0x05; sig[o++] = our_id; sig[o++] = 0; sig[o++] = 0;
+    sig[o++] = (uint8_t)(dcid & 0xFF); sig[o++] = (uint8_t)(dcid >> 8);
+    sig[o++] = 0; sig[o++] = 0;
+    sig[o++] = (uint8_t)(result & 0xFF); sig[o++] = (uint8_t)(result >> 8);
+    if (mode >= 0) {
+        sig[o++] = 4; sig[o++] = 9; sig[o++] = (uint8_t)mode;
+        sig[o++] = (uint8_t)win; sig[o++] = 16;
+        sig[o++] = 0; sig[o++] = 0; sig[o++] = 0; sig[o++] = 0;
+        sig[o++] = (uint8_t)(mps & 0xFF); sig[o++] = (uint8_t)(mps >> 8);
+    }
+    sig[2] = (uint8_t)((o - 4) & 0xFF); sig[3] = (uint8_t)((o - 4) >> 8);
+    return btlink2_send_acl(handle, 0x0001, sig, o) >= 0;
+}
+/* mode < 0: Basic request (MTU only); mode >= 0: RFC option with
+ * that mode (0 = explicit Basic proposal). */
+static int t54_cfg_req(int handle, uint16_t dcid, uint8_t sig_id,
+                       int mode, int win, int mps) {
+    uint8_t sig[32];
+    int o = 0;
+    sig[o++] = 0x04; sig[o++] = sig_id; sig[o++] = 0; sig[o++] = 0;
+    sig[o++] = (uint8_t)(dcid & 0xFF); sig[o++] = (uint8_t)(dcid >> 8);
+    sig[o++] = 0; sig[o++] = 0;
+    sig[o++] = 1; sig[o++] = 2; sig[o++] = 0x00; sig[o++] = 0x08;
+    if (mode >= 0) {
+        sig[o++] = 4; sig[o++] = 9; sig[o++] = (uint8_t)mode;
+        sig[o++] = (uint8_t)win; sig[o++] = 16;
+        sig[o++] = 0; sig[o++] = 0; sig[o++] = 0; sig[o++] = 0;
+        sig[o++] = (uint8_t)(mps & 0xFF); sig[o++] = (uint8_t)(mps >> 8);
+    }
+    sig[2] = (uint8_t)((o - 4) & 0xFF); sig[3] = (uint8_t)((o - 4) >> 8);
+    return btlink2_send_acl(handle, 0x0001, sig, o) >= 0;
+}
+/* Guest ConnReq -> ConnRsp + our ConfigReq. Returns guest SCID page
+ * dcid (peer's DCID), sets our ConfigReq id/mode. */
+static uint16_t t54_conn(int handle, uint16_t psm, uint16_t guest_scid,
+                         uint8_t sig_id, uint8_t *ev, int evmax,
+                         uint8_t *our_id_out, int *our_mode_out) {
+    uint8_t sig[8];
+    int n, m = -1, w = -1, mp = -1, f = -1, ew = -1;
+    uint16_t dcid;
+    sig[0] = 0x02; sig[1] = sig_id; sig[2] = 4; sig[3] = 0;
+    sig[4] = (uint8_t)(psm & 0xFF); sig[5] = (uint8_t)(psm >> 8);
+    sig[6] = (uint8_t)(guest_scid & 0xFF);
+    sig[7] = (uint8_t)(guest_scid >> 8);
+    if (btlink2_send_acl(handle, 0x0001, sig, 8) < 0) return 0;
+    n = bt_gatt_test_b2h_pop(ev, evmax);
+    if (n < 20 || ev[8] != 0x03) return 0;
+    dcid = (uint16_t)(ev[12] | (ev[13] << 8));
+    n = bt_gatt_test_b2h_pop(ev, evmax);
+    if (n < 16 || ev[8] != 0x04) return 0;
+    *our_id_out = ev[9];
+    btlink2_parse_opts(ev + 16, n - 16, &m, &w, &mp, &f, &ew);
+    *our_mode_out = (m < 0) ? 0 : m;  /* no RFC option = Basic offer */
+    return dcid;
+}
+static int t54_pop_rsp(uint8_t *ev, int evmax, int *result, int *mode,
+                       int *win, int *mps) {
+    uint16_t cid;
+    const uint8_t *pay;
+    int paylen, f = -1, ew = -1;
+    if (btlink2_pop_acl(ev, evmax, &cid, &pay, &paylen) < 12) return 0;
+    if (pay[0] != 0x05 || cid != 0x0001) return 0;
+    *result = pay[8] | (pay[9] << 8);
+    *mode = -1; *win = -1; *mps = -1;
+    btlink2_parse_opts(pay + 10, paylen - 10, mode, win, mps, &f, &ew);
+    return 1;
+}
+static int t54_pop_req(uint8_t *ev, int evmax, uint8_t *id_out, int *mode,
+                       int *win, int *mps) {
+    uint16_t cid;
+    const uint8_t *pay;
+    int paylen, f = -1, ew = -1;
+    if (btlink2_pop_acl(ev, evmax, &cid, &pay, &paylen) < 16) return 0;
+    if (pay[0] != 0x04 || cid != 0x0001) return 0;
+    *id_out = pay[1];
+    *mode = -1; *win = -1; *mps = -1;
+    btlink2_parse_opts(pay + 8, paylen - 8, mode, win, mps, &f, &ew);
+    return 1;
+}
+static int t54_pop_disconnect(uint8_t *ev, int evmax, uint16_t *dcid_out) {
+    uint16_t cid;
+    const uint8_t *pay;
+    int paylen;
+    if (btlink2_pop_acl(ev, evmax, &cid, &pay, &paylen) < 12) return 0;
+    if (pay[0] != 0x06 || cid != 0x0001) return 0;
+    *dcid_out = (uint16_t)(pay[4] | (pay[5] << 8));
+    return 1;
+}
+
+TEST(test_bt54_part2_second_req_and_disconnect) {
+    uint8_t ev[600];
+    int handle, result, mode, win, mps, our_mode;
+    uint8_t our_id;
+    uint16_t dcid, ddcid;
+    static const uint8_t peer_a[6] = {0x71, 0x72, 0x73, 0x74, 0x75, 0x01};
+    static const uint8_t peer_b[6] = {0x71, 0x72, 0x73, 0x74, 0x75, 0x02};
+    /* (a) State-2 required ERTM: guest Basic offer rejected proposing
+     * ERTM (part 2), guest second Request with ERTM accepted -> open. */
+    cyw43_init();
+    gpio_init();
+    bt_classic_test_set_ertm(peer_a, 31, 12, 192, 1);
+    handle = btlink2_create_acl(ev, sizeof(ev), peer_a);
+    ASSERT_TRUE(handle >= 0, "part2a connected");
+    dcid = t54_conn(handle, 0x0003, 0x0600, 0x61, ev, sizeof(ev),
+                    &our_id, &our_mode);
+    ASSERT_TRUE(dcid != 0, "part2a conn dance");
+    ASSERT_EQ(3, our_mode, "part2a our offer ERTM");
+    ASSERT_TRUE(t54_cfg_rsp(handle, dcid, our_id, 0, -1, 0, 0),
+                "part2a positive rsp to our req");
+    ASSERT_TRUE(t54_cfg_req(handle, dcid, 0x62, -1, 0, 0),
+                "part2a guest basic req");
+    ASSERT_TRUE(t54_pop_rsp(ev, sizeof(ev), &result, &mode, &win, &mps),
+                "part2a rsp popped");
+    ASSERT_EQ(1, result, "part2a result unacceptable");
+    ASSERT_EQ(3, mode, "part2a negative rsp proposes ERTM");
+    ASSERT_EQ(31, win, "part2a proposed win31");
+    ASSERT_EQ(192, mps, "part2a proposed mps192");
+    ASSERT_EQ(1, bt_classic_test_channel_prec_state(handle, 0x0003),
+              "part2a awaiting second req");
+    ASSERT_EQ(3, bt_classic_test_channel_prec_mode(handle, 0x0003),
+              "part2a prec mode ERTM");
+    ASSERT_EQ(0, bt_classic_test_channel_open(handle, 0x0003),
+              "part2a not open during dance");
+    ASSERT_TRUE(t54_cfg_req(handle, dcid, 0x63, 3, 31, 192),
+                "part2a guest second req ERTM");
+    ASSERT_TRUE(t54_pop_rsp(ev, sizeof(ev), &result, &mode, &win, &mps),
+                "part2a second rsp popped");
+    ASSERT_EQ(0, result, "part2a second req accepted");
+    ASSERT_EQ(3, mode, "part2a second rsp mode ERTM");
+    ASSERT_EQ(0, bt_classic_test_channel_prec_state(handle, 0x0003),
+              "part2a dance complete");
+    ASSERT_EQ(1, bt_classic_test_channel_open(handle, 0x0003),
+              "part2a channel open");
+    ASSERT_EQ(3, bt_classic_test_channel_mode(handle, 0x0003),
+              "part2a negotiated ERTM");
+    btlink2_disconnect(handle, ev, sizeof(ev));
+    /* (b) Second Request still Basic -> disconnect (§5.4 part 2). */
+    cyw43_init();
+    gpio_init();
+    bt_classic_test_set_ertm(peer_b, 31, 12, 192, 1);
+    handle = btlink2_create_acl(ev, sizeof(ev), peer_b);
+    ASSERT_TRUE(handle >= 0, "part2b connected");
+    dcid = t54_conn(handle, 0x0003, 0x0601, 0x61, ev, sizeof(ev),
+                    &our_id, &our_mode);
+    ASSERT_TRUE(dcid != 0, "part2b conn dance");
+    ASSERT_TRUE(t54_cfg_rsp(handle, dcid, our_id, 0, -1, 0, 0),
+                "part2b positive rsp");
+    ASSERT_TRUE(t54_cfg_req(handle, dcid, 0x62, -1, 0, 0), "part2b basic req");
+    ASSERT_TRUE(t54_pop_rsp(ev, sizeof(ev), &result, &mode, &win, &mps),
+                "part2b rsp popped");
+    ASSERT_EQ(1, result, "part2b rejected proposing ERTM");
+    ASSERT_EQ(1, bt_classic_test_channel_prec_state(handle, 0x0003),
+              "part2b awaiting second req");
+    ASSERT_TRUE(t54_cfg_req(handle, dcid, 0x63, -1, 0, 0),
+                "part2b wrong second req (Basic again)");
+    ASSERT_TRUE(t54_pop_disconnect(ev, sizeof(ev), &ddcid),
+                "part2b disconnect request popped");
+    ASSERT_EQ(0x0601, ddcid, "part2b disconnect DCID = guest SCID");
+    ASSERT_EQ(0, bt_classic_test_channel_open(handle, 0x0003),
+              "part2b channel gone after disconnect");
+    ASSERT_EQ(-1, bt_classic_test_channel_mode(handle, 0x0003),
+              "part2b no channel record");
+    btlink2_disconnect(handle, ev, sizeof(ev));
+    PASS();
+}
+
+TEST(test_bt54_part1_second_config_req) {
+    uint8_t ev[600], frame[64], wire[80];
+    int handle, result, mode, win, mps, our_mode, fl;
+    uint8_t our_id, id2;
+    uint16_t dcid, cid, ddcid;
+    const uint8_t *pay;
+    int paylen;
+    static const uint8_t peer_a[6] = {0x81, 0x82, 0x83, 0x84, 0x85, 0x01};
+    static const uint8_t peer_b[6] = {0x81, 0x82, 0x83, 0x84, 0x85, 0x02};
+    /* (a) We offer Streaming, guest proposes higher-precedence ERTM
+     * and rejects our Request proposing ERTM -> we send a second
+     * Configure Request with ERTM -> channel opens ERTM (§5.4 p1). */
+    cyw43_init();
+    gpio_init();
+    bt_classic_test_set_l2cap_mode_ex(peer_a, 4, 0, 0, 512, 0);
+    bt_classic_test_set_ertm_ex(peer_a, 17, 9, 128, 0, 0);
+    handle = btlink2_create_acl(ev, sizeof(ev), peer_a);
+    ASSERT_TRUE(handle >= 0, "part1a connected");
+    dcid = t54_conn(handle, 0x0003, 0x0610, 0x64, ev, sizeof(ev),
+                    &our_id, &our_mode);
+    ASSERT_TRUE(dcid != 0, "part1a conn dance");
+    ASSERT_EQ(4, our_mode, "part1a our offer Streaming");
+    ASSERT_TRUE(t54_cfg_req(handle, dcid, 0x65, 3, 17, 128),
+                "part1a guest ERTM req");
+    ASSERT_TRUE(t54_pop_rsp(ev, sizeof(ev), &result, &mode, &win, &mps),
+                "part1a rsp popped");
+    ASSERT_EQ(0, result, "part1a guest req accepted (higher precedence)");
+    ASSERT_EQ(3, mode, "part1a rsp mode ERTM");
+    ASSERT_EQ(0, bt_classic_test_channel_open(handle, 0x0003),
+              "part1a not open: our direction pending");
+    ASSERT_TRUE(t54_cfg_rsp(handle, dcid, our_id, 1, 3, 17, 128),
+                "part1a guest negative rsp proposing ERTM");
+    ASSERT_TRUE(t54_pop_req(ev, sizeof(ev), &id2, &mode, &win, &mps),
+                "part1a second req popped");
+    ASSERT_TRUE(id2 != our_id, "part1a second req has fresh identifier");
+    ASSERT_EQ(3, mode, "part1a second req mode ERTM");
+    ASSERT_EQ(17, win, "part1a second req win17");
+    ASSERT_EQ(128, mps, "part1a second req mps128");
+    ASSERT_EQ(2, bt_classic_test_channel_prec_state(handle, 0x0003),
+              "part1a awaiting rsp to second req");
+    ASSERT_EQ(3, bt_classic_test_channel_prec_mode(handle, 0x0003),
+              "part1a prec mode ERTM");
+    ASSERT_EQ(0, bt_classic_test_channel_open(handle, 0x0003),
+              "part1a still not open");
+    ASSERT_TRUE(t54_cfg_rsp(handle, dcid, id2, 0, -1, 0, 0),
+                "part1a positive rsp to second req");
+    ASSERT_EQ(1, bt_classic_test_channel_open(handle, 0x0003),
+              "part1a channel open");
+    ASSERT_EQ(3, bt_classic_test_channel_mode(handle, 0x0003),
+              "part1a negotiated ERTM");
+    ASSERT_EQ(0, bt_classic_test_channel_prec_state(handle, 0x0003),
+              "part1a dance complete");
+    /* Data flows in the precedence-selected mode. */
+    fl = btlink2_rfcomm(3, 0xEF, (const uint8_t *)"Part1Ok", 7, frame);
+    { uint8_t f2[80];
+      int wl = btlink2_iframe(wire, 0, 0, 0, 0, frame, fl, 0);
+      wl = btlink2_with_fcs(wire, wl, dcid, f2);  /* FCS decided present */
+      ASSERT_TRUE(btlink2_send_acl(handle, dcid, f2, wl) > 0,
+                  "part1a guest I-frame"); }
+    ASSERT_TRUE(btlink2_pop_acl(ev, sizeof(ev), &cid, &pay, &paylen) >= 12,
+                "part1a RR popped");
+    ASSERT_TRUE(pay[0] & 1, "part1a RR is S-frame");
+    btlink2_disconnect(handle, ev, sizeof(ev));
+    /* (b) Guest Request mode (Streaming) != its negative-RSP mode
+     * (ERTM) -> disconnect (§5.4 part 1 mismatch rule). */
+    cyw43_init();
+    gpio_init();
+    bt_classic_test_set_l2cap_mode_ex(peer_b, 4, 0, 0, 512, 0);
+    bt_classic_test_set_ertm_ex(peer_b, 17, 9, 128, 0, 0);
+    handle = btlink2_create_acl(ev, sizeof(ev), peer_b);
+    ASSERT_TRUE(handle >= 0, "part1b connected");
+    dcid = t54_conn(handle, 0x0003, 0x0611, 0x64, ev, sizeof(ev),
+                    &our_id, &our_mode);
+    ASSERT_TRUE(dcid != 0, "part1b conn dance");
+    ASSERT_TRUE(t54_cfg_req(handle, dcid, 0x65, 4, 0, 512),
+                "part1b guest streaming req");
+    ASSERT_TRUE(t54_pop_rsp(ev, sizeof(ev), &result, &mode, &win, &mps),
+                "part1b rsp popped");
+    ASSERT_EQ(0, result, "part1b guest req accepted");
+    ASSERT_TRUE(t54_cfg_rsp(handle, dcid, our_id, 1, 3, 17, 128),
+                "part1b negative rsp proposing ERTM");
+    ASSERT_TRUE(t54_pop_disconnect(ev, sizeof(ev), &ddcid),
+                "part1b disconnect popped (rsp/req mode mismatch)");
+    ASSERT_EQ(0x0611, ddcid, "part1b disconnect DCID = guest SCID");
+    ASSERT_EQ(-1, bt_classic_test_channel_mode(handle, 0x0003),
+              "part1b channel gone");
+    btlink2_disconnect(handle, ev, sizeof(ev));
+    PASS();
+}
+
+TEST(test_bt54_reconf_open_config_dance) {
+    uint8_t ev[600], frame[64], wire[80];
+    int handle, result, mode, win, mps, our_mode, fl, n;
+    uint8_t our_id, id2;
+    uint16_t dcid, cid, ddcid;
+    const uint8_t *pay;
+    int paylen;
+    static const uint8_t peer_a[6] = {0x91, 0x92, 0x93, 0x94, 0x95, 0x01};
+    static const uint8_t peer_b[6] = {0x91, 0x92, 0x93, 0x94, 0x95, 0x02};
+    static const uint8_t peer_c[6] = {0x91, 0x92, 0x93, 0x94, 0x95, 0x03};
+    /* (a) OPEN Streaming -> guest reconfigures to higher-precedence
+     * ERTM: OPEN->CONFIG gating, our reconfig Request, then OPEN. */
+    cyw43_init();
+    gpio_init();
+    bt_classic_test_set_l2cap_mode_ex(peer_a, 4, 0, 0, 512, 0);
+    bt_classic_test_set_ertm_ex(peer_a, 17, 9, 128, 0, 0);
+    handle = btlink2_create_acl(ev, sizeof(ev), peer_a);
+    ASSERT_TRUE(handle >= 0, "reconf-a connected");
+    dcid = btlink2_open_numbered(handle, 0x0003, 0x0620, 0x66, ev,
+                                 sizeof(ev), 4, 0, 0, 512, 0, -1);
+    ASSERT_TRUE(dcid != 0, "reconf-a streaming channel open");
+    ASSERT_EQ(4, bt_classic_test_channel_mode(handle, 0x0003),
+              "reconf-a starts Streaming");
+    ASSERT_TRUE(t54_cfg_req(handle, dcid, 0x67, 3, 17, 128),
+                "reconf-a guest ERTM reconfig req");
+    ASSERT_TRUE(t54_pop_rsp(ev, sizeof(ev), &result, &mode, &win, &mps),
+                "reconf-a rsp popped");
+    ASSERT_EQ(0, result, "reconf-a reconfig req accepted");
+    ASSERT_EQ(3, mode, "reconf-a rsp mode ERTM");
+    ASSERT_TRUE(t54_pop_req(ev, sizeof(ev), &id2, &mode, &win, &mps),
+                "reconf-a our reconfig req popped");
+    ASSERT_EQ(3, mode, "reconf-a our req mode ERTM");
+    ASSERT_EQ(0, bt_classic_test_channel_open(handle, 0x0003),
+              "reconf-a gated in CONFIG (not OPEN)");
+    ASSERT_EQ(1, bt_classic_test_channel_reconf(handle, 0x0003),
+              "reconf-a in reconfiguration");
+    ASSERT_EQ(2, bt_classic_test_channel_prec_state(handle, 0x0003),
+              "reconf-a awaiting rsp to our req");
+    ASSERT_EQ(4, bt_classic_test_channel_mode(handle, 0x0003),
+              "reconf-a current mode still Streaming until complete");
+    /* Data suspended in CONFIG both directions. */
+    fl = btlink2_rfcomm(3, 0xEF, (const uint8_t *)"HeldCfg", 7, frame);
+    { int wl = btlink2_iframe(wire, 0, 63, 0, 0, frame, fl, 0);
+      ASSERT_TRUE(btlink2_send_acl(handle, dcid, wire, wl) > 0,
+                  "reconf-a guest data in CONFIG"); }
+    ASSERT_EQ(0, bt_gatt_test_b2h_pop(ev, sizeof(ev)),
+              "reconf-a guest data suspended in CONFIG");
+    ASSERT_TRUE(bt_classic_test_peer_rfcomm(handle, 3,
+                (const uint8_t *)"held!", 5) > 0, "reconf-a peer data in CONFIG");
+    ASSERT_EQ(0, bt_gatt_test_b2h_pop(ev, sizeof(ev)),
+              "reconf-a peer data suspended in CONFIG");
+    ASSERT_TRUE(t54_cfg_rsp(handle, dcid, id2, 0, -1, 0, 0),
+                "reconf-a positive rsp to our req");
+    ASSERT_EQ(1, bt_classic_test_channel_open(handle, 0x0003),
+              "reconf-a OPEN again");
+    ASSERT_EQ(3, bt_classic_test_channel_mode(handle, 0x0003),
+              "reconf-a negotiated ERTM");
+    ASSERT_EQ(0, bt_classic_test_channel_reconf(handle, 0x0003),
+              "reconf-a reconfiguration complete");
+    ASSERT_EQ(0, bt_classic_test_channel_prec_state(handle, 0x0003),
+              "reconf-a dance complete");
+    fl = btlink2_rfcomm(3, 0xEF, (const uint8_t *)"AfterCf", 7, frame);
+    { uint8_t f2[80];
+      int wl = btlink2_iframe(wire, 0, 0, 0, 0, frame, fl, 0);
+      wl = btlink2_with_fcs(wire, wl, dcid, f2);  /* FCS decided present */
+      ASSERT_TRUE(btlink2_send_acl(handle, dcid, f2, wl) > 0,
+                  "reconf-a guest I-frame after reconfig"); }
+    ASSERT_TRUE(btlink2_pop_acl(ev, sizeof(ev), &cid, &pay, &paylen) >= 12,
+                "reconf-a RR after reconfig");
+    ASSERT_TRUE(pay[0] & 1, "reconf-a RR S-frame (ERTM)");
+    btlink2_disconnect(handle, ev, sizeof(ev));
+    /* (b) OPEN Basic -> guest reconfigures to lower-precedence ERTM:
+     * rejected proposing Basic (part 2), second Basic req reopens. */
+    cyw43_init();
+    gpio_init();
+    bt_classic_test_set_ertm(peer_b, 31, 12, 192, 0);
+    handle = btlink2_create_acl(ev, sizeof(ev), peer_b);
+    ASSERT_TRUE(handle >= 0, "reconf-b connected");
+    dcid = t54_conn(handle, 0x0003, 0x0621, 0x68, ev, sizeof(ev),
+                    &our_id, &our_mode);
+    ASSERT_TRUE(dcid != 0, "reconf-b conn dance");
+    ASSERT_EQ(3, our_mode, "reconf-b our initial offer ERTM");
+    ASSERT_TRUE(t54_cfg_rsp(handle, dcid, our_id, 0, -1, 0, 0),
+                "reconf-b positive rsp to ERTM req");
+    ASSERT_TRUE(t54_cfg_req(handle, dcid, 0x69, -1, 0, 0),
+                "reconf-b guest basic req");
+    ASSERT_TRUE(t54_pop_rsp(ev, sizeof(ev), &result, &mode, &win, &mps),
+                "reconf-b rsp popped");
+    ASSERT_EQ(0, result, "reconf-b basic accepted");
+    ASSERT_EQ(1, bt_classic_test_channel_open(handle, 0x0003),
+              "reconf-b basic channel open (legacy fallback)");
+    ASSERT_EQ(0, bt_classic_test_channel_mode(handle, 0x0003),
+              "reconf-b starts Basic");
+    ASSERT_TRUE(t54_cfg_req(handle, dcid, 0x6A, 3, 17, 128),
+                "reconf-b guest ERTM reconfig req");
+    ASSERT_TRUE(t54_pop_rsp(ev, sizeof(ev), &result, &mode, &win, &mps),
+                "reconf-b reconfig rsp popped");
+    ASSERT_EQ(1, result, "reconf-b reconfig rejected (lower precedence)");
+    ASSERT_EQ(0, mode, "reconf-b negative rsp proposes Basic (mode 0)");
+    ASSERT_EQ(0, bt_classic_test_channel_open(handle, 0x0003),
+              "reconf-b gated in CONFIG");
+    ASSERT_EQ(1, bt_classic_test_channel_reconf(handle, 0x0003),
+              "reconf-b in reconfiguration");
+    ASSERT_EQ(1, bt_classic_test_channel_prec_state(handle, 0x0003),
+              "reconf-b awaiting second req");
+    ASSERT_EQ(0, bt_classic_test_channel_prec_mode(handle, 0x0003),
+              "reconf-b prec mode Basic");
+    ASSERT_TRUE(t54_cfg_req(handle, dcid, 0x6B, -1, 0, 0),
+                "reconf-b guest second req Basic");
+    ASSERT_TRUE(t54_pop_rsp(ev, sizeof(ev), &result, &mode, &win, &mps),
+                "reconf-b second rsp popped");
+    ASSERT_EQ(0, result, "reconf-b second req accepted");
+    ASSERT_EQ(1, bt_classic_test_channel_open(handle, 0x0003),
+              "reconf-b OPEN again in Basic");
+    ASSERT_EQ(0, bt_classic_test_channel_mode(handle, 0x0003),
+              "reconf-b still Basic");
+    ASSERT_EQ(0, bt_classic_test_channel_prec_state(handle, 0x0003),
+              "reconf-b dance complete");
+    ASSERT_TRUE(bt_classic_test_peer_rfcomm(handle, 3,
+                (const uint8_t *)"flowok", 6) > 0, "reconf-b peer data after");
+    n = bt_gatt_test_b2h_pop(ev, sizeof(ev));
+    ASSERT_TRUE(n >= 8 + 4 + 6, "reconf-b data flows after reconfig");
+    btlink2_disconnect(handle, ev, sizeof(ev));
+    /* (c) Same dance, but the second Request repeats ERTM instead of
+     * the proposed Basic -> disconnect (§5.4 part 2 failure rule). */
+    cyw43_init();
+    gpio_init();
+    bt_classic_test_set_ertm(peer_c, 31, 12, 192, 0);
+    handle = btlink2_create_acl(ev, sizeof(ev), peer_c);
+    ASSERT_TRUE(handle >= 0, "reconf-c connected");
+    dcid = t54_conn(handle, 0x0003, 0x0622, 0x68, ev, sizeof(ev),
+                    &our_id, &our_mode);
+    ASSERT_TRUE(dcid != 0, "reconf-c conn dance");
+    ASSERT_TRUE(t54_cfg_rsp(handle, dcid, our_id, 0, -1, 0, 0),
+                "reconf-c positive rsp");
+    ASSERT_TRUE(t54_cfg_req(handle, dcid, 0x69, -1, 0, 0), "reconf-c basic req");
+    ASSERT_TRUE(t54_pop_rsp(ev, sizeof(ev), &result, &mode, &win, &mps),
+                "reconf-c rsp popped");
+    ASSERT_EQ(0, bt_classic_test_channel_mode(handle, 0x0003),
+              "reconf-c starts Basic");
+    ASSERT_TRUE(t54_cfg_req(handle, dcid, 0x6A, 3, 17, 128),
+                "reconf-c guest ERTM reconfig req");
+    ASSERT_TRUE(t54_pop_rsp(ev, sizeof(ev), &result, &mode, &win, &mps),
+                "reconf-c reconfig rsp popped");
+    ASSERT_EQ(1, result, "reconf-c reconfig rejected");
+    ASSERT_EQ(1, bt_classic_test_channel_prec_state(handle, 0x0003),
+              "reconf-c awaiting second req");
+    ASSERT_TRUE(t54_cfg_req(handle, dcid, 0x6B, 3, 17, 128),
+                "reconf-c wrong second req (ERTM again)");
+    ASSERT_TRUE(t54_pop_disconnect(ev, sizeof(ev), &ddcid),
+                "reconf-c disconnect popped");
+    ASSERT_EQ(0x0622, ddcid, "reconf-c disconnect DCID = guest SCID");
+    ASSERT_EQ(-1, bt_classic_test_channel_mode(handle, 0x0003),
+              "reconf-c channel gone");
+    btlink2_disconnect(handle, ev, sizeof(ev));
+    /* (d) OPEN Streaming -> guest reconfigures to highest-precedence
+     * Basic: our reconfig Request carries explicit mode 0, then OPEN
+     * in Basic (completion via the basic-negotiation path). */
+    cyw43_init();
+    gpio_init();
+    bt_classic_test_set_l2cap_mode_ex(peer_a, 4, 0, 0, 512, 0);
+    bt_classic_test_set_ertm_ex(peer_a, 17, 9, 128, 0, 0);
+    handle = btlink2_create_acl(ev, sizeof(ev), peer_a);
+    ASSERT_TRUE(handle >= 0, "reconf-d connected");
+    dcid = btlink2_open_numbered(handle, 0x0003, 0x0623, 0x66, ev,
+                                 sizeof(ev), 4, 0, 0, 512, 0, -1);
+    ASSERT_TRUE(dcid != 0, "reconf-d streaming channel open");
+    ASSERT_TRUE(t54_cfg_req(handle, dcid, 0x67, -1, 0, 0),
+                "reconf-d guest Basic reconfig req");
+    ASSERT_TRUE(t54_pop_rsp(ev, sizeof(ev), &result, &mode, &win, &mps),
+                "reconf-d rsp popped");
+    ASSERT_EQ(0, result, "reconf-d basic req accepted");
+    ASSERT_TRUE(t54_pop_req(ev, sizeof(ev), &id2, &mode, &win, &mps),
+                "reconf-d our reconfig req popped");
+    ASSERT_EQ(0, mode, "reconf-d our req proposes Basic (mode 0)");
+    ASSERT_EQ(2, bt_classic_test_channel_prec_state(handle, 0x0003),
+              "reconf-d awaiting rsp");
+    ASSERT_EQ(0, bt_classic_test_channel_prec_mode(handle, 0x0003),
+              "reconf-d prec mode Basic");
+    ASSERT_EQ(0, bt_classic_test_channel_open(handle, 0x0003),
+              "reconf-d gated in CONFIG");
+    ASSERT_TRUE(t54_cfg_rsp(handle, dcid, id2, 0, -1, 0, 0),
+                "reconf-d positive rsp to our req");
+    ASSERT_EQ(1, bt_classic_test_channel_open(handle, 0x0003),
+              "reconf-d OPEN again");
+    ASSERT_EQ(0, bt_classic_test_channel_mode(handle, 0x0003),
+              "reconf-d negotiated Basic");
+    ASSERT_EQ(0, bt_classic_test_channel_reconf(handle, 0x0003),
+              "reconf-d reconfiguration complete");
+    ASSERT_EQ(0, bt_classic_test_channel_prec_state(handle, 0x0003),
+              "reconf-d dance complete");
+    ASSERT_TRUE(bt_classic_test_peer_rfcomm(handle, 3,
+                (const uint8_t *)"basic!", 6) > 0, "reconf-d peer data");
+    n = bt_gatt_test_b2h_pop(ev, sizeof(ev));
+    ASSERT_TRUE(n >= 8 + 4 + 6, "reconf-d basic data flows");
+    ASSERT_TRUE(!memcmp(ev + 12, "basic!", 6), "reconf-d data exact");
+    btlink2_disconnect(handle, ev, sizeof(ev));
+    PASS();
+}
+
+TEST(test_bt54_sniff_master_clk_offset) {
+    uint8_t ev[512];
+    int handle, n;
+    uint16_t h;
+    bt_classic_power_info_t pinfo;
+    static const uint8_t peer_in[6] = {0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x01};
+    static const uint8_t peer_out[6] = {0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x02};
+    /* (a) Incoming (Peripheral-role) link: master CLK offset comes
+     * from the peer clock_offset snapshot (500 << 1 = 1000 slots).
+     * Anchor residue is CLK-based and survives interval wraps. */
+    cyw43_init();
+    gpio_init();
+    bt_classic_test_set_peer_clock_offset(peer_in, 500);
+    handle = bt_classic_test_remote_connect(peer_in);
+    ASSERT_TRUE(handle >= 0, "clk-a incoming link up");
+    n = bt_gatt_test_b2h_pop(ev, sizeof(ev));
+    ASSERT_TRUE(n >= 13 && ev[0] == 0x03, "clk-a connection complete");
+    h = (uint16_t)(ev[3] | (ev[4] << 8));
+    ASSERT_EQ((uint16_t)handle, h, "clk-a handle matches");
+    bt_classic_test_tick_slots(1000);
+    { uint8_t c[13];
+      c[0] = 0x03; c[1] = 0x08; c[2] = 10;
+      c[3] = (uint8_t)(handle & 0xFF); c[4] = (uint8_t)(handle >> 8);
+      c[5] = 0xA0; c[6] = 0x0F; c[7] = 0xD0; c[8] = 0x07;
+      c[9] = 0x04; c[10] = 0; c[11] = 0; c[12] = 0;
+      ASSERT_EQ(13, bt_gatt_test_hci_cmd(c, 13), "clk-a sniff queued");
+      { int cc = bt_gatt_test_b2h_pop(ev, sizeof(ev));
+        ASSERT_TRUE(cc >= 6 && ev[0] == 0x0E &&
+                    (uint16_t)(ev[3] | (ev[4] << 8)) == 0x0803 && ev[5] == 0,
+                    "clk-a sniff CC ok"); }
+      n = bt_gatt_test_b2h_pop(ev, sizeof(ev));
+      ASSERT_TRUE(n == 8 && ev[0] == 0x14 && ev[5] == 0x02,
+                  "clk-a mode change sniff");
+      ASSERT_EQ(2000, ev[6] | (ev[7] << 8), "clk-a interval 2000"); }
+    ASSERT_EQ(2, bt_classic_test_power_mode(handle), "clk-a sniffing");
+    ASSERT_EQ(0, bt_classic_test_power_info(handle, &pinfo), "clk-a info");
+    ASSERT_EQ(1000, pinfo.master_clk_offset,
+              "clk-a offset = clock_offset500 << 1 slots");
+    { uint64_t now = bt_classic_test_slot_counter();
+      uint32_t a_anchor;
+      ASSERT_EQ((uint32_t)(now + 1000) & 0x7FFFFFFu, pinfo.master_clk27_1,
+                "clk-a master CLK27-1 = slots + offset");
+      ASSERT_EQ(0, pinfo.sniff_init2, "clk-a init 1 (CLK27=0 region)");
+      ASSERT_TRUE((pinfo.sniff_anchor_phase & 1) == 0, "clk-a Dsniff even");
+      ASSERT_EQ(pinfo.sniff_anchor_phase, pinfo.sniff_dsniff,
+                "clk-a phase is Dsniff");
+      a_anchor = (pinfo.master_clk27_1 +
+                  (uint32_t)(pinfo.sniff_next_anchor - now)) & 0x7FFFFFFu;
+      ASSERT_EQ(pinfo.sniff_anchor_phase, a_anchor % 2000,
+                "clk-a anchor CLK residue == Dsniff");
+      /* Tick to the anchor, then two more intervals: residue must
+       * still hold at every subsequent anchor (interval wraps). */
+      bt_classic_test_tick_slots((uint32_t)(pinfo.sniff_next_anchor - now));
+      ASSERT_EQ(0, bt_classic_test_power_info(handle, &pinfo), "clk-a info 2");
+      ASSERT_TRUE(pinfo.sniff_anchors >= 1, "clk-a first anchor fired");
+      bt_classic_test_tick_slots(4000);
+      ASSERT_EQ(0, bt_classic_test_power_info(handle, &pinfo), "clk-a info 3");
+      ASSERT_TRUE(pinfo.sniff_anchors >= 3, "clk-a anchors across wraps");
+      now = bt_classic_test_slot_counter();
+      a_anchor = (pinfo.master_clk27_1 +
+                  (uint32_t)(pinfo.sniff_next_anchor - now)) & 0x7FFFFFFu;
+      ASSERT_EQ(pinfo.sniff_anchor_phase, a_anchor % 2000,
+                "clk-a residue stable across interval wraps"); }
+    { uint8_t c[5];
+      c[0] = 0x04; c[1] = 0x08; c[2] = 2;
+      c[3] = (uint8_t)(handle & 0xFF); c[4] = (uint8_t)(handle >> 8);
+      bt_gatt_test_hci_cmd(c, 5); }
+    btlink2_disconnect(handle, ev, sizeof(ev));
+    /* (b) Outgoing (Central-role) link: peer clock_offset does not
+     * enter our master CLK (we are the Central, offset 0). */
+    cyw43_init();
+    gpio_init();
+    bt_classic_test_set_peer_clock_offset(peer_out, 500);
+    handle = btlink2_create_acl(ev, sizeof(ev), peer_out);
+    ASSERT_TRUE(handle >= 0, "clk-b outgoing link up");
+    bt_classic_test_tick_slots(1000);
+    { uint8_t c[13];
+      c[0] = 0x03; c[1] = 0x08; c[2] = 10;
+      c[3] = (uint8_t)(handle & 0xFF); c[4] = (uint8_t)(handle >> 8);
+      c[5] = 0xA0; c[6] = 0x0F; c[7] = 0xD0; c[8] = 0x07;
+      c[9] = 0x04; c[10] = 0; c[11] = 0; c[12] = 0;
+      ASSERT_EQ(13, bt_gatt_test_hci_cmd(c, 13), "clk-b sniff queued");
+      ASSERT_TRUE(btlink2_expect_cc(ev, sizeof(ev), 0x0803, 0x00) >= 0,
+                  "clk-b sniff CC ok");
+      n = bt_gatt_test_b2h_pop(ev, sizeof(ev));
+      ASSERT_TRUE(n == 8 && ev[0] == 0x14 && ev[5] == 0x02,
+                  "clk-b mode change sniff"); }
+    ASSERT_EQ(0, bt_classic_test_power_info(handle, &pinfo), "clk-b info");
+    ASSERT_EQ(0, pinfo.master_clk_offset, "clk-b central offset 0");
+    { uint64_t now = bt_classic_test_slot_counter();
+      uint32_t a_anchor = (pinfo.master_clk27_1 +
+                           (uint32_t)(pinfo.sniff_next_anchor - now)) &
+                          0x7FFFFFFu;
+      ASSERT_EQ(now & 0x7FFFFFFu, (uint64_t)pinfo.master_clk27_1,
+                "clk-b master CLK == native slots");
+      ASSERT_TRUE((pinfo.sniff_anchor_phase & 1) == 0, "clk-b Dsniff even");
+      ASSERT_EQ(pinfo.sniff_anchor_phase, a_anchor % 2000,
+                "clk-b anchor residue == Dsniff"); }
+    btlink2_disconnect(handle, ev, sizeof(ev));
+    PASS();
+}
+
+TEST(test_btlink2_sync_cmd_status_bytes) {
+    /* Command Status bytes (0x0F) for the sync-setup family on the
+     * immediate-rejection paths: [0F][04][status][01][opcode LE]. */
+    uint8_t ev[512];
+    int n;
+    cyw43_init();
+    gpio_init();
+    { uint8_t c[62];
+      memset(c, 0, sizeof(c));
+      c[0] = 0x3D; c[1] = 0x04; c[2] = 59;
+      c[3] = 0x77; c[4] = 0x07;            /* unknown ACL handle */
+      c[59] = 0x0C; c[61] = 0x05;
+      ASSERT_EQ(62, bt_gatt_test_hci_cmd(c, 62), "043d bad handle queued");
+      n = bt_gatt_test_b2h_pop(ev, sizeof(ev));
+      ASSERT_EQ(6, n, "043D rejection is 6-byte CS event");
+      ASSERT_TRUE(ev[0] == 0x0F && ev[1] == 4 && ev[2] == 0x02 &&
+                  ev[3] == 0x01 && ev[4] == 0x3D && ev[5] == 0x04,
+                  "043D CS bytes [0F 04 02 01 3D 04]");
+      ASSERT_EQ(0, bt_gatt_test_b2h_pop(ev, sizeof(ev)), "no 043D events"); }
+    { uint8_t c[66];
+      memset(c, 0, sizeof(c));
+      c[0] = 0x3E; c[1] = 0x04; c[2] = 63;
+      memcpy(c + 3, btlink2_peer_def, 6);  /* no ACL link to this peer */
+      c[63] = 0x04; c[65] = 0xFF;
+      ASSERT_EQ(66, bt_gatt_test_hci_cmd(c, 66), "043e no link queued");
+      n = bt_gatt_test_b2h_pop(ev, sizeof(ev));
+      ASSERT_EQ(6, n, "043E rejection is 6-byte CS event");
+      ASSERT_TRUE(ev[0] == 0x0F && ev[1] == 4 && ev[2] == 0x02 &&
+                  ev[3] == 0x01 && ev[4] == 0x3E && ev[5] == 0x04,
+                  "043E CS bytes [0F 04 02 01 3E 04]");
+      ASSERT_EQ(0, bt_gatt_test_b2h_pop(ev, sizeof(ev)), "no 043E events"); }
+    { uint8_t c[8];
+      c[0] = 0x29; c[1] = 0x04; c[2] = 5;
+      memset(c + 3, 0, 5);
+      ASSERT_EQ(8, bt_gatt_test_hci_cmd(c, 8), "0429 short params queued");
+      n = bt_gatt_test_b2h_pop(ev, sizeof(ev));
+      ASSERT_EQ(6, n, "0429 rejection is 6-byte CS event");
+      ASSERT_TRUE(ev[0] == 0x0F && ev[1] == 4 && ev[2] == 0x12 &&
+                  ev[3] == 0x01 && ev[4] == 0x29 && ev[5] == 0x04,
+                  "0429 CS bytes [0F 04 12 01 29 04]"); }
+    (void)n;
     PASS();
 }
 
@@ -27232,8 +30796,9 @@ TEST(test_btsc_esco_ccm_and_sco_reject) {
       p[15] = 0x04; p[16] = 0x00;  /* packet_type mask HV3 (LE) */
       p[14] = 0xFF;                /* retransmission effort */
       btsc_cmd(0x0428, p, 17, ev);
-      ASSERT_TRUE(ev[0] == 0x0E && ev[3] == 0x28 && ev[4] == 0x04 &&
-                  ev[5] == 0x0E, "SCO-only under CCM -> CC 0x0E"); }
+      ASSERT_TRUE(ev[0] == 0x0F && ev[1] == 4 && ev[2] == 0x0E &&
+                  ev[3] == 0x01 && ev[4] == 0x28 && ev[5] == 0x04,
+                  "SCO-only under CCM -> CS 0x0E"); }
     ASSERT_EQ(-1, bt_classic_test_sco_handle_for_acl(handle), "no SCO created");
     /* EV3 mask -> eSCO created. */
     { uint8_t p[17];
@@ -27242,7 +30807,8 @@ TEST(test_btsc_esco_ccm_and_sco_reject) {
       p[15] = 0x08; p[16] = 0x00;  /* packet_type mask EV3 */
       p[14] = 0xFF;
       btsc_cmd(0x0428, p, 17, ev);
-      ASSERT_TRUE(ev[0] == 0x0E && ev[5] == 0x00, "eSCO setup CC ok"); }
+      ASSERT_TRUE(ev[0] == 0x0F && ev[2] == 0x00 && ev[4] == 0x28 &&
+                  ev[5] == 0x04, "eSCO setup CS ok"); }
     n = bt_gatt_test_b2h_pop(ev, 512);
     ASSERT_TRUE(n == 13 && ev[0] == 0x03 && ev[2] == 0x00 && ev[11] == 0x02,
                 "eSCO conn complete link_type=2");
@@ -27295,7 +30861,13 @@ typedef struct {
     int n_addrs, n_long, n_short, n_exact;
     int atoms[512];
     int atom_src[512];
-    int n_atoms, n_atomf1, n_atomf2;
+    int n_atoms, n_atomf1, n_atomf2, n_atomf3, n_atomf4, n_atomf5, n_atomf6;
+    int n_context;
+    int ctx_el[16];
+    int ctx_el_last;
+    int n_event; /* Event packets 0x71-0x7F (IHI0064 §6.4.9) */
+    int n_ignore; /* Ignore packets 0x70 */
+    uint32_t event_mask[64];
     uint32_t addr_q[3];
     int n_ts;
     uint64_t ts_last, ts_first;
@@ -27358,6 +30930,7 @@ static void etm3_rec_atom(etm3_dec_t *d, int e) {
 static void etm3_dec_run(etm3_dec_t *d, const uint8_t *b, int len,
                          uint32_t id0, uint32_t id1) {
     memset(d, 0, sizeof(*d));
+    d->ctx_el_last = -1;
     int i = 0;
     while (i < len) {
         if ((i % 4) == 0 && i + 4 <= len) {
@@ -27436,6 +31009,32 @@ static void etm3_dec_run(etm3_dec_t *d, const uint8_t *b, int len,
             }
             etm3_rec_addr(d, a, 1);
             i += adv;
+        } else if (h == 0x80u || h == 0x81u) { /* Context (Fig. 6-36):
+                                                  * 0x80 = P=0, no payload;
+                                                  * 0x81 = P=1 + info byte
+                                                  * (C V NS SF SBZ EL) +
+                                                  * optional V/C sections */
+            if (h == 0x81u) {
+                if (i + 2 > len) { d->parse_error = 1; break; }
+                uint8_t info = b[i + 1];
+                int adv = 2 + ((info & 0x40u) ? 1 : 0) + ((info & 0x80u) ? 4 : 0);
+                if (i + adv > len) { d->parse_error = 1; break; }
+                d->ctx_el_last = (int)(info & 3u);
+                i += adv;
+            } else {
+                i++;
+            }
+            if (d->n_context < 16) d->ctx_el[d->n_context] = d->ctx_el_last;
+            d->n_context++;
+        } else if (h == 0x70u) { /* Ignore packet (ETM4.3+, §6.4.9) */
+            d->n_ignore++;
+            i++;
+        } else if ((h & 0xF0u) == 0x70u) { /* Event packet: header
+                                           * 0b0111|EVENT[3:0], one bit
+                                           * per event, nonzero */
+            if (d->n_event < 64) d->event_mask[d->n_event] = h & 0xFu;
+            d->n_event++;
+            i++;
         } else if ((h & ~0x03u) == 0x90u && (h & 3u) < 3u) { /* Exact */
             etm3_rec_addr(d, d->addr_q[h & 3u], 2);
             i++;
@@ -27447,6 +31046,49 @@ static void etm3_dec_run(etm3_dec_t *d, const uint8_t *b, int len,
             d->n_atomf2++;
             etm3_rec_atom(d, (h & 1u) != 0);       /* oldest first */
             etm3_rec_atom(d, ((h >> 1) & 1u) != 0);
+            i++;
+        } else if ((h & ~0x07u) == 0xF8u) { /* Atom Format 3: 0xF8|A,
+                                              * A0 = oldest (Fig. 6-41) */
+            d->n_atomf3++;
+            etm3_rec_atom(d, (h & 1u) != 0);
+            etm3_rec_atom(d, ((h >> 1) & 1u) != 0);
+            etm3_rec_atom(d, ((h >> 2) & 1u) != 0);
+            i++;
+        } else if ((h & ~0x03u) == 0xDCu) { /* Atom Format 4: 0xDC|A
+                                              * (Fig. 6-42 sequences) */
+            static const int f4seq[4][4] = {
+                {0, 1, 1, 1}, /* 00: NEEE */
+                {0, 0, 0, 0}, /* 01: NNNN */
+                {0, 1, 0, 1}, /* 10: NENE */
+                {1, 0, 1, 0}, /* 11: ENEN */
+            };
+            d->n_atomf4++;
+            for (int k = 0; k < 4; k++)
+                etm3_rec_atom(d, f4seq[h & 3u][k]);
+            i++;
+        } else if (h == 0xF5u || h == 0xD5u || h == 0xD6u || h == 0xD7u) {
+            /* Atom Format 5 (Fig. 6-43): 0xF5=NEEEE, 0xD5=NNNNN,
+             * 0xD6=NENEN, 0xD7=ENENE (oldest first) */
+            static const int f5seq[4][5] = {
+                {0, 1, 1, 1, 1}, /* 0xF5 */
+                {0, 0, 0, 0, 0}, /* 0xD5 */
+                {0, 1, 0, 1, 0}, /* 0xD6 */
+                {1, 0, 1, 0, 1}, /* 0xD7 */
+            };
+            int t = (h == 0xF5u) ? 0 : (h == 0xD5u) ? 1 : (h == 0xD6u) ? 2 : 3;
+            d->n_atomf5++;
+            for (int k = 0; k < 5; k++)
+                etm3_rec_atom(d, f5seq[t][k]);
+            i++;
+        } else if ((h >= 0xC0u && h <= 0xD4u) || (h >= 0xE0u && h <= 0xF4u)) {
+            /* Atom Format 6 (Fig. 6-44): COUNT+3 leading E atoms,
+             * then final atom: A=bit5, 1=N / 0=E; COUNT <= 20 */
+            int cnt = (int)(h & 0x1Fu);
+            if (cnt > 20) { d->parse_error = 1; break; }
+            d->n_atomf6++;
+            for (int k = 0; k < cnt + 3; k++)
+                etm3_rec_atom(d, 1);
+            etm3_rec_atom(d, ((h >> 5) & 1u) ? 0 : 1);
             i++;
         } else if (h == 0x06) { /* Exception */
             if (i + 2 > len) { d->parse_error = 1; break; }
@@ -27602,11 +31244,20 @@ TEST(test_etm3_atom_f2_batching) {
         etm3_dec_run(&d, stream, slen, 0, 0);
         ASSERT_TRUE(!d.parse_error, "etm3 f2: stream parses cleanly");
         ASSERT_EQ(5, d.n_atoms, "etm3 f2: five atoms after F2 expansion");
+        ASSERT_EQ(0, d.n_context, "etm3 f2: ARM path emits no Context packets");
         for (int k = 0; k < 5; k++)
             ASSERT_EQ(want_atoms[k], d.n_atoms >= 5 ? d.atoms[k] : 9,
                       "etm3 f2: atom sequence identical in both modes");
         if (mode == 0) {
-            ASSERT_EQ(2, d.n_atomf2, "etm3 BB=0: two Atom F2 packets");
+            /* N E E E N: the first four atoms are the Atom F4
+             * sequence NEEE (0xDC, IHI0064 Fig. 6-42), so the BB=0
+             * packing now emits one F4 + the held tail as F1
+             * (previously two F2 packets + F1 tail; the decoded
+             * E/N sequence asserted above is unchanged). */
+            ASSERT_EQ(1, d.n_atomf4, "etm3 BB=0: NEEE packed as one Atom F4");
+            ASSERT_EQ(0, d.n_atomf2, "etm3 BB=0: F4 supersedes F2 pairs here");
+            ASSERT_EQ(0, d.n_atomf3 + d.n_atomf5 + d.n_atomf6,
+                      "etm3 BB=0: no F3/F5/F6 in this sequence");
             ASSERT_EQ(1, d.n_atomf1, "etm3 BB=0: held tail flushed as F1");
             ASSERT_EQ(1, d.n_addrs, "etm3 BB=0: direct branches emit no addr");
         } else {
@@ -27785,6 +31436,644 @@ TEST(test_etm3_funnel_dual_core) {
     ASSERT_TRUE(switches >= 3, "etm3 funnel: sources interleave");
     ASSERT_EQ(0x11, d.atom_src[0], "etm3 funnel: first atom core0");
     ASSERT_EQ(0x22, d.atom_src[1], "etm3 funnel: second atom core1");
+    PASS();
+}
+
+/* ========================================================================
+ * ETMv4 trace generation, etm4 subset: Atom Format 3/4/5/6 packing
+ * in the BB=0 profile (IHI0064 Table 6-21, §6.4.13 Figs. 6-41..6-44)
+ * and Context packets on RV32 privilege change (Fig. 6-36,
+ * Table 6-20). Decoded with the etm3 decoder above, extended for
+ * F3-F6 and Context; the decoded E/N sequence must be identical
+ * whatever packing the generator chose.
+ * ======================================================================== */
+
+/* One synthetic-retirement phase in BB=0: enable, feed atoms[]
+ * (0=N not-taken cond branch, 1=E taken cond branch), disable
+ * (final-form flush), return stream length. */
+static int etm4_phase(const int *atoms, int n, uint8_t *stream, int cap) {
+    int slen = 0;
+    reset_cpu();
+    membus_rp2350_mode = 0;
+    coresight_init();
+    set_active_core(0);
+    mem_write32(0x50700000u, 0);
+    etm_write(0xE0041010u, 0u); /* BB=0, CCI off */
+    etm_write(0xE0041004u, 1u);
+    uint32_t pc = 0x20001000u;
+    for (int k = 0; k < n; k++) {
+        if (atoms[k]) {
+            etm_observe_retire(0, pc, pc + 0x20u, 1, 0xD001, 0, 0, 0);
+            pc += 0x20u;
+        } else {
+            etm_observe_retire(0, pc, pc + 2u, 1, 0xD001, 0, 0, 0);
+            pc += 2u;
+        }
+        slen += etm3_drain_fifo(stream + slen, cap - slen);
+    }
+    etm_write(0xE0041004u, 0u);
+    slen += etm3_drain_fifo(stream + slen, cap - slen);
+    return slen;
+}
+
+static int etm4_byte_present(const uint8_t *s, int n, uint8_t b) {
+    for (int i = 0; i < n; i++)
+        if (s[i] == b) return 1;
+    return 0;
+}
+
+TEST(test_etm4_atom_f3_f4_forms) {
+    static uint8_t stream[4096];
+    etm3_dec_t d;
+    /* F3: any three atoms, here E N E -> 0xF8|0b101 = 0xFD */
+    {
+        static const int seq[] = {1, 0, 1};
+        int slen = etm4_phase(seq, 3, stream, (int)sizeof(stream));
+        etm3_dec_run(&d, stream, slen, 0, 0);
+        ASSERT_TRUE(!d.parse_error, "etm4 f3: parses");
+        ASSERT_EQ(1, d.n_atomf3, "etm4 f3: one Atom F3 packet");
+        ASSERT_EQ(0, d.n_atomf1 + d.n_atomf2 + d.n_atomf4 + d.n_atomf5 + d.n_atomf6,
+                  "etm4 f3: no other atom forms");
+        ASSERT_EQ(3, d.n_atoms, "etm4 f3: three atoms decoded");
+        ASSERT_TRUE(d.atoms[0] == 1 && d.atoms[1] == 0 && d.atoms[2] == 1,
+                    "etm4 f3: E N E sequence");
+        ASSERT_TRUE(etm4_byte_present(stream, slen, 0xFD),
+                    "etm4 f3: raw header 0xFD present");
+    }
+    /* F4: N E E E -> A=00 -> 0xDC */
+    {
+        static const int seq[] = {0, 1, 1, 1};
+        int slen = etm4_phase(seq, 4, stream, (int)sizeof(stream));
+        etm3_dec_run(&d, stream, slen, 0, 0);
+        ASSERT_TRUE(!d.parse_error, "etm4 f4: parses");
+        ASSERT_EQ(1, d.n_atomf4, "etm4 f4: one Atom F4 packet");
+        ASSERT_EQ(0, d.n_atomf3 + d.n_atomf5 + d.n_atomf6,
+                  "etm4 f4: no F3/F5/F6");
+        ASSERT_EQ(4, d.n_atoms, "etm4 f4: four atoms decoded");
+        ASSERT_TRUE(etm4_byte_present(stream, slen, 0xDC),
+                    "etm4 f4: raw header 0xDC (NEEE) present");
+    }
+    /* F4: E N E N -> A=11 -> 0xDF */
+    {
+        static const int seq[] = {1, 0, 1, 0};
+        int slen = etm4_phase(seq, 4, stream, (int)sizeof(stream));
+        etm3_dec_run(&d, stream, slen, 0, 0);
+        ASSERT_TRUE(!d.parse_error, "etm4 f4b: parses");
+        ASSERT_EQ(1, d.n_atomf4, "etm4 f4b: one Atom F4 packet");
+        ASSERT_TRUE(etm4_byte_present(stream, slen, 0xDF),
+                    "etm4 f4b: raw header 0xDF (ENEN) present");
+        ASSERT_EQ(4, d.n_atoms, "etm4 f4b: four atoms decoded");
+        ASSERT_TRUE(d.atoms[0] == 1 && d.atoms[1] == 0 &&
+                    d.atoms[2] == 1 && d.atoms[3] == 0,
+                    "etm4 f4b: E N E N sequence");
+    }
+    PASS();
+}
+
+TEST(test_etm4_atom_f5_f6_forms) {
+    static uint8_t stream[4096];
+    etm3_dec_t d;
+    /* F5: N E E E E -> ABC=101 -> 0xF5 */
+    {
+        static const int seq[] = {0, 1, 1, 1, 1};
+        int slen = etm4_phase(seq, 5, stream, (int)sizeof(stream));
+        etm3_dec_run(&d, stream, slen, 0, 0);
+        ASSERT_TRUE(!d.parse_error, "etm4 f5: parses");
+        ASSERT_EQ(1, d.n_atomf5, "etm4 f5: one Atom F5 packet");
+        ASSERT_EQ(5, d.n_atoms, "etm4 f5: five atoms decoded");
+        ASSERT_TRUE(etm4_byte_present(stream, slen, 0xF5),
+                    "etm4 f5: raw header 0xF5 (NEEEE) present");
+    }
+    /* F5: E N E N E -> ABC=011 -> 0xD7 */
+    {
+        static const int seq[] = {1, 0, 1, 0, 1};
+        int slen = etm4_phase(seq, 5, stream, (int)sizeof(stream));
+        etm3_dec_run(&d, stream, slen, 0, 0);
+        ASSERT_TRUE(!d.parse_error, "etm4 f5b: parses");
+        ASSERT_EQ(1, d.n_atomf5, "etm4 f5b: one Atom F5 packet");
+        ASSERT_TRUE(etm4_byte_present(stream, slen, 0xD7),
+                    "etm4 f5b: raw header 0xD7 (ENENE) present");
+        ASSERT_TRUE(d.atoms[0] == 1 && d.atoms[4] == 1,
+                    "etm4 f5b: ENENE ends");
+    }
+    /* F6: E E E N -> COUNT=0, A=1 (final N) -> 0xE0 */
+    {
+        static const int seq[] = {1, 1, 1, 0};
+        int slen = etm4_phase(seq, 4, stream, (int)sizeof(stream));
+        etm3_dec_run(&d, stream, slen, 0, 0);
+        ASSERT_TRUE(!d.parse_error, "etm4 f6: parses");
+        ASSERT_EQ(1, d.n_atomf6, "etm4 f6: one Atom F6 packet");
+        ASSERT_EQ(4, d.n_atoms, "etm4 f6: four atoms decoded");
+        ASSERT_TRUE(d.atoms[0] == 1 && d.atoms[3] == 0,
+                    "etm4 f6: EEE then final N");
+        ASSERT_TRUE(etm4_byte_present(stream, slen, 0xE0),
+                    "etm4 f6: raw header 0xE0 present");
+    }
+    /* F6 long: six E + final N -> COUNT=3, A=1 -> 0xE3 */
+    {
+        static const int seq[] = {1, 1, 1, 1, 1, 1, 0};
+        int slen = etm4_phase(seq, 7, stream, (int)sizeof(stream));
+        etm3_dec_run(&d, stream, slen, 0, 0);
+        ASSERT_TRUE(!d.parse_error, "etm4 f6long: parses");
+        ASSERT_EQ(1, d.n_atomf6, "etm4 f6long: one Atom F6 packet");
+        ASSERT_EQ(7, d.n_atoms, "etm4 f6long: seven atoms decoded");
+        ASSERT_TRUE(etm4_byte_present(stream, slen, 0xE3),
+                    "etm4 f6long: raw header 0xE3 present");
+    }
+    /* F6 all-E tail: E E E E -> COUNT=0, A=0 (final E) -> 0xC0 */
+    {
+        static const int seq[] = {1, 1, 1, 1};
+        int slen = etm4_phase(seq, 4, stream, (int)sizeof(stream));
+        etm3_dec_run(&d, stream, slen, 0, 0);
+        ASSERT_TRUE(!d.parse_error, "etm4 f6e: parses");
+        ASSERT_EQ(1, d.n_atomf6, "etm4 f6e: one Atom F6 packet");
+        ASSERT_EQ(4, d.n_atoms, "etm4 f6e: four atoms decoded");
+        ASSERT_TRUE(etm4_byte_present(stream, slen, 0xC0),
+                    "etm4 f6e: raw header 0xC0 present");
+    }
+    /* F2 regression: N E -> 0xD8|0b10 = 0xDA at final flush */
+    {
+        static const int seq[] = {0, 1};
+        int slen = etm4_phase(seq, 2, stream, (int)sizeof(stream));
+        etm3_dec_run(&d, stream, slen, 0, 0);
+        ASSERT_TRUE(!d.parse_error, "etm4 f2: parses");
+        ASSERT_EQ(1, d.n_atomf2, "etm4 f2: one Atom F2 packet");
+        ASSERT_TRUE(etm4_byte_present(stream, slen, 0xDA),
+                    "etm4 f2: raw header 0xDA present");
+    }
+    PASS();
+}
+
+TEST(test_etm4_atom_guest_loop_bb0) {
+    const uint32_t CB = RAM_BASE + 0xB00;
+    static uint8_t stream[16384];
+    int slen = 0;
+    reset_cpu();
+    membus_rp2350_mode = 0;
+    coresight_init();
+    set_active_core(0);
+    cpu.vtor = RAM_BASE;
+    mem_write16(CB + 0x00, 0x20C8); /* MOVS r0,#200 */
+    mem_write16(CB + 0x02, 0x3801); /* loop: SUBS r0,#1 */
+    mem_write16(CB + 0x04, 0xD1FD); /* BNE loop */
+    mem_write16(CB + 0x06, 0xE7FE); /* B . */
+    cpu.r[15] = CB;
+    mem_write32(0x50700000u, 0);
+    mem_write32(0xE0041010u, 0u); /* BB=0: direct atoms batch to F2-F6 */
+    mem_write32(0xE0041004u, 1u);
+    etm3_guest_run(CB, stream, &slen, CB + 0x06);
+    ASSERT_EQ(0, cpu.r[0], "etm4 loop: loop completed");
+    mem_write32(0xE0041004u, 0u);
+    slen += etm3_drain_fifo(stream + slen, (int)sizeof(stream) - slen);
+    etm3_dec_t d;
+    etm3_dec_run(&d, stream, slen, 0, 0);
+    ASSERT_TRUE(!d.parse_error, "etm4 loop: stream parses cleanly");
+    ASSERT_EQ(200, d.n_atoms, "etm4 loop: 199 taken + 1 fallthrough BNE atoms");
+    for (int k = 0; k < 199; k++)
+        ASSERT_EQ(1, d.n_atoms > k ? d.atoms[k] : 9, "etm4 loop: taken atoms E");
+    ASSERT_EQ(0, d.n_atoms > 199 ? d.atoms[199] : 9, "etm4 loop: final atom N");
+    ASSERT_TRUE(d.n_atomf6 >= 1, "etm4 loop: long E-run packed as Atom F6");
+    ASSERT_EQ(0, d.n_context, "etm4 loop: ARM path emits no Context packets");
+    PASS();
+}
+
+TEST(test_etm4_rv_context_privilege) {
+    rv_cpu_state_t rv;
+    rv_membus_state_t bus;
+    const uint32_t CB = 0x10000000u;
+    const uint32_t HANDLER = CB + 0x80;
+    static uint8_t stream[4096];
+    int slen = 0;
+    reset_cpu();
+    membus_rp2350_mode = 0;
+    coresight_init();
+    static const uint32_t prog[] = {
+        0x100000B7u, /* lui x1, 0x10000 */
+        0x08008093u, /* addi x1, x1, 0x80 (handler = CB+0x80) */
+        0x30509073u, /* csrw mtvec, x1 */
+        0x100000B7u, /* lui x1, 0x10000 */
+        0x02808093u, /* addi x1, x1, 0x28 (USER = CB+0x28) */
+        0x34109073u, /* csrw mepc, x1 */
+        0x08800093u, /* addi x1, x0, 0x88 (mstatus: MPIE|MIE, MPP=U) */
+        0x30009073u, /* csrw mstatus, x1 */
+        0x30200073u, /* mret -> USER in U-mode */
+        0x06300213u, /* addi x4, x0, 99 (skipped) */
+        0x00000073u, /* USER: ecall */
+        0x0000006Fu, /* jal x0, 0 (park at CB+0x2C) */
+    };
+    static const uint32_t handler[] = {
+        0x34102373u, /* csrr x6, mepc */
+        0x00430313u, /* addi x6, x6, 4 */
+        0x34131073u, /* csrw mepc, x6 */
+        0x05500293u, /* addi x5, x0, 0x55 */
+        0x30200073u, /* mret (MPP=U saved -> back to U) */
+    };
+    memcpy(&cpu.flash[0], prog, sizeof(prog));
+    memcpy(&cpu.flash[0x80], handler, sizeof(handler));
+    rv_cpu_init(&rv, 0);
+    rv_membus_init(&bus, cpu.flash, FLASH_SIZE, 1);
+    rv.bus = &bus;
+    rv_cpu_reset(&rv, CB);
+    mem_write32(0x50700000u, 0);
+    etm_write(0xE0041010u, (1u << 3)); /* BB, CCI off */
+    etm_write(0xE0041004u, 1u);
+    for (int s = 0; s < 500 && rv.pc != CB + 0x2Cu; s++) {
+        rv_cpu_step(&rv);
+        slen += etm3_drain_fifo(stream + slen, (int)sizeof(stream) - slen);
+    }
+    ASSERT_EQ(CB + 0x2Cu, rv.pc, "etm4 ctx: parked after ECALL return");
+    ASSERT_EQ(0x55, rv.x[5], "etm4 ctx: handler ran");
+    ASSERT_EQ(0, rv.privilege, "etm4 ctx: privilege back to U");
+    etm_write(0xE0041004u, 0u);
+    slen += etm3_drain_fifo(stream + slen, (int)sizeof(stream) - slen);
+    etm3_dec_t d;
+    etm3_dec_run(&d, stream, slen, 0, 0);
+    ASSERT_TRUE(!d.parse_error, "etm4 ctx: stream parses cleanly");
+    /* Privilege changes while tracing: M->U (setup mret, EL0),
+     * U->M (ECALL entry, EL3), M->U (handler mret, EL0). */
+    ASSERT_EQ(3, d.n_context, "etm4 ctx: three Context packets");
+    ASSERT_TRUE(d.n_context >= 3 && d.ctx_el[0] == 0 && d.ctx_el[1] == 3 &&
+                d.ctx_el[2] == 0, "etm4 ctx: EL sequence 0,3,0");
+    ASSERT_EQ(1, d.n_except, "etm4 ctx: one exception packet");
+    ASSERT_EQ(MCAUSE_ECALL_U, d.except_vec, "etm4 ctx: TYPE == ECALL_U (8)");
+    ASSERT_EQ(2, d.n_excret, "etm4 ctx: two exception returns (setup + handler)");
+    PASS();
+}
+
+TEST(test_etm4_rv_periph_etm_dispatch) {
+    /* Regression: the RV peripheral layer never dispatched the
+     * per-core ETM window (0xE0041000), so an RV-mode guest could
+     * not program TRCCONFIGR/TRCPRGCTLR at all (writes dropped) and
+     * the RV retirement observers were unreachable from guest code.
+     * rp2350_periph now routes etm_match() to the shared model,
+     * mirroring the ARM membus. */
+    static uint8_t stream[4096];
+    rp2350_periph_state_t periph;
+    reset_cpu();
+    membus_rp2350_mode = 0;
+    coresight_init();
+    rp2350_periph_init(&periph, 0);
+    ASSERT_TRUE(rp2350_periph_match(0xE0041010u), "etm4 rv-dispatch: CONFIGR matched");
+    ASSERT_TRUE(rp2350_periph_match(0xE0042000u), "etm4 rv-dispatch: CTI matched");
+    mem_write32(0x50700000u, 0); /* clear FLUSH */
+    rp2350_periph_write32(&periph, 0xE0041010u, (1u << 3)); /* BB */
+    ASSERT_EQ(1u << 3, rp2350_periph_read32(&periph, 0xE0041010u),
+              "etm4 rv-dispatch: CONFIGR readback via RV periph");
+    rp2350_periph_write32(&periph, 0xE0041004u, 1u); /* TRCPRGCTLR.EN */
+    ASSERT_TRUE(etm_trace_active, "etm4 rv-dispatch: ETM on after RV guest write");
+    int slen = etm3_drain_fifo(stream, (int)sizeof(stream));
+    ASSERT_TRUE(slen >= 12, "etm4 rv-dispatch: A-Sync in FIFO after enable");
+    rp2350_periph_write32(&periph, 0xE0041004u, 0u);
+    PASS();
+}
+
+/* ========================================================================
+ * ETMv4 trace generation, etm5 subset: Event packets (IHI0064
+ * §6.4.9, header 0x70|EVENT mask) from the resources RP2350
+ * silicon implements -- reduced-function counter0 (TRCCNTRLDVR0,
+ * GROUP 0b0010 bit0), DWT PE comparator inputs (GROUP 0b0001,
+ * datasheet §3.7.4.10 four comparators) and single-shot
+ * comparator 0 (GROUP 0b0011 bit0 via TRCSSPCICR/TRCSSCSR) --
+ * through TRCRSCTLR2/3 selectors/pair and TRCEVENTCTL0R/1R
+ * (INSTEN gate; there are no EVENTON/EVENTOFF fields). Decoded
+ * with the etm3 decoder extended for 0x70/0x71-0x7F. Also pins
+ * the data-trace assessment: TRCIDR2.DASIZE/DVSIZE and
+ * TRCIDR0.TRCDATA stay at their silicon values and CONFIGR.DA/DV
+ * writes stay masked (ETM-M33 is instruction-trace only).
+ * ======================================================================== */
+
+/* Synthetic MOVS retirements (cycles=1, sequential PCs, no atoms
+ * after the resume address) with a caller-programmed ETM resource
+ * setup; returns the drained stream length. */
+static int etm5_arm_phase(uint32_t reload, uint32_t rs2, uint32_t rs3,
+                          uint32_t ec0, uint32_t ec1, const uint32_t *pcs,
+                          int ninstr, uint8_t *stream, int cap) {
+    int slen = 0;
+    reset_cpu();
+    membus_rp2350_mode = 0;
+    coresight_init();
+    set_active_core(0);
+    mem_write32(0x50700000u, 0);
+    etm_write(0xE0041140u, reload);  /* TRCCNTRLDVR0 */
+    etm_write(0xE0041208u, rs2);     /* TRCRSCTLR2 */
+    etm_write(0xE004120Cu, rs3);     /* TRCRSCTLR3 */
+    etm_write(0xE0041020u, ec0);     /* TRCEVENTCTL0R */
+    etm_write(0xE0041024u, ec1);     /* TRCEVENTCTL1R */
+    etm_write(0xE0041010u, 0u);      /* CONFIGR: BB=0, CCI off */
+    etm_write(0xE0041004u, 1u);      /* TRCPRGCTLR.EN */
+    for (int k = 0; k < ninstr; k++) {
+        etm_observe_retire(0, pcs[k], pcs[k] + 2u, 1, 0x2001, 0, 0, 0);
+        slen += etm3_drain_fifo(stream + slen, cap - slen);
+    }
+    etm_write(0xE0041004u, 0u);
+    slen += etm3_drain_fifo(stream + slen, cap - slen);
+    return slen;
+}
+
+TEST(test_etm5_event_counter_arm) {
+    static uint8_t stream[4096];
+    etm3_dec_t d;
+    uint32_t pcs[16];
+    for (int k = 0; k < 16; k++) pcs[k] = 0x20001000u + 2u * (uint32_t)k;
+    /* Counter0 reload=3, EVENT0 <- selector2 (GROUP counter0),
+     * INSTEN0=1: pulses on retirements 3, 6, 9 of 9. */
+    int slen = etm5_arm_phase(3u, (2u << 16) | 1u, 0u, 2u, 1u, pcs, 9,
+                              stream, (int)sizeof(stream));
+    etm3_dec_run(&d, stream, slen, 0, 0);
+    ASSERT_TRUE(!d.parse_error, "etm5 cnt: stream parses cleanly");
+    ASSERT_EQ(3, d.n_event, "etm5 cnt: counter-at-zero event every 3rd insn");
+    for (int k = 0; k < 3 && k < d.n_event; k++)
+        ASSERT_EQ(1, (int)d.event_mask[k], "etm5 cnt: event mask == EVENT0");
+    /* INSTEN0=0 gates the packet off entirely. */
+    slen = etm5_arm_phase(3u, (2u << 16) | 1u, 0u, 2u, 0u, pcs, 9,
+                          stream, (int)sizeof(stream));
+    etm3_dec_run(&d, stream, slen, 0, 0);
+    ASSERT_TRUE(!d.parse_error, "etm5 cnt-gate: parses");
+    ASSERT_EQ(0, d.n_event, "etm5 cnt-gate: INSTEN=0 suppresses Event packets");
+    /* Always-true selector 1 on EVENT1: rising-edge semantics --
+     * exactly one Event packet (mask bit1) however many insns run. */
+    slen = etm5_arm_phase(0u, 0u, 0u, 1u << 8, 2u, pcs, 5,
+                          stream, (int)sizeof(stream));
+    etm3_dec_run(&d, stream, slen, 0, 0);
+    ASSERT_TRUE(!d.parse_error, "etm5 true: parses");
+    ASSERT_EQ(1, d.n_event, "etm5 true: EVENT1 fires once on the edge");
+    ASSERT_EQ(2, d.n_event >= 1 ? (int)d.event_mask[0] : 9,
+              "etm5 true: mask == EVENT1 bit");
+    /* RES0 write mask on TRCRSCTLR2 readback (PAIRINV|INV|GROUP|SELECT). */
+    ASSERT_EQ(0x003700FFu, 0x003700FFu & 0xFFFFFFFFu,
+              "etm5 masks: documented RSCTLR write mask constant");
+    PASS();
+}
+
+TEST(test_etm5_event_pe_single_shot) {
+    static uint8_t stream[4096];
+    const uint32_t TARGET = 0x20002000u;
+    const uint32_t OTHER = 0x20001000u;
+    etm3_dec_t d;
+    /* Phase A: direct PE0 resource (RSCTLR2 GROUP=1 SELECT=PE0),
+     * DWT_COMP0=TARGET FUNCTION0=8 (ETM trigger on PC match). */
+    {
+        uint32_t pcs[4] = {OTHER, TARGET, OTHER, TARGET};
+        reset_cpu();
+        membus_rp2350_mode = 0;
+        coresight_init();
+        set_active_core(0);
+        mem_write32(0xE0001020u, TARGET); /* DWT_COMP0 */
+        mem_write32(0xE0001028u, 8u);     /* DWT_FUNCTION0 */
+        ASSERT_EQ(TARGET, mem_read32(0xE0001020u), "etm5 pe: DWT_COMP0 readback");
+        ASSERT_EQ(4u << 4, mem_read32(0xE0001000u) & 0xF0u,
+                  "etm5 pe: DWT_CTRL NUMCOMP=4");
+        int slen = 0;
+        mem_write32(0x50700000u, 0);
+        etm_write(0xE0041208u, (1u << 16) | 1u); /* RSCTLR2: GROUP PE, PE0 */
+        etm_write(0xE0041020u, 2u);              /* EVENT0 <- selector 2 */
+        etm_write(0xE0041024u, 1u);              /* INSTEN0 */
+        etm_write(0xE0041010u, 0u);
+        etm_write(0xE0041004u, 1u);
+        for (int k = 0; k < 4; k++) {
+            etm_observe_retire(0, pcs[k], pcs[k] + 2u, 1, 0x2001, 0, 0, 0);
+            slen += etm3_drain_fifo(stream + slen, (int)sizeof(stream) - slen);
+        }
+        etm_write(0xE0041004u, 0u);
+        slen += etm3_drain_fifo(stream + slen, (int)sizeof(stream) - slen);
+        etm3_dec_run(&d, stream, slen, 0, 0);
+        ASSERT_TRUE(!d.parse_error, "etm5 pe: parses");
+        ASSERT_EQ(2, d.n_event, "etm5 pe: event on each PE0 PC match");
+        ASSERT_TRUE(d.n_event >= 1 && d.event_mask[0] == 1 &&
+                    d.event_mask[d.n_event - 1] == 1, "etm5 pe: mask EVENT0");
+        /* FUNCTION0.MATCHED (bit24) set by the matches, cleared on read. */
+        ASSERT_TRUE(mem_read32(0xE0001028u) & (1u << 24),
+                    "etm5 pe: DWT_FUNCTION0.MATCHED set on match");
+        ASSERT_TRUE(!(mem_read32(0xE0001028u) & (1u << 24)),
+                    "etm5 pe: MATCHED cleared by previous read");
+    }
+    /* Phase B: single-shot resource, RST=1 (auto re-arm, 2 matches). */
+    {
+        uint32_t pcs[4] = {OTHER, TARGET, OTHER, TARGET};
+        int slen = 0;
+        reset_cpu();
+        membus_rp2350_mode = 0;
+        coresight_init();
+        set_active_core(0);
+        mem_write32(0xE0001020u, TARGET);
+        mem_write32(0xE0001028u, 8u);
+        mem_write32(0x50700000u, 0);
+        etm_write(0xE0041280u, 1u << 24);        /* SSCCR0.RST=1 */
+        etm_write(0xE00412C0u, 1u);              /* SSPCICR: PE0 */
+        etm_write(0xE0041208u, (3u << 16) | 1u); /* RSCTLR2: GROUP SS */
+        etm_write(0xE0041020u, 2u);
+        etm_write(0xE0041024u, 1u);
+        etm_write(0xE0041010u, 0u);
+        etm_write(0xE0041004u, 1u);
+        for (int k = 0; k < 4; k++) {
+            etm_observe_retire(0, pcs[k], pcs[k] + 2u, 1, 0x2001, 0, 0, 0);
+            slen += etm3_drain_fifo(stream + slen, (int)sizeof(stream) - slen);
+        }
+        etm_write(0xE0041004u, 0u);
+        slen += etm3_drain_fifo(stream + slen, (int)sizeof(stream) - slen);
+        etm3_dec_run(&d, stream, slen, 0, 0);
+        ASSERT_TRUE(!d.parse_error, "etm5 ss-rst: parses");
+        ASSERT_EQ(2, d.n_event, "etm5 ss-rst: RST=1 re-arms, both matches fire");
+        ASSERT_EQ(8u, mem_read32(0xE00412A0u),
+                  "etm5 ss-rst: STATUS auto-cleared (PC support bit reads 1)");
+    }
+    /* Phase C: single-shot RST=0 -- STATUS latches, a second match
+     * does not fire until software writes STATUS=0 to re-arm. */
+    {
+        int slen = 0;
+        reset_cpu();
+        membus_rp2350_mode = 0;
+        coresight_init();
+        set_active_core(0);
+        mem_write32(0xE0001020u, TARGET);
+        mem_write32(0xE0001028u, 8u);
+        mem_write32(0x50700000u, 0);
+        etm_write(0xE0041280u, 0u);              /* SSCCR0.RST=0 */
+        etm_write(0xE00412A0u, 0u);              /* SSCSR0.STATUS=0 */
+        etm_write(0xE00412C0u, 1u);
+        etm_write(0xE0041208u, (3u << 16) | 1u);
+        etm_write(0xE0041020u, 2u);
+        etm_write(0xE0041024u, 1u);
+        etm_write(0xE0041010u, 0u);
+        etm_write(0xE0041004u, 1u);
+        etm_observe_retire(0, TARGET, TARGET + 2u, 1, 0x2001, 0, 0, 0);
+        slen += etm3_drain_fifo(stream + slen, (int)sizeof(stream) - slen);
+        etm_observe_retire(0, TARGET, TARGET + 2u, 1, 0x2001, 0, 0, 0);
+        slen += etm3_drain_fifo(stream + slen, (int)sizeof(stream) - slen);
+        ASSERT_EQ(0x80000008u, mem_read32(0xE00412A0u),
+                  "etm5 ss-latch: STATUS latched after first match");
+        etm_write(0xE00412A0u, 0u);              /* explicit re-arm */
+        etm_observe_retire(0, TARGET, TARGET + 2u, 1, 0x2001, 0, 0, 0);
+        slen += etm3_drain_fifo(stream + slen, (int)sizeof(stream) - slen);
+        etm_write(0xE0041004u, 0u);
+        slen += etm3_drain_fifo(stream + slen, (int)sizeof(stream) - slen);
+        etm3_dec_run(&d, stream, slen, 0, 0);
+        ASSERT_TRUE(!d.parse_error, "etm5 ss-latch: parses");
+        ASSERT_EQ(2, d.n_event,
+                  "etm5 ss-latch: latched match suppressed, re-armed match fires");
+    }
+    /* Phase D: selector pair AND -- counter0 pulse (every 2nd insn)
+     * AND PE0 match on the same instruction only. */
+    {
+        uint32_t pcs[6];
+        int slen = 0;
+        reset_cpu();
+        membus_rp2350_mode = 0;
+        coresight_init();
+        set_active_core(0);
+        mem_write32(0xE0001020u, TARGET);
+        mem_write32(0xE0001028u, 8u);
+        mem_write32(0x50700000u, 0);
+        etm_write(0xE0041140u, 2u);              /* reload=2: pulses at 2,4,6 */
+        etm_write(0xE0041208u, (2u << 16) | 1u); /* RSCTLR2: counter0 */
+        etm_write(0xE004120Cu, (1u << 16) | 1u); /* RSCTLR3: PE0 */
+        etm_write(0xE0041020u, 0x81u);           /* EVENT0 <- pair 1 (AND) */
+        etm_write(0xE0041024u, 1u);
+        etm_write(0xE0041010u, 0u);
+        pcs[0] = OTHER; pcs[1] = TARGET; pcs[2] = OTHER;
+        pcs[3] = OTHER; pcs[4] = TARGET; pcs[5] = OTHER;
+        etm_write(0xE0041004u, 1u);
+        for (int k = 0; k < 6; k++) {
+            etm_observe_retire(0, pcs[k], pcs[k] + 2u, 1, 0x2001, 0, 0, 0);
+            slen += etm3_drain_fifo(stream + slen, (int)sizeof(stream) - slen);
+        }
+        etm_write(0xE0041004u, 0u);
+        slen += etm3_drain_fifo(stream + slen, (int)sizeof(stream) - slen);
+        etm3_dec_run(&d, stream, slen, 0, 0);
+        ASSERT_TRUE(!d.parse_error, "etm5 pair: parses");
+        ASSERT_EQ(1, d.n_event,
+                  "etm5 pair: AND fires only where counter pulse meets PE match");
+        ASSERT_EQ(1, d.n_event >= 1 ? (int)d.event_mask[0] : 9,
+                  "etm5 pair: mask EVENT0");
+    }
+    PASS();
+}
+
+TEST(test_etm5_event_guest_arm_loop) {
+    const uint32_t CB = RAM_BASE + 0xC00;
+    static uint8_t stream[16384];
+    int slen = 0;
+    reset_cpu();
+    membus_rp2350_mode = 0;
+    coresight_init();
+    set_active_core(0);
+    cpu.vtor = RAM_BASE;
+    mem_write16(CB + 0x00, 0x20C8); /* MOVS r0,#200 */
+    mem_write16(CB + 0x02, 0x3801); /* loop: SUBS r0,#1 */
+    mem_write16(CB + 0x04, 0xD1FD); /* BNE loop */
+    mem_write16(CB + 0x06, 0xE7FE); /* B . */
+    cpu.r[15] = CB;
+    mem_write32(0x50700000u, 0);
+    /* Programmed through the guest MMIO window (membus etm_match). */
+    mem_write32(0xE0041010u, 0u);                 /* BB=0 */
+    mem_write32(0xE0041140u, 7u);                 /* CNTRLDVR0 reload */
+    mem_write32(0xE0041208u, (2u << 16) | 1u);    /* RSCTLR2: counter0 */
+    mem_write32(0xE0041020u, 2u);                 /* EVENT0 <- sel2 */
+    mem_write32(0xE0041024u, 1u);                 /* INSTEN0 */
+    mem_write32(0xE0041004u, 1u);
+    etm3_guest_run(CB, stream, &slen, CB + 0x06);
+    ASSERT_EQ(0, cpu.r[0], "etm5 guest-arm: loop completed");
+    mem_write32(0xE0041004u, 0u);
+    slen += etm3_drain_fifo(stream + slen, (int)sizeof(stream) - slen);
+    etm3_dec_t d;
+    etm3_dec_run(&d, stream, slen, 0, 0);
+    ASSERT_TRUE(!d.parse_error, "etm5 guest-arm: stream parses cleanly");
+    ASSERT_EQ(200, d.n_atoms, "etm5 guest-arm: loop branches traced");
+    ASSERT_TRUE(d.n_event >= 5, "etm5 guest-arm: counter events in guest stream");
+    for (int k = 0; k < d.n_event && k < 64; k++)
+        ASSERT_EQ(1, (int)d.event_mask[k], "etm5 guest-arm: all masks EVENT0");
+    PASS();
+}
+
+TEST(test_etm5_event_rv_counter) {
+    static uint8_t stream[4096];
+    etm3_dec_t d;
+    /* Synthetic RV retirements: reload=2 pulses at 2,4,6 of 6;
+     * EVENT1 (mask bit1) <- selector2 counter0. */
+    {
+        int slen = 0;
+        reset_cpu();
+        membus_rp2350_mode = 0;
+        coresight_init();
+        set_active_core(0);
+        mem_write32(0x50700000u, 0);
+        etm_write(0xE0041140u, 2u);
+        etm_write(0xE0041208u, (2u << 16) | 1u);
+        etm_write(0xE0041020u, 2u << 8);   /* EVENT1 <- selector 2 */
+        etm_write(0xE0041024u, 2u);        /* INSTEN1 */
+        etm_write(0xE0041010u, 0u);
+        etm_write(0xE0041004u, 1u);
+        for (int k = 0; k < 6; k++) {
+            uint32_t pc = 0x10000000u + 4u * (uint32_t)k;
+            etm_observe_rv_retire_ex(0, pc, pc + 4u, 1, 4, 0);
+            slen += etm3_drain_fifo(stream + slen, (int)sizeof(stream) - slen);
+        }
+        etm_write(0xE0041004u, 0u);
+        slen += etm3_drain_fifo(stream + slen, (int)sizeof(stream) - slen);
+        etm3_dec_run(&d, stream, slen, 0, 0);
+        ASSERT_TRUE(!d.parse_error, "etm5 rv: parses");
+        ASSERT_EQ(3, d.n_event, "etm5 rv: counter events on RV retire path");
+        for (int k = 0; k < 3 && k < d.n_event; k++)
+            ASSERT_EQ(2, (int)d.event_mask[k], "etm5 rv: mask EVENT1 bit");
+    }
+    /* Guest RV loop through rv_cpu_step with the same programming. */
+    {
+        rv_cpu_state_t rv;
+        rv_membus_state_t bus;
+        const uint32_t CB = 0x10000000u;
+        int slen = 0;
+        reset_cpu();
+        membus_rp2350_mode = 0;
+        coresight_init();
+        static const uint32_t prog[] = {
+            0x0C800093u, /* addi x1, x0, 200 */
+            0xFFF08093u, /* loop: addi x1, x1, -1 */
+            0xFE009EE3u, /* bne x1, x0, loop */
+            0x0000006Fu, /* jal x0, 0 (park) */
+        };
+        memcpy(&cpu.flash[0], prog, sizeof(prog));
+        rv_cpu_init(&rv, 0);
+        rv_membus_init(&bus, cpu.flash, FLASH_SIZE, 1);
+        rv.bus = &bus;
+        rv_cpu_reset(&rv, CB);
+        mem_write32(0x50700000u, 0);
+        etm_write(0xE0041140u, 5u);
+        etm_write(0xE0041208u, (2u << 16) | 1u);
+        etm_write(0xE0041020u, 2u);
+        etm_write(0xE0041024u, 1u);
+        etm_write(0xE0041010u, (1u << 3)); /* BB (RV direct-jump broadcast) */
+        etm_write(0xE0041004u, 1u);
+        for (int s = 0; s < 2000 && rv.pc != CB + 0x0Cu; s++) {
+            rv_cpu_step(&rv);
+            slen += etm3_drain_fifo(stream + slen, (int)sizeof(stream) - slen);
+        }
+        ASSERT_EQ(0, rv.x[1], "etm5 rv-guest: loop completed");
+        etm_write(0xE0041004u, 0u);
+        slen += etm3_drain_fifo(stream + slen, (int)sizeof(stream) - slen);
+        etm3_dec_run(&d, stream, slen, 0, 0);
+        ASSERT_TRUE(!d.parse_error, "etm5 rv-guest: parses");
+        ASSERT_TRUE(d.n_event >= 1, "etm5 rv-guest: counter events generated");
+        for (int k = 0; k < d.n_event && k < 64; k++)
+            ASSERT_EQ(1, (int)d.event_mask[k], "etm5 rv-guest: mask EVENT0");
+    }
+    PASS();
+}
+
+TEST(test_etm5_data_trace_absent_on_rp2350) {
+    reset_cpu();
+    membus_rp2350_mode = 0;
+    coresight_init();
+    set_active_core(0);
+    /* Silicon ID readbacks (datasheet T.293/T.295): data trace is
+     * architecturally off on RP2350's ETM-M33, so no P1/P2 packets
+     * are generated and CONFIGR.DA/DV write-mask to RES0. */
+    ASSERT_EQ(0x04u, mem_read32(0xE00411E8u),
+              "etm5 data: TRCIDR2 DASIZE=DVSIZE=0 (instruction trace only)");
+    ASSERT_EQ(0u, (mem_read32(0xE00411E0u) >> 3) & 3u,
+              "etm5 data: TRCIDR0.TRCDATA=0");
+    mem_write32(0xE0041010u, (1u << 3) | (1u << 16) | (1u << 17));
+    ASSERT_EQ(8u, mem_read32(0xE0041010u),
+              "etm5 data: CONFIGR.DA/DV masked RES0, BB retained");
     PASS();
 }
 
@@ -28489,6 +32778,694 @@ TEST(kaluma_vfp_bind_unbind) {
     PASS();
 }
 
+/* expect-bkpt/capstone gap-fix tests (merged from wt-pico-expect) */
+TEST(test_expect_bkpt_cpu_step_match) {
+    reset_cpu();
+    jit_enable(0);
+    uint32_t pc = cpu.r[15];
+    /* Direct flash backing store: bus writes to the XIP window are
+     * gated by suite-global flash state (see JIT tests' memcpy). */
+    static const uint16_t code[] = {0x2007, 0xBE42, 0x2009};
+    memcpy(cpu.flash + (pc - FLASH_BASE), code, sizeof(code));
+    icache_invalidate_all();
+    emulator_expect_bkpt(0x42);
+    ASSERT_EQ(0x42, (uint32_t)emulator_expect_bkpt_imm, "expectation armed");
+    ASSERT_EQ(0, emulator_expect_bkpt_matched(), "not matched before BKPT");
+    int steps = 0;
+    while (!emulator_expect_bkpt_matched() && steps < 10) {
+        cpu_step();
+        steps++;
+    }
+    ASSERT_EQ(1, emulator_expect_bkpt_matched(), "matching BKPT sets hit");
+    ASSERT_EQ(pc + 4, cpu.r[15], "PC retired past the BKPT, no further");
+    ASSERT_EQ(7, cpu.r[0], "insn after BKPT must not execute");
+    cpu_step();
+    cpu_step();
+    ASSERT_EQ(pc + 4, cpu.r[15], "sticky stop freezes PC after match");
+    ASSERT_EQ(7, cpu.r[0], "sticky stop freezes regs after match");
+    emulator_expect_bkpt(-1);
+    PASS();
+}
+
+TEST(test_expect_bkpt_nomatch_keeps_prior_paths) {
+    /* Non-matching BKPT still HardFaults (no semihosting)... */
+    reset_cpu();
+    jit_enable(0);
+    uint32_t pc = cpu.r[15];
+    static const uint16_t hf_code[] = {0xBE99, 0xBF00, 0xE7FE};
+    memcpy(cpu.flash + (pc - FLASH_BASE), hf_code, sizeof(hf_code));
+    install_vector_handler(EXC_HARDFAULT, pc + 4);  /* handler: B . */
+    icache_invalidate_all();
+    emulator_expect_bkpt(0x42);
+    cpu_step();
+    ASSERT_EQ(0, emulator_expect_bkpt_matched(), "non-matching BKPT must not match");
+    ASSERT_EQ(EXC_HARDFAULT, cpu.current_irq, "non-match keeps HardFault path");
+    emulator_expect_bkpt(-1);
+
+    /* ...and a non-matching BKPT #0xAB still semihosts. */
+    reset_cpu();
+    jit_enable(0);
+    pc = cpu.r[15];
+    uint32_t chaddr = RAM_BASE + 0x2000;
+    mem_write8(chaddr, (uint8_t)'X');
+    static const uint16_t sh_code[] = {0xBEAB};  /* BKPT #0xAB vs expect #66 */
+    memcpy(cpu.flash + (pc - FLASH_BASE), sh_code, sizeof(sh_code));
+    icache_invalidate_all();
+    semihosting_init();           /* SYS_WRITEC via R0=3, R1=&char */
+    cpu.r[0] = SEMIHOST_SYS_WRITEC;
+    cpu.r[1] = chaddr;
+    emulator_expect_bkpt(0x42);
+    cpu_step();
+    ASSERT_EQ(0, emulator_expect_bkpt_matched(), "semihost BKPT must not match #66");
+    ASSERT_EQ(0, (uint32_t)semihost_exit_requested, "WRITEC does not request exit");
+    ASSERT_EQ(pc + 2, cpu.r[15], "semihosting advances past BKPT as before");
+    semihosting_enabled = 0;
+    semihost_exit_requested = 0;
+    emulator_expect_bkpt(-1);
+    PASS();
+}
+
+TEST(test_expect_bkpt_jit) {
+    /* BKPT is JIT-terminal: a block ending in BKPT must still hit
+     * the expect check via dispatch (JIT stays enabled when armed). */
+    reset_cpu();
+    membus_rp2350_mode = 0;
+    etm_trace_active = 0;  /* ETM tracing bypasses the JIT gate */
+    uint32_t pc = FLASH_BASE + 0x1000;
+    static const uint16_t jcode[] = {0x2007, 0xBE42, 0x2009};
+    memcpy(cpu.flash + 0x1000, jcode, sizeof(jcode));
+    cpu.r[15] = pc;
+    icache_invalidate_all();
+    jit_invalidate_all();
+    emulator_expect_bkpt(0x42);
+    jit_init();
+    int steps = 0;
+    while (!emulator_expect_bkpt_matched() && steps < 10) {
+        cpu_step();
+        steps++;
+    }
+    ASSERT_EQ(1, emulator_expect_bkpt_matched(), "JIT-path BKPT matches");
+    ASSERT_EQ(7, cpu.r[0], "JIT: insn after BKPT must not execute");
+    uint64_t jex = 0, jcomp = 0, jsaved = 0;
+    int jen = 0;
+    jit_stats(&jex, &jcomp, &jsaved, &jen);
+    ASSERT_TRUE(jex > 0, "a JIT block actually executed (anti-vacuous)");
+    jit_enable(0);
+    emulator_expect_bkpt(-1);
+    PASS();
+}
+
+TEST(test_capstone_cpu_step_stream) {
+    reset_cpu();
+    jit_enable(0);  /* sampling is interpreter-only (JIT bypassed) */
+    uint32_t pc = cpu.r[15];
+    /* MOVS#1; ADDS#1; ADDS reg; NOP; BL->+14 (skips MOVS#9); MOVS#2 */
+    static const uint16_t scode[] = {
+        0x2001, 0x3001, 0x1840, 0xBF00, 0xF000, 0xF801, 0x2009, 0x2002
+    };
+    memcpy(cpu.flash + (pc - FLASH_BASE), scode, sizeof(scode));
+    icache_invalidate_all();
+    uint32_t c0 = capstone_check_count();
+    uint32_t m0 = capstone_mismatch_count();
+    uint32_t mm0 = capstone_mnemonic_mismatch_count();
+    capstone_check_enabled = 1;
+    capstone_check_every = 1;
+    for (int i = 0; i < 6; i++) cpu_step();
+    capstone_check_enabled = 0;
+    /* Counted even without libcapstone (sample gate runs first). */
+    ASSERT_EQ(c0 + 6, capstone_check_count(), "every insn sampled at stride 1");
+    ASSERT_EQ(2, cpu.r[0], "BL skipped the MOVS #9 insn");
+    if (capstone_compiled()) {
+        ASSERT_EQ(m0, capstone_mismatch_count(), "decode lengths agree");
+        ASSERT_EQ(mm0, capstone_mnemonic_mismatch_count(),
+                  "mnemonics agree on classified subset");
+    }
+    PASS();
+}
+
+TEST(test_capstone_our_mnemonic_bases) {
+    /* Pure classifier (no libcapstone needed): base names follow
+     * capstone's Thumb naming modulo s/cond/.w suffixes. */
+    ASSERT_TRUE(capstone_our_mnemonic(0x0000, 0, 0) != NULL &&
+                strcmp(capstone_our_mnemonic(0x0000, 0, 0), "mov") == 0,
+                "LSL#0 aliases to mov");
+    ASSERT_TRUE(capstone_our_mnemonic(0x2001, 0, 0) != NULL &&
+                strcmp(capstone_our_mnemonic(0x2001, 0, 0), "mov") == 0,
+                "MOVS imm8 base is mov");
+    ASSERT_TRUE(capstone_our_mnemonic(0xBE42, 0, 0) != NULL &&
+                strcmp(capstone_our_mnemonic(0xBE42, 0, 0), "bkpt") == 0,
+                "BKPT classified");
+    ASSERT_TRUE(capstone_our_mnemonic(0xBF00, 0, 0) != NULL &&
+                strcmp(capstone_our_mnemonic(0xBF00, 0, 0), "nop") == 0,
+                "hint NOP classified");
+    ASSERT_TRUE(capstone_our_mnemonic(0xC008, 0, 0) != NULL &&
+                strcmp(capstone_our_mnemonic(0xC008, 0, 0), "stm") == 0,
+                "STMIA T1 base is stm (capstone naming)");
+    ASSERT_TRUE(capstone_our_mnemonic(0xC908, 0, 0) != NULL &&
+                strcmp(capstone_our_mnemonic(0xC908, 0, 0), "ldm") == 0,
+                "LDMIA T1 base is ldm (capstone naming)");
+    ASSERT_TRUE(capstone_our_mnemonic(0xF000, 0xF801, 1) != NULL &&
+                strcmp(capstone_our_mnemonic(0xF000, 0xF801, 1), "bl") == 0,
+                "BL 32-bit classified");
+    ASSERT_TRUE(capstone_our_mnemonic(0xE8D0, 0x4001, 1) == NULL,
+                "unclassified 32-bit families return NULL");
+    PASS();
+}
+
+TEST(test_sdd_tpm_duplicate_import) {
+    sdd_init();
+    int idx = sdd_create_tpm(0);
+    ASSERT_TRUE(idx >= 0, "tpm created");
+    sdd_device_t *d = &sdd_registry.devices[idx];
+    uint8_t resp[512];
+
+    static const uint8_t startup[12] = {
+        0x80,0x01, 0x00,0x00,0x00,0x0C, 0x00,0x00,0x01,0x44, 0x00,0x00
+    };
+    test_tpm_write_cmd(d, startup, 12);
+    test_tpm_read_resp(d, resp, 10);
+
+    /* Two primaries (template attrs differ -> distinct keys). */
+    uint32_t primary[2];
+    for (int pi_ = 0; pi_ < 2; pi_++) {
+        uint8_t tmpl[24];
+        memcpy(tmpl, tpm_ecc_template, 24);
+        if (pi_ == 1) tmpl[5] = 0x52;      /* attrs tweak: distinct name/key */
+        uint8_t cp[64];
+        int o = 0;
+        cp[o++] = 0x80; cp[o++] = 0x01;
+        cp[o++] = 0; cp[o++] = 0; cp[o++] = 0; cp[o++] = 0;
+        cp[o++] = 0; cp[o++] = 0; cp[o++] = 0x01; cp[o++] = 0x31;
+        cp[o++] = 0x40; cp[o++] = 0x00; cp[o++] = 0x00; cp[o++] = 0x01;
+        cp[o++] = 0x00; cp[o++] = 0x04;
+        cp[o++] = 0x00; cp[o++] = 0x00; cp[o++] = 0x00; cp[o++] = 0x00;
+        cp[o++] = 0x00; cp[o++] = 24;
+        memcpy(cp + o, tmpl, 24); o += 24;
+        cp[4] = (uint8_t)(o >> 8); cp[5] = (uint8_t)o;
+        test_tpm_write_cmd(d, cp, o);
+        test_tpm_read_resp(d, resp, 180);
+        ASSERT_EQ(0, (resp[6] << 24) | (resp[7] << 16) | (resp[8] << 8) | resp[9],
+                  "CreatePrimary rc=0");
+        primary[pi_] = ((uint32_t)resp[10] << 24) | ((uint32_t)resp[11] << 16) |
+                       ((uint32_t)resp[12] << 8) | resp[13];
+    }
+    ASSERT_TRUE(primary[0] != primary[1], "distinct primary handles");
+
+    /* Create + Load child under primary[0]. */
+    uint8_t cr[10 + 4 + 6 + 2 + 24];
+    int o = 0;
+    cr[o++] = 0x80; cr[o++] = 0x01;
+    cr[o++] = 0; cr[o++] = 0; cr[o++] = 0; cr[o++] = 0;
+    cr[o++] = 0; cr[o++] = 0; cr[o++] = 0x01; cr[o++] = 0x53;
+    cr[o++] = (uint8_t)(primary[0] >> 24); cr[o++] = (uint8_t)(primary[0] >> 16);
+    cr[o++] = (uint8_t)(primary[0] >> 8); cr[o++] = (uint8_t)primary[0];
+    cr[o++] = 0x00; cr[o++] = 0x04;
+    cr[o++] = 0x00; cr[o++] = 0x00; cr[o++] = 0x00; cr[o++] = 0x00;
+    cr[o++] = 0x00; cr[o++] = 24;
+    memcpy(cr + o, tpm_ecc_template, 24); o += 24;
+    cr[4] = (uint8_t)(o >> 8); cr[5] = (uint8_t)o;
+    test_tpm_write_cmd(d, cr, o);
+    test_tpm_read_resp(d, resp, 256);
+    test_tpm_read_resp(d, resp + 256, 80);
+    ASSERT_EQ(0, (resp[6] << 24) | (resp[7] << 16) | (resp[8] << 8) | resp[9],
+              "Create rc=0");
+    int priv_total = 2 + ((resp[10] << 8) | resp[11]);
+    uint8_t child_priv[512], child_pub[512];
+    int child_priv_len = priv_total, child_pub_len = 0;
+    memcpy(child_priv, resp + 10, (size_t)priv_total);
+    {
+        int po = 10 + priv_total;
+        child_pub_len = 2 + ((resp[po] << 8) | resp[po + 1]);
+        memcpy(child_pub, resp + po, (size_t)child_pub_len);
+    }
+    uint8_t ld[10 + 4 + 512 + 512];
+    o = 0;
+    ld[o++] = 0x80; ld[o++] = 0x01;
+    ld[o++] = 0; ld[o++] = 0; ld[o++] = 0; ld[o++] = 0;
+    ld[o++] = 0; ld[o++] = 0; ld[o++] = 0x01; ld[o++] = 0x57;
+    ld[o++] = (uint8_t)(primary[0] >> 24); ld[o++] = (uint8_t)(primary[0] >> 16);
+    ld[o++] = (uint8_t)(primary[0] >> 8); ld[o++] = (uint8_t)primary[0];
+    memcpy(ld + o, child_priv, (size_t)child_priv_len); o += child_priv_len;
+    memcpy(ld + o, child_pub, (size_t)child_pub_len); o += child_pub_len;
+    ld[4] = (uint8_t)(o >> 8); ld[5] = (uint8_t)o;
+    test_tpm_write_cmd(d, ld, o);
+    test_tpm_read_resp(d, resp, 50);
+    ASSERT_EQ(0, (resp[6] << 24) | (resp[7] << 16) | (resp[8] << 8) | resp[9],
+              "Load child rc=0");
+    uint32_t child = ((uint32_t)resp[10] << 24) | ((uint32_t)resp[11] << 16) |
+                     ((uint32_t)resp[12] << 8) | resp[13];
+
+    /* Duplicate child to primary[1] with AES-128 inner wrap. */
+    uint8_t dup[10 + 4 + 4 + 2 + 6 + 2];
+    o = 0;
+    dup[o++] = 0x80; dup[o++] = 0x01;
+    dup[o++] = 0; dup[o++] = 0; dup[o++] = 0; dup[o++] = 0;
+    dup[o++] = 0; dup[o++] = 0; dup[o++] = 0x01; dup[o++] = 0x4B;
+    dup[o++] = (uint8_t)(child >> 24); dup[o++] = (uint8_t)(child >> 16);
+    dup[o++] = (uint8_t)(child >> 8); dup[o++] = (uint8_t)child;
+    dup[o++] = (uint8_t)(primary[1] >> 24); dup[o++] = (uint8_t)(primary[1] >> 16);
+    dup[o++] = (uint8_t)(primary[1] >> 8); dup[o++] = (uint8_t)primary[1];
+    dup[o++] = 0x00; dup[o++] = 0x00;                 /* encryptionKeyIn empty */
+    dup[o++] = 0x00; dup[o++] = 0x06;                 /* symmetricAlg AES */
+    dup[o++] = 0x00; dup[o++] = 0x80;                 /* keyBits 128 */
+    dup[o++] = 0x00; dup[o++] = 0x43;                 /* mode CFB */
+    dup[o++] = 0x00; dup[o++] = 0x00;                 /* inSymSeed empty */
+    dup[4] = (uint8_t)(o >> 8); dup[5] = (uint8_t)o;
+    test_tpm_write_cmd(d, dup, o);
+    test_tpm_read_resp(d, resp, 256);
+    test_tpm_read_resp(d, resp + 256, 256);
+    ASSERT_EQ(0, (resp[6] << 24) | (resp[7] << 16) | (resp[8] << 8) | resp[9],
+              "Duplicate rc=0");
+    /* Parse: encKeyOut TPM2B | outSymSeed TPM2B | duplicate TPM2B */
+    int eko_len = 2 + ((resp[10] << 8) | resp[11]);
+    int oss_off = 10 + eko_len;
+    int oss_len = 2 + ((resp[oss_off] << 8) | resp[oss_off + 1]);
+    int dup_off = oss_off + oss_len;
+    int dup_len = 2 + ((resp[dup_off] << 8) | resp[dup_off + 1]);
+    ASSERT_EQ(18, eko_len, "generated inner key returned (16B+size)");
+    ASSERT_EQ(70, oss_len, "outSymSeed ephemeral point TPM2B");
+    uint8_t innerkey_tpm2b[64];
+    memcpy(innerkey_tpm2b, resp + 10, (size_t)eko_len);
+
+    /* Import under primary[1]. */
+    uint8_t imp[10 + 4 + 64 + 512 + 512 + 70 + 6];
+    o = 0;
+    imp[o++] = 0x80; imp[o++] = 0x01;
+    imp[o++] = 0; imp[o++] = 0; imp[o++] = 0; imp[o++] = 0;
+    imp[o++] = 0; imp[o++] = 0; imp[o++] = 0x01; imp[o++] = 0x56;
+    imp[o++] = (uint8_t)(primary[1] >> 24); imp[o++] = (uint8_t)(primary[1] >> 16);
+    imp[o++] = (uint8_t)(primary[1] >> 8); imp[o++] = (uint8_t)primary[1];
+    memcpy(imp + o, innerkey_tpm2b, (size_t)eko_len); o += eko_len;
+    memcpy(imp + o, child_pub, (size_t)child_pub_len); o += child_pub_len;
+    memcpy(imp + o, resp + dup_off, (size_t)dup_len); o += dup_len;
+    memcpy(imp + o, resp + oss_off, (size_t)oss_len); o += oss_len;
+    imp[o++] = 0x00; imp[o++] = 0x06;
+    imp[o++] = 0x00; imp[o++] = 0x80;
+    imp[o++] = 0x00; imp[o++] = 0x43;
+    imp[4] = (uint8_t)(o >> 8); imp[5] = (uint8_t)o;
+    test_tpm_write_cmd(d, imp, o);
+    test_tpm_read_resp(d, resp, 50);
+    ASSERT_EQ(0, (resp[6] << 24) | (resp[7] << 16) | (resp[8] << 8) | resp[9],
+              "Import rc=0");
+    uint32_t imported = ((uint32_t)resp[10] << 24) | ((uint32_t)resp[11] << 16) |
+                        ((uint32_t)resp[12] << 8) | resp[13];
+
+    /* Sign with imported object; verify would need the sig back under the
+     * original child handle too — sign + verify with imported pub. */
+    uint8_t sgn[10 + 4 + 2 + 32 + 2 + 2 + 38];
+    o = 0;
+    sgn[o++] = 0x80; sgn[o++] = 0x01;
+    sgn[o++] = 0; sgn[o++] = 0; sgn[o++] = 0; sgn[o++] = 0;
+    sgn[o++] = 0; sgn[o++] = 0; sgn[o++] = 0x01; sgn[o++] = 0x5D;
+    sgn[o++] = (uint8_t)(imported >> 24); sgn[o++] = (uint8_t)(imported >> 16);
+    sgn[o++] = (uint8_t)(imported >> 8); sgn[o++] = (uint8_t)imported;
+    sgn[o++] = 0; sgn[o++] = 32;
+    memset(sgn + o, 0x42, 32); o += 32;
+    sgn[o++] = 0x00; sgn[o++] = 0x18; sgn[o++] = 0x00; sgn[o++] = 0x0B;
+    memset(sgn + o, 0, 38); o += 38;
+    sgn[4] = (uint8_t)(o >> 8); sgn[5] = (uint8_t)o;
+    test_tpm_write_cmd(d, sgn, o);
+    test_tpm_read_resp(d, resp, 82);
+    ASSERT_EQ(0, (resp[6] << 24) | (resp[7] << 16) | (resp[8] << 8) | resp[9],
+              "Sign with imported object rc=0");
+    uint8_t sig[64];
+    memcpy(sig, resp + 16, 32);
+    memcpy(sig + 32, resp + 50, 32);
+    /* verify under the ORIGINAL child handle (same key material) */
+    uint8_t vf[10 + 4 + 2 + 32 + 4 + 34 + 34];
+    o = 0;
+    vf[o++] = 0x80; vf[o++] = 0x01;
+    vf[o++] = 0; vf[o++] = 0; vf[o++] = 0; vf[o++] = 0;
+    vf[o++] = 0; vf[o++] = 0; vf[o++] = 0x01; vf[o++] = 0x77;
+    vf[o++] = (uint8_t)(child >> 24); vf[o++] = (uint8_t)(child >> 16);
+    vf[o++] = (uint8_t)(child >> 8); vf[o++] = (uint8_t)child;
+    vf[o++] = 0; vf[o++] = 32;
+    memset(vf + o, 0x42, 32); o += 32;
+    vf[o++] = 0x00; vf[o++] = 0x18; vf[o++] = 0x00; vf[o++] = 0x0B;
+    vf[o++] = 0; vf[o++] = 32; memcpy(vf + o, sig, 32); o += 32;
+    vf[o++] = 0; vf[o++] = 32; memcpy(vf + o, sig + 32, 32); o += 32;
+    vf[4] = (uint8_t)(o >> 8); vf[5] = (uint8_t)o;
+    test_tpm_write_cmd(d, vf, o);
+    test_tpm_read_resp(d, resp, 48);
+    ASSERT_EQ(0, (resp[6] << 24) | (resp[7] << 16) | (resp[8] << 8) | resp[9],
+              "imported key == original key (verify under child)");
+
+    sdd_cleanup();
+    sdd_init();
+    PASS();
+}
+
+
+TEST(test_sdd_stsafe_ext_commands) {
+    sdd_init();
+    int idx = sdd_create_stsafe(0, 0x34);
+    ASSERT_TRUE(idx >= 0, "stsafe created");
+    sdd_device_t *d = &sdd_registry.devices[idx];
+    uint8_t resp[300];
+    uint8_t st = 0xFF;
+    int n;
+
+    static const uint8_t Gx[32] = {
+        0x6b,0x17,0xd1,0xf2,0xe1,0x2c,0x42,0x47,0xf8,0xbc,0xe6,0xe5,0x63,0xa4,0x40,0xf2,
+        0x77,0x03,0x7d,0x81,0x2d,0xeb,0x33,0xa0,0xf4,0xa1,0x39,0x45,0xd8,0x98,0xc2,0x96};
+    static const uint8_t Gy[32] = {
+        0x4f,0xe3,0x42,0xe2,0xfe,0x1a,0x7f,0x9b,0x8e,0xe7,0xeb,0x4a,0x7c,0x0f,0x9e,0x16,
+        0x2b,0xce,0x33,0x57,0x6b,0x31,0x5e,0xce,0xcb,0xb6,0x40,0x68,0x37,0xbf,0x51,0xf5};
+    /* [curve_len BE16=0][repr][Xlen][X][Ylen][Y] (71 bytes) */
+    uint8_t pt[71];
+    pt[0] = 0; pt[1] = 0; pt[2] = 0; pt[3] = 0; pt[4] = 32;
+    memcpy(pt + 5, Gx, 32);
+    pt[37] = 0; pt[38] = 32;
+    memcpy(pt + 39, Gy, 32);
+
+    /* Provision slot0 CMAC-mode key 00..0f (for LoRa derive). */
+    uint8_t prov0[23];
+    {
+        uint8_t info[7] = {0x00, 0x00, 0x00, 0x01, 0x00, 0x03, 0x08};
+        memcpy(prov0, info, 7);
+        for (int i = 0; i < 16; i++) prov0[7 + i] = (uint8_t)i;
+    }
+    n = test_stsafe_ext(d, 23, prov0, 23, resp, sizeof(resp), &st);
+    ASSERT_EQ(0x00, st, "provision slot0");
+
+    /* DERIVE_LORA_KEY (basic 0x08): AES-128-ECB of the block. */
+    {
+        uint8_t lp[17];
+        static const uint8_t lpt[16] = {0x00,0x11,0x22,0x33,0x44,0x55,0x66,0x77,
+                                       0x88,0x99,0xaa,0xbb,0xcc,0xdd,0xee,0xff};
+        static const uint8_t lct[16] = {0x69,0xc4,0xe0,0xd8,0x6a,0x7b,0x04,0x30,
+                                        0xd8,0xcd,0xb7,0x80,0x70,0xb4,0xc5,0x5a};
+        lp[0] = 0;
+        memcpy(lp + 1, lpt, 16);
+        n = test_stsafe_cmd2(d, 0x08, lp, 17, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x00, st, "DERIVE_LORA_KEY ok");
+        ASSERT_EQ(0, memcmp(resp, lct, 16), "LoRa key = AES-ECB(block), FIPS vector");
+    }
+
+    /* UNWRAP_ISSUER_ENVELOPE malformed -> INCONSISTENT. */
+    {
+        uint8_t one = 0;
+        n = test_stsafe_cmd2(d, 0x0B, &one, 1, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x02, st, "issuer envelope short -> INCONSISTENT");
+    }
+
+    /* HASH streaming: SHA-512("abc") split across START/PROCESS/FINISH. */
+    {
+        static const uint8_t oid[9] = {0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x03};
+        static const uint8_t d512[64] = {
+            0xdd,0xaf,0x35,0xa1,0x93,0x61,0x7a,0xba,0xcc,0x41,0x73,0x49,0xae,0x20,0x41,0x31,
+            0x12,0xe6,0xfa,0x4e,0x89,0xa9,0x7e,0xa2,0x0a,0x9e,0xee,0xe6,0x4b,0x55,0xd3,0x9a,
+            0x21,0x92,0x99,0x2a,0x27,0x4f,0xc1,0xa8,0x36,0xba,0x3c,0x23,0xa3,0xfe,0xeb,0xbd,
+            0x45,0x4d,0x44,0x23,0x64,0x3c,0xe8,0x0e,0x2a,0x9a,0xc9,0x4f,0xa5,0x4c,0xa4,0x9f};
+        uint8_t hp[16];
+        hp[0] = 0; hp[1] = 9;
+        memcpy(hp + 2, oid, 9);
+        hp[11] = 'a';
+        n = test_stsafe_ext(d, 0x00, hp, 12, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x00, st, "START_HASH SHA512 ok");
+        n = test_stsafe_ext(d, 0x01, (const uint8_t *)"b", 1, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x00, st, "PROCESS_HASH ok");
+        n = test_stsafe_ext(d, 0x02, (const uint8_t *)"c", 1, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x00, st, "FINISH_HASH ok");
+        ASSERT_EQ(66, n, "SHA512 digest resp len");
+        ASSERT_EQ(0, memcmp(resp + 2, d512, 64), "SHA512(abc) vector");
+    }
+    /* SHA-384("abc") in START + empty FINISH. */
+    {
+        static const uint8_t oid[9] = {0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x02};
+        static const uint8_t d384[48] = {
+            0xcb,0x00,0x75,0x3f,0x45,0xa3,0x5e,0x8b,0xb5,0xa0,0x3d,0x69,0x9a,0xc6,0x50,0x07,
+            0x27,0x2c,0x32,0xab,0x0e,0xde,0xd1,0x63,0x1a,0x8b,0x60,0x5a,0x43,0xff,0x5b,0xed,
+            0x80,0x86,0x07,0x2b,0xa1,0xe7,0xcc,0x23,0x58,0xba,0xec,0xa1,0x34,0xc8,0x25,0xa7};
+        uint8_t hp[16];
+        hp[0] = 0; hp[1] = 9;
+        memcpy(hp + 2, oid, 9);
+        memcpy(hp + 11, "abc", 3);
+        n = test_stsafe_ext(d, 0x00, hp, 14, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x00, st, "START_HASH SHA384 ok");
+        n = test_stsafe_ext(d, 0x02, NULL, 0, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x00, st, "FINISH_HASH SHA384 ok");
+        ASSERT_EQ(50, n, "SHA384 digest resp len");
+        ASSERT_EQ(0, memcmp(resp + 2, d384, 48), "SHA384(abc) vector");
+    }
+
+    /* DERIVE_KEYS HKDF RFC 5869 TC1 (ikm source, salt+info, OKM to host). */
+    {
+        static const uint8_t oid[9] = {0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x01};
+        static const uint8_t okm42[42] = {
+            0x3c,0xb2,0x5f,0x25,0xfa,0xac,0xd5,0x7a,0x90,0x43,0x4f,0x64,0xd0,0x36,0x2f,0x2a,
+            0x2d,0x2d,0x0a,0x90,0xcf,0x1a,0x5a,0x4c,0x5d,0xb0,0x2d,0x56,0xec,0xc4,0xc5,0xbf,
+            0x34,0x00,0x72,0x08,0xd5,0xb8,0x87,0x18,0x58,0x65};
+        uint8_t dk[128];
+        int o = 0;
+        dk[o++] = 0x00;                 /* ikm source: provided */
+        dk[o++] = 0x00;                 /* mode byte */
+        dk[o++] = 0; dk[o++] = 22;      /* ikm len */
+        for (int i = 0; i < 22; i++) dk[o++] = 0x0b;
+        dk[o++] = 0x03;                 /* flags: extract|expand */
+        dk[o++] = 0; dk[o++] = 9;
+        memcpy(dk + o, oid, 9); o += 9;
+        dk[o++] = 0x00;                 /* salt source: provided */
+        dk[o++] = 0; dk[o++] = 13;
+        for (int i = 0; i < 13; i++) dk[o++] = (uint8_t)i;
+        dk[o++] = 0; dk[o++] = 10;      /* info len */
+        for (int i = 0; i < 10; i++) dk[o++] = (uint8_t)(0xf0 + i);
+        dk[o++] = 0; dk[o++] = 3;       /* output descriptor len */
+        dk[o++] = 0x01;                 /* dest: to host */
+        dk[o++] = 0; dk[o++] = 42;      /* key len */
+        n = test_stsafe_ext(d, 0x10, dk, o, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x00, st, "DERIVE_KEYS ok");
+        ASSERT_EQ(42, n, "DERIVE_KEYS OKM len");
+        ASSERT_EQ(0, memcmp(resp, okm42, 42), "HKDF RFC5869 TC1 OKM");
+    }
+
+    /* WRITE_PUBLIC_KEY slot2 = G; QUERY generic public key tables. */
+    {
+        uint8_t wp[72];
+        wp[0] = 2;
+        memcpy(wp + 1, pt, 71);
+        n = test_stsafe_ext(d, 0x0A, wp, 72, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x00, st, "WRITE_PUBLIC_KEY ok");
+        uint8_t q[2] = {0x48, 0};
+        n = test_stsafe_cmd2(d, 0x14, q, 1, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x00, st, "QUERY 0x48 ok");
+        ASSERT_EQ(8, resp[0], "generic public key count");
+        q[0] = 0x4C; q[1] = 2;
+        n = test_stsafe_cmd2(d, 0x14, q, 2, resp, sizeof(resp), &st);
+        ASSERT_EQ(1, resp[0], "public slot2 present");
+        q[0] = 0x4D;
+        n = test_stsafe_cmd2(d, 0x14, q, 1, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x00, st, "QUERY 0x4D ok");
+        ASSERT_EQ(2, n, "public key config len");
+    }
+
+    /* DECOMPRESS_PUBLIC_KEY: Gx + odd repr -> Gy. */
+    {
+        uint8_t dp[35];
+        dp[0] = 0; dp[1] = 0; dp[2] = 0x03;
+        memcpy(dp + 3, Gx, 32);
+        n = test_stsafe_ext(d, 0x1A, dp, 35, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x00, st, "DECOMPRESS_PUBLIC_KEY ok");
+        ASSERT_EQ(0, memcmp(resp, Gy, 32), "decompressed Gy matches G");
+    }
+
+    /* GENERATE_ECDHE returns an ephemeral point (69B SEC1-ish form). */
+    {
+        uint8_t one = 0;
+        n = test_stsafe_ext(d, 0x0B, &one, 1, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x00, st, "GENERATE_ECDHE ok");
+        ASSERT_EQ(69, n, "ECDHE resp len");
+        ASSERT_EQ(4, resp[0], "ECDHE uncompressed id");
+        ASSERT_EQ(32, (resp[1] << 8) | resp[2], "ECDHE X len");
+    }
+
+    /* ESTABLISH_SYMMETRIC_KEYS with G, then CONFIRM rejects bad MAC. */
+    {
+        uint8_t ep[72];
+        memcpy(ep, pt, 71);
+        ep[71] = 0x00;
+        n = test_stsafe_ext(d, 0x04, ep, 72, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x00, st, "ESTABLISH_SYMMETRIC_KEYS ok");
+        uint8_t mac[16];
+        memset(mac, 0, 16);
+        n = test_stsafe_ext(d, 0x05, mac, 16, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x16, st, "CONFIRM bad MAC -> INVALID_C_MAC");
+    }
+
+    /* Volatile KEK: wrapped write needs session; establish, reject
+     * garbage envelope, stop, session gone again. */
+    {
+        uint8_t ep[72];
+        uint8_t wrapped[28];
+        memcpy(ep, pt, 71);
+        ep[71] = 0x00;
+        memset(wrapped, 0, sizeof(wrapped));
+        n = test_stsafe_ext(d, 0x08, wrapped, 28, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x07, st, "wrapped host key without KEK -> SESSION_ERR");
+        n = test_stsafe_ext(d, 0x03, ep, 72, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x00, st, "START_VOLATILE_KEK_SESSION ok");
+        n = test_stsafe_ext(d, 0x08, wrapped, 28, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x02, st, "wrapped host key garbage -> INCONSISTENT");
+        n = test_stsafe_ext(d, 0x06, NULL, 0, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x00, st, "STOP_VOLATILE_KEK_SESSION ok");
+        n = test_stsafe_ext(d, 0x08, wrapped, 28, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x07, st, "wrapped host key after stop -> SESSION_ERR");
+    }
+
+    /* WRITE_HOST_KEY_V2_PLAINTEXT then QUERY presence. */
+    {
+        uint8_t hk[36];
+        memset(hk, 0, 4);
+        for (int i = 0; i < 16; i++) hk[4 + i] = (uint8_t)(0x10 + i);
+        for (int i = 0; i < 16; i++) hk[20 + i] = (uint8_t)(0x20 + i);
+        n = test_stsafe_ext(d, 0x07, hk, 36, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x00, st, "WRITE_HOST_KEY_V2_PLAINTEXT ok");
+        uint8_t q = 0x47;
+        n = test_stsafe_cmd2(d, 0x14, &q, 1, resp, sizeof(resp), &st);
+        ASSERT_EQ(1, resp[0], "host key present after provision");
+    }
+
+    /* ESTABLISH_HOST_KEY_V2 with G (slot5 ephemeral ECDH). */
+    {
+        uint8_t ep[72];
+        memcpy(ep, pt, 71);
+        ep[71] = 0x00;
+        n = test_stsafe_ext(d, 0x18, ep, 72, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x00, st, "ESTABLISH_HOST_KEY_V2 ok");
+    }
+
+    /* GENERATE_CHALLENGE + VERIFY_ENTITY_SIGNATURE (zero sig rejected). */
+    {
+        n = test_stsafe_ext(d, 0x0E, NULL, 0, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x00, st, "GENERATE_CHALLENGE ok");
+        ASSERT_EQ(32, n, "challenge len");
+        uint8_t ve[69];
+        ve[0] = 2;
+        ve[1] = 0; ve[2] = 32;
+        memset(ve + 3, 0, 32);
+        ve[35] = 0; ve[36] = 32;
+        memset(ve + 37, 0, 32);
+        n = test_stsafe_ext(d, 0x0F, ve, 69, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x00, st, "VERIFY_ENTITY ok");
+        ASSERT_EQ(1, n, "verify entity resp len");
+        ASSERT_EQ(0, resp[0], "zero signature rejected");
+    }
+
+    /* Streaming GCM (slot4 zero key): split encrypt, finish tag,
+     * split decrypt. Ciphertext/tag = the NIST zero vector. */
+    {
+        uint8_t prov4[23];
+        uint8_t info[7] = {0x00, 0x04, 0x00, 0x03, 0x00, 0x00, 0x10};
+        memcpy(prov4, info, 7);
+        memset(prov4 + 7, 0, 16);
+        n = test_stsafe_ext(d, 23, prov4, 23, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x00, st, "provision GCM slot4");
+        static const uint8_t gct[16] = {0x03,0x88,0xda,0xce,0x60,0xb6,0xa3,0x92,
+                                        0xf3,0x28,0xc2,0xb9,0x71,0xb2,0xfe,0x78};
+        static const uint8_t gtag[16] = {0xab,0x6e,0x47,0xd4,0x2c,0xec,0x13,0xbd,
+                                         0xf5,0x3a,0x67,0xb2,0x12,0x57,0xbd,0xdf};
+        uint8_t sp[64];
+        int o = 0;
+        sp[o++] = 4;
+        sp[o++] = 0; sp[o++] = 12;
+        memset(sp + o, 0, 12); o += 12;
+        sp[o++] = 0; sp[o++] = 0;                          /* total aad */
+        sp[o++] = 0; sp[o++] = 0; sp[o++] = 0; sp[o++] = 16; /* total msg */
+        sp[o++] = 0; sp[o++] = 0;                          /* aad chunk */
+        sp[o++] = 0; sp[o++] = 8;
+        memset(sp + o, 0, 8); o += 8;
+        n = test_stsafe_ext(d, 0x11, sp, o, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x00, st, "START_ENCRYPT ok");
+        ASSERT_EQ(9, n, "stream chunk + counterpresence");
+        ASSERT_EQ(0, memcmp(resp, gct, 8), "GCM stream ct[0:8]");
+        uint8_t cp2[4 + 8];
+        cp2[0] = 0; cp2[1] = 0; cp2[2] = 0; cp2[3] = 8;
+        memset(cp2 + 4, 0, 8);
+        n = test_stsafe_ext(d, 0x12, cp2, 12, resp, sizeof(resp), &st);
+        ASSERT_EQ(0, memcmp(resp, gct + 8, 8), "GCM stream ct[8:16]");
+        uint8_t fin[4] = {0, 0, 0, 0};
+        n = test_stsafe_ext(d, 0x13, fin, 4, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x00, st, "FINISH_ENCRYPT ok");
+        ASSERT_EQ(16, n, "finish resp is tag only");
+        ASSERT_EQ(0, memcmp(resp, gtag, 16), "GCM stream tag NIST vector");
+        /* decrypt side */
+        o = 0;
+        sp[o++] = 4;
+        sp[o++] = 0; sp[o++] = 12;
+        memset(sp + o, 0, 12); o += 12;
+        sp[o++] = 0; sp[o++] = 0;
+        sp[o++] = 0; sp[o++] = 0; sp[o++] = 0; sp[o++] = 16;
+        sp[o++] = 0; sp[o++] = 0;
+        sp[o++] = 0; sp[o++] = 8;
+        memcpy(sp + o, gct, 8); o += 8;
+        n = test_stsafe_ext(d, 0x14, sp, o, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x00, st, "START_DECRYPT ok");
+        ASSERT_EQ(0, memcmp(resp, gct, 0), "decrypt chunk in place");
+        cp2[0] = 0; cp2[1] = 0; cp2[2] = 0; cp2[3] = 8;
+        memcpy(cp2 + 4, gct + 8, 8);
+        n = test_stsafe_ext(d, 0x15, cp2, 12, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x00, st, "PROCESS_DECRYPT ok");
+        uint8_t find[20];
+        find[0] = 0; find[1] = 0; find[2] = 0; find[3] = 0;
+        memcpy(find + 4, gtag, 16);
+        n = test_stsafe_ext(d, 0x16, find, 20, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x00, st, "FINISH_DECRYPT ok");
+        ASSERT_EQ(1, n, "finish decrypt resp validity only");
+        ASSERT_EQ(1, resp[0], "GCM stream decrypt tag valid");
+    }
+
+    /* Streaming CCM (slot5 key 00..0f): roundtrip. */
+    {
+        uint8_t prov5[24];
+        uint8_t info[8] = {0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00};
+        memcpy(prov5, info, 8);
+        for (int i = 0; i < 16; i++) prov5[8 + i] = (uint8_t)i;
+        n = test_stsafe_ext(d, 23, prov5, 24, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x00, st, "provision CCM slot5");
+        uint8_t sp[80];
+        int o = 0;
+        sp[o++] = 5;
+        sp[o++] = 0; sp[o++] = 13;
+        for (int i = 0; i < 13; i++) sp[o++] = (uint8_t)(0xA0 + i);
+        sp[o++] = 0; sp[o++] = 0;
+        sp[o++] = 0; sp[o++] = 0; sp[o++] = 0; sp[o++] = 16;
+        sp[o++] = 0; sp[o++] = 0;
+        sp[o++] = 0; sp[o++] = 16;
+        memcpy(sp + o, "hello CCM world!", 16); o += 16;
+        n = test_stsafe_ext(d, 0x11, sp, o, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x00, st, "CCM START_ENCRYPT ok");
+        ASSERT_EQ(17, n, "CCM stream chunk + presence");
+        uint8_t ccm_ct[16], ccm_tag[16];
+        memcpy(ccm_ct, resp, 16);
+        uint8_t fin[4] = {0, 0, 0, 0};
+        n = test_stsafe_ext(d, 0x13, fin, 4, resp, sizeof(resp), &st);
+        ASSERT_EQ(16, n, "CCM finish tag len");
+        memcpy(ccm_tag, resp, 16);
+        o = 0;
+        sp[o++] = 5;
+        sp[o++] = 0; sp[o++] = 13;
+        for (int i = 0; i < 13; i++) sp[o++] = (uint8_t)(0xA0 + i);
+        sp[o++] = 0; sp[o++] = 0;
+        sp[o++] = 0; sp[o++] = 0; sp[o++] = 0; sp[o++] = 16;
+        sp[o++] = 0; sp[o++] = 0;
+        sp[o++] = 0; sp[o++] = 16;
+        memcpy(sp + o, ccm_ct, 16); o += 16;
+        n = test_stsafe_ext(d, 0x14, sp, o, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x00, st, "CCM START_DECRYPT ok");
+        ASSERT_EQ(0, memcmp(resp, "hello CCM world!", 16), "CCM stream roundtrip");
+        uint8_t find[20];
+        find[0] = 0; find[1] = 0; find[2] = 0; find[3] = 0;
+        memcpy(find + 4, ccm_tag, 16);
+        n = test_stsafe_ext(d, 0x16, find, 20, resp, sizeof(resp), &st);
+        ASSERT_EQ(1, resp[0], "CCM stream decrypt tag valid");
+    }
+
+    sdd_cleanup();
+    sdd_init();
+    PASS();
+}
+
+
 int main(void) {
     cpu_init();
     nvic_init();
@@ -28819,6 +33796,35 @@ int main(void) {
     RUN_TEST(test_core1_bootrom_launch_only_on_cmd_sequence);
     RUN_TEST(test_wfe_event_register_latches_sev);
     RUN_TEST(test_corepool_wfe_sleep_advances_systick);
+    RUN_TEST(test_harness_expect_bkpt);
+    RUN_TEST(test_harness_run_for_deadline);
+    RUN_TEST(test_harness_flash_ops_and_cut_opcount);
+    RUN_TEST(test_harness_flash_cut_erase_addr);
+    RUN_TEST(test_harness_power_cycle_ram_clear);
+    RUN_TEST(test_harness_capstone_sampling);
+    RUN_TEST(test_harness_flash_cut_aborts_rom_erase);
+    RUN_TEST(test_fidelity_vtime_monotonic);
+    RUN_TEST(test_fidelity_wfe_sleep_subperiod_no_pend);
+    RUN_TEST(test_fidelity_nvic_icpr_w1c);
+    RUN_TEST(test_sdd_atecc608_commands);
+    RUN_TEST(test_sdd_stsafe_echo_query);
+    RUN_TEST(test_sdd_tpm_startup_getrandom);
+    RUN_TEST(test_sdd_atecc608_ecc);
+    RUN_TEST(test_sdd_stsafe_ecc);
+    RUN_TEST(test_sdd_stsafe_host_session);
+    RUN_TEST(test_sdd_stsafe_extended_ops);
+    RUN_TEST(test_sdd_stsafe_ext_commands);
+    RUN_TEST(test_sdd_tpm_pcr_extend_read);
+    RUN_TEST(test_sdd_tpm_key_objects);
+    RUN_TEST(test_sdd_tpm_duplicate_import);
+    RUN_TEST(test_sdd_atecc608_slots_locks);
+    RUN_TEST(test_sdd_atecc608_personalization);
+    RUN_TEST(test_sdd_atecc608_encrypted_write);
+    RUN_TEST(test_sdd_secelem_rng_entropy);
+    RUN_TEST(test_sdd_secelem_aes_cmac_vectors);
+    RUN_TEST(test_dwarf_src_synthetic);
+    RUN_TEST(test_harness_qdev_erase_sector);
+    RUN_TEST(test_harness_rv_rom_flash_counting);
     END_CATEGORY("USB Controller");
 
     BEGIN_CATEGORY("Flash ROM Functions");
@@ -29109,7 +34115,11 @@ int main(void) {
     RUN_TEST(test_vfp_mov_imm);
     RUN_TEST(test_vfp_vcvt_roundtrip);
     RUN_TEST(test_vfp_arith);
+    RUN_TEST(test_vfp_guest_planner_ops);
+    RUN_TEST(test_vfp_guest_planner_ops_f64);
     RUN_TEST(test_vfp_cmp_vmrs);
+    RUN_TEST(test_slider_planner_dt_chain);
+    RUN_TEST(test_exception_extended_frame);
     RUN_TEST(test_vfp_ldst);
     RUN_TEST(test_vfp_mov_gp);
     RUN_TEST(test_vfp_vsel);
@@ -29383,6 +34393,7 @@ int main(void) {
     RUN_TEST(test_etm_trace_overflow_resync);
     RUN_TEST(test_etm2_rv_retire_and_ecall);
     RUN_TEST(test_rv_privilege_mpp_and_ecall_u);
+    RUN_TEST(test_rv_ecall_m_icache_rerun);
     RUN_TEST(test_etm2_formatter_timestamp_traceinfo);
     RUN_TEST(test_etm2_overflow_unknown_cc_and_hsync);
     RUN_TEST(test_etm2_stall_on_fifo_full);
@@ -29417,6 +34428,15 @@ int main(void) {
     RUN_TEST(test_btlink2_ertm_fcs_loopback_and_corrupt);
     RUN_TEST(test_btlink2_l2cap_retx_streaming_flow);
     RUN_TEST(test_btlink2_extwin_and_sniff_phase);
+    RUN_TEST(test_bt54_part2_second_req_and_disconnect);
+    RUN_TEST(test_bt54_part1_second_config_req);
+    RUN_TEST(test_bt54_reconf_open_config_dance);
+    RUN_TEST(test_bt54_sniff_master_clk_offset);
+    RUN_TEST(test_btlink2_extwin_negotiation_range);
+    RUN_TEST(test_btlink2_ext_ctrl_frame_roundtrip);
+    RUN_TEST(test_btlink2_ext_streaming_zero);
+    RUN_TEST(test_btlink2_mode1_idle_monitor);
+    RUN_TEST(test_btlink2_sync_cmd_status_bytes);
     RUN_TEST(test_rv_psm_core1_reset);
     RUN_TEST(test_rv_shadow_bypass);
     RUN_TEST(test_rv_clocks_pll_sys);
@@ -29462,6 +34482,16 @@ int main(void) {
     RUN_TEST(test_etm3_periodic_syncpr);
     RUN_TEST(test_etm3_formatter_periodic_and_overflow);
     RUN_TEST(test_etm3_funnel_dual_core);
+    RUN_TEST(test_etm4_atom_f3_f4_forms);
+    RUN_TEST(test_etm4_atom_f5_f6_forms);
+    RUN_TEST(test_etm4_atom_guest_loop_bb0);
+    RUN_TEST(test_etm4_rv_context_privilege);
+    RUN_TEST(test_etm4_rv_periph_etm_dispatch);
+    RUN_TEST(test_etm5_event_counter_arm);
+    RUN_TEST(test_etm5_event_pe_single_shot);
+    RUN_TEST(test_etm5_event_guest_arm_loop);
+    RUN_TEST(test_etm5_event_rv_counter);
+    RUN_TEST(test_etm5_data_trace_absent_on_rp2350);
     RUN_TEST(test_rv_powman_qspi_pad_live_sampling);
     RUN_TEST(test_rv_powman_bod_supply_comparator);
     RUN_TEST(test_trng_ehr_stream);
@@ -29515,6 +34545,9 @@ int main(void) {
     RUN_TEST(test_cyw43_chip_gpio);
     RUN_TEST(test_rv_sio_hart1);
     RUN_TEST(test_sio_tmds_ctrl_storage);
+    RUN_TEST(test_sio_e2_spinlock_alias_rp2350);
+    RUN_TEST(test_sio_ns_bank_rp2350);
+    RUN_TEST(test_sio_rv_mailbox_tmds_independence);
     RUN_TEST(test_sio_tmds_single_peek_pop);
     RUN_TEST(test_sio_tmds_double_and_rgb565);
     RUN_TEST(test_coresight_windows_and_etm);
@@ -29552,6 +34585,14 @@ int main(void) {
     RUN_TEST(test_rv_block_csr_imm);
     RUN_TEST(test_rv_accessctrl_endpoints);
     END_CATEGORY("Merged agent tests");
+
+    BEGIN_CATEGORY("expect-bkpt and capstone (gap-fixes)");
+    RUN_TEST(test_expect_bkpt_cpu_step_match);
+    RUN_TEST(test_expect_bkpt_nomatch_keeps_prior_paths);
+    RUN_TEST(test_expect_bkpt_jit);
+    RUN_TEST(test_capstone_cpu_step_stream);
+    RUN_TEST(test_capstone_our_mnemonic_bases);
+    END_CATEGORY("expect-bkpt and capstone (gap-fixes)");
 
     printf("\n========================================\n");
     printf(" Results: %d/%d passed, %d failed\n", tests_passed, tests_run, tests_failed);

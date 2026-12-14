@@ -18,6 +18,7 @@
 #include "qspidev.h"
 #include "emulator.h"
 #include "spi.h"
+#include "harness.h"
 
 extern void gpio_inject_level(uint8_t pin, uint8_t value);
 
@@ -27,6 +28,7 @@ typedef struct {
     uint32_t rx_pos; /* bytes clocked in */
     uint32_t addr;   /* latched address for data commands */
     int quad;
+    int cut_suppress; /* harness flash-cut fired: drop this program stream */
 } qdev_cs_t;
 
 static qdev_cs_t qcs[2];
@@ -323,9 +325,15 @@ void qdev_direct_write(int cs, uint8_t byte) {
         if (tp >= 1 && tp <= 3) {
             c->addr = (c->addr << 8) | byte;
         } else if (c->cmd == 0x02) {
-            /* PAGE PROGRAM (flash) / SPI WRITE (psram) data byte */
+            /* PAGE PROGRAM (flash) / SPI WRITE (psram) data byte.
+             * Harness: count the op at its first data byte; a fired
+             * cut suppresses the rest of the stream (power is gone). */
+            if (cs == 0 && tp == 4 &&
+                harness_flash_op_begin(FLASH_OP_PROGRAM, c->addr, 256))
+                c->cut_suppress = 1;
             if (cs == 0) {
-                if (c->addr < FLASH_SIZE_MAX) cpu.flash[c->addr] = byte;
+                if (!c->cut_suppress && c->addr < FLASH_SIZE_MAX)
+                    cpu.flash[c->addr] = byte;
             } else if (qdev_psram && c->addr < qdev_psram_bytes) {
                 qdev_psram[c->addr] = byte;
             }
@@ -337,15 +345,20 @@ void qdev_direct_write(int cs, uint8_t byte) {
         if (tp == 3 && cs == 0) {
             uint32_t sz = (c->cmd == 0x20) ? 4096u :
                           (c->cmd == 0xD8) ? 32768u : 65536u;
-            uint32_t base = c->addr & ~(sz - 1);
-            for (uint32_t i = 0; i < sz && base + i < FLASH_SIZE_MAX; i++)
-                cpu.flash[base + i] = 0xFF;
+            /* tp==3 executes before the third address byte shifts in:
+             * c->addr holds addr[23:8]; sector alignment (>=4K) makes
+             * the not-yet-clocked low byte irrelevant to the base. */
+            uint32_t base = (c->addr << 8) & ~(sz - 1);
+            if (!harness_flash_op_begin(FLASH_OP_ERASE, base, sz))
+                for (uint32_t i = 0; i < sz && base + i < FLASH_SIZE_MAX; i++)
+                    cpu.flash[base + i] = 0xFF;
         }
         if (tp >= 1 && tp <= 3) c->addr = (c->addr << 8) | byte;
         break;
     }
     case 0xC7: /* CHIP ERASE */
-        if (tp == 1 && cs == 0)
+        if (tp == 1 && cs == 0 &&
+            !harness_flash_op_begin(FLASH_OP_CHIP_ERASE, 0, FLASH_SIZE_MAX))
             memset(cpu.flash, 0xFF, FLASH_SIZE_MAX);
         break;
     default:

@@ -38,6 +38,8 @@
 
 #include "gdb.h"
 #include "emulator.h"
+#include "harness.h"
+#include "qspidev.h"
 #include "rp2350_rv/rv_cpu.h"
 
 #ifdef __EMSCRIPTEN__
@@ -434,7 +436,7 @@ static int gdb_eval_condition(const gdb_condition_t *cond, int core_id) {
 
 static void handle_query(const char *pkt) {
     if (strncmp(pkt, "qSupported", 10) == 0) {
-        gdb_send_packet("PacketSize=4096;swbreak+;hwbreak+;multiprocess-");
+        gdb_send_packet("PacketSize=4096;swbreak+;hwbreak+;multiprocess-;qXfer:features:read+");
     } else if (strncmp(pkt, "qAttached", 9) == 0) {
         gdb_send_packet("1");
     } else if (strncmp(pkt, "qC", 2) == 0) {
@@ -450,6 +452,61 @@ static void handle_query(const char *pkt) {
             gdb_send_packet("m1");
     } else if (strncmp(pkt, "qsThreadInfo", 12) == 0) {
         gdb_send_packet("l");  /* End of thread list */
+    } else if (strncmp(pkt, "qXfer:features:read:", 20) == 0) {
+        /* Target description XML (org.gnu.gdb.arm.core / riscv.core):
+         * generic/multiarch gdb clients reject our bare 17-register
+         * 'g' packet against their legacy ARM register list without
+         * it ("Truncated register 16"). Serve target.xml in chunks:
+         * 'm' + raw bytes while more remain, 'l' + final chunk. */
+        static const char arm_xml[] =
+            "<?xml version=\"1.0\"?><!DOCTYPE target SYSTEM \"gdb-target.dtd\">"
+            "<target version=\"1.0\"><architecture>arm</architecture>"
+            "<feature name=\"org.gnu.gdb.arm.core\">"
+            "<reg name=\"r0\" bitsize=\"32\"/><reg name=\"r1\" bitsize=\"32\"/>"
+            "<reg name=\"r2\" bitsize=\"32\"/><reg name=\"r3\" bitsize=\"32\"/>"
+            "<reg name=\"r4\" bitsize=\"32\"/><reg name=\"r5\" bitsize=\"32\"/>"
+            "<reg name=\"r6\" bitsize=\"32\"/><reg name=\"r7\" bitsize=\"32\"/>"
+            "<reg name=\"r8\" bitsize=\"32\"/><reg name=\"r9\" bitsize=\"32\"/>"
+            "<reg name=\"r10\" bitsize=\"32\"/><reg name=\"r11\" bitsize=\"32\"/>"
+            "<reg name=\"r12\" bitsize=\"32\"/><reg name=\"sp\" bitsize=\"32\"/>"
+            "<reg name=\"lr\" bitsize=\"32\"/><reg name=\"pc\" bitsize=\"32\"/>"
+            "<reg name=\"cpsr\" bitsize=\"32\"/></feature></target>";
+        static const char rv_xml[] =
+            "<?xml version=\"1.0\"?><!DOCTYPE target SYSTEM \"gdb-target.dtd\">"
+            "<target version=\"1.0\"><architecture>riscv:rv32</architecture>"
+            "<feature name=\"org.gnu.gdb.riscv.core\">"
+            "<reg name=\"x0\" bitsize=\"32\"/><reg name=\"x1\" bitsize=\"32\"/>"
+            "<reg name=\"x2\" bitsize=\"32\"/><reg name=\"x3\" bitsize=\"32\"/>"
+            "<reg name=\"x4\" bitsize=\"32\"/><reg name=\"x5\" bitsize=\"32\"/>"
+            "<reg name=\"x6\" bitsize=\"32\"/><reg name=\"x7\" bitsize=\"32\"/>"
+            "<reg name=\"x8\" bitsize=\"32\"/><reg name=\"x9\" bitsize=\"32\"/>"
+            "<reg name=\"x10\" bitsize=\"32\"/><reg name=\"x11\" bitsize=\"32\"/>"
+            "<reg name=\"x12\" bitsize=\"32\"/><reg name=\"x13\" bitsize=\"32\"/>"
+            "<reg name=\"x14\" bitsize=\"32\"/><reg name=\"x15\" bitsize=\"32\"/>"
+            "<reg name=\"x16\" bitsize=\"32\"/><reg name=\"x17\" bitsize=\"32\"/>"
+            "<reg name=\"x18\" bitsize=\"32\"/><reg name=\"x19\" bitsize=\"32\"/>"
+            "<reg name=\"x20\" bitsize=\"32\"/><reg name=\"x21\" bitsize=\"32\"/>"
+            "<reg name=\"x22\" bitsize=\"32\"/><reg name=\"x23\" bitsize=\"32\"/>"
+            "<reg name=\"x24\" bitsize=\"32\"/><reg name=\"x25\" bitsize=\"32\"/>"
+            "<reg name=\"x26\" bitsize=\"32\"/><reg name=\"x27\" bitsize=\"32\"/>"
+            "<reg name=\"x28\" bitsize=\"32\"/><reg name=\"x29\" bitsize=\"32\"/>"
+            "<reg name=\"x30\" bitsize=\"32\"/><reg name=\"x31\" bitsize=\"32\"/>"
+            "<reg name=\"pc\" bitsize=\"32\"/></feature></target>";
+        const char *xml = gdb_is_riscv ? rv_xml : arm_xml;
+        int xlen = (int)strlen(xml);
+        long off = 0, want = 0;
+        const char *colon = strrchr(pkt, ':');
+        if (colon) sscanf(colon + 1, "%ld,%ld", &off, &want);
+        if (!strstr(pkt, "target.xml") || off < 0 || off >= xlen) {
+            gdb_send_packet("l");
+        } else {
+            int chunk = (int)((want > 0 && want < xlen - off) ? want : (xlen - off));
+            char resp[4096];
+            resp[0] = (off + chunk < xlen) ? 'm' : 'l';
+            memcpy(resp + 1, xml + off, chunk);
+            resp[1 + chunk] = '\0';
+            gdb_send_packet(resp);
+        }
     } else if (strncmp(pkt, "qTStatus", 8) == 0) {
         gdb_send_packet("");
     } else if (strncmp(pkt, "qRcmd,", 6) == 0) {
@@ -468,6 +525,15 @@ static void handle_query(const char *pkt) {
             gdb_send_output("  monitor cond <N> r<R>><V>   - Set condition on BP #N\n");
             gdb_send_output("  monitor cond <N> mem[<A>]==<V> - Memory condition\n");
             gdb_send_output("  monitor uncond <N>      - Remove condition from BP #N\n");
+            gdb_send_output("  monitor vtime           - Virtual cycles + guest Hz\n");
+            gdb_send_output("  monitor run-for <us|off> - Stop after N virtual us on continue\n");
+            gdb_send_output("  monitor power-cycle     - RAM cleared, flash kept, cores reset\n");
+            gdb_send_output("  monitor flash info      - Flash base/size\n");
+            gdb_send_output("  monitor flash ops [reset] - Flash program/erase op count\n");
+            gdb_send_output("  monitor flash cut <N>   - Power-cut before flash op N\n");
+            gdb_send_output("  monitor flash cut erase <addr> - Cut before erase covering addr\n");
+            gdb_send_output("  monitor flash cut off|status\n");
+            gdb_send_output("  monitor flash trace <file|off> - Trace flash ops to file\n");
             gdb_send_packet("OK");
         } else if (strncmp(cmd, "info break", 10) == 0) {
             char line[128];
@@ -563,6 +629,82 @@ static void handle_query(const char *pkt) {
                 }
                 gdb_send_packet("OK");
             }
+        } else if (strncmp(cmd, "vtime", 5) == 0) {
+            char line[128];
+            snprintf(line, sizeof(line), "vtime %llu cycles %u hz\n",
+                     (unsigned long long)harness_vtime_cycles(),
+                     (unsigned)harness_vtime_hz());
+            gdb_send_output(line);
+            gdb_send_packet("OK");
+        } else if (strncmp(cmd, "run-for ", 8) == 0) {
+            if (strncmp(cmd + 8, "off", 3) == 0) {
+                harness_run_for_off();
+                gdb_send_output("run-for off\n");
+            } else {
+                uint32_t us = (uint32_t)strtoul(cmd + 8, NULL, 0);
+                harness_run_for_us(us);
+                char line[128];
+                snprintf(line, sizeof(line), "run-for %u us (deadline cycle %llu)\n",
+                         (unsigned)us,
+                         (unsigned long long)harness_deadline_cycles());
+                gdb_send_output(line);
+            }
+            gdb_send_packet("OK");
+        } else if (strncmp(cmd, "power-cycle", 11) == 0) {
+            /* Complete immediately: RAM cleared, watchdog scratch
+             * cleared (unlike watchdog reboot), flash kept, op
+             * counter re-based, armed cut stays armed. */
+            harness_request_power_cycle();
+            harness_service_power_cycle();
+            gdb_send_output("power cycled\n");
+            gdb_send_packet("OK");
+        } else if (strncmp(cmd, "flash ", 6) == 0) {
+            const char *sub = cmd + 6;
+            char line[256];
+            if (strncmp(sub, "info", 4) == 0) {
+                snprintf(line, sizeof(line), "flash base=0x%08X size=0x%08X\n",
+                         (unsigned)FLASH_BASE,
+                         (unsigned)qdev_flash_window_size());
+                gdb_send_output(line);
+            } else if (strncmp(sub, "ops reset", 9) == 0) {
+                harness_flash_ops_reset();
+                gdb_send_output("flash ops reset\n");
+            } else if (strncmp(sub, "ops", 3) == 0) {
+                snprintf(line, sizeof(line), "flash ops %llu\n",
+                         (unsigned long long)harness_flash_op_count());
+                gdb_send_output(line);
+            } else if (strncmp(sub, "cut off", 7) == 0) {
+                harness_flash_cut_off();
+                gdb_send_output("flash cut off\n");
+            } else if (strncmp(sub, "cut status", 10) == 0) {
+                char st[128];
+                harness_flash_cut_status(st, sizeof(st));
+                snprintf(line, sizeof(line), "flash cut %s\n", st);
+                gdb_send_output(line);
+            } else if (strncmp(sub, "cut erase ", 10) == 0) {
+                uint32_t a = (uint32_t)strtoul(sub + 10, NULL, 0);
+                harness_flash_cut_set_erase(a);
+                snprintf(line, sizeof(line), "flash cut armed erase addr=0x%08X\n",
+                         (unsigned)a);
+                gdb_send_output(line);
+            } else if (strncmp(sub, "cut ", 4) == 0) {
+                uint64_t n = strtoull(sub + 4, NULL, 0);
+                harness_flash_cut_set_opcount(n);
+                snprintf(line, sizeof(line), "flash cut armed op=%llu\n",
+                         (unsigned long long)n);
+                gdb_send_output(line);
+            } else if (strncmp(sub, "trace off", 9) == 0) {
+                harness_flash_trace_set(NULL);
+                gdb_send_output("flash trace off\n");
+            } else if (strncmp(sub, "trace ", 6) == 0) {
+                if (harness_flash_trace_set(sub + 6) == 0)
+                    gdb_send_output("flash trace on\n");
+                else
+                    gdb_send_output("error: cannot open trace file\n");
+            } else {
+                gdb_send_output("flash commands: info | ops [reset] | cut <N>|erase <addr>|off|status | trace <file>|off\n");
+            }
+            gdb_send_packet("OK");
         } else if (strncmp(cmd, "uncond ", 7) == 0) {
             int bp_num = atoi(cmd + 7);
             if (bp_num >= 0 && bp_num < GDB_MAX_BREAKPOINTS) {
@@ -805,6 +947,27 @@ int gdb_should_stop(uint32_t pc, int core_id) {
     if (gdb.wp_hit) return 1;
 
     if (gdb.single_step) return 1;
+
+    /* Harness: powered-off dwell after a flash cut — execution
+     * stays stopped (a continue re-stops at once) until the client
+     * issues `monitor power-cycle`. */
+    if (harness_powered_off()) {
+        gdb.stop_core = core_id;
+        return 1;
+    }
+
+    /* Harness: run-for virtual-time deadline reached. */
+    if (harness_deadline_reached()) {
+        gdb.stop_core = core_id;
+        return 1;
+    }
+    /* Harness: flash power-cut fired (or manual power-cycle request
+     * pending) — complete the power cycle now, then stop so the
+     * client sees the guest at its power-on entry. */
+    if (harness_service_power_cycle()) {
+        gdb.stop_core = core_id;
+        return 1;
+    }
 
     for (int i = 0; i < GDB_MAX_BREAKPOINTS; i++) {
         if (gdb.bp_active[i] && gdb.breakpoints[i] == pc) {

@@ -42,7 +42,11 @@
 #include "secureboot.h"
 #include "qspidev.h"
 #include "swd.h"
+#include "harness.h"
 #include "rp2350_arm/m33_cpu.h"
+
+/* Harness power-cycle hook (defined with the watchdog reboot below). */
+static void picoemu_power_cycle(void);
 
 /* Cooperative corepool + net shims implemented in wasm_net.c */
 extern int wasm_corepool_num_cores(void);
@@ -132,6 +136,7 @@ int __attribute__((used)) putchar(int c) {
 
 int picoemu_init(int arch) {
     current_arch = arch;
+    harness_set_power_cycle_hook(picoemu_power_cycle);
     cpu_init();
     memset(cpu.flash, 0xFF, FLASH_SIZE_MAX);
     timing_set_clock_mhz(1);
@@ -709,6 +714,37 @@ static void picoemu_watchdog_reboot(void) {
     enc28j60_board_reattach();
     w6300_board_reattach();
     dual_core_init();
+    if (current_arch == ARCH_RV32) {
+        wasm_bootrom_reapply_rv_entry();
+    } else {
+        cpu_reset_core(CORE0);
+        if (wasm_corepool_num_cores() > 1) cpu_reset_core(CORE1);
+        if (current_arch == ARCH_M33 || loader_ram_block_count() > 0)
+            wasm_bootrom_reapply_arm_partition();
+    }
+}
+
+/* Harness power-cycle (GDB monitor power-cycle / flash-cut): like the
+ * watchdog reboot below but WITHOUT the scratch snapshot/restore —
+ * a power-on clears watchdog scratch/REASON. RAM clearing + flash-op
+ * re-basing already happened in harness_service_power_cycle(). */
+static void picoemu_power_cycle(void) {
+    watchdog_reboot_pending = 0;
+    if (current_arch == ARCH_RV32) memset(rv_bus.sram, 0, RV_SRAM_SIZE);
+    reset_runtime_peripherals();   /* clocks_init clears watchdog scratch */
+    if (current_arch == ARCH_M33) {
+        m33_init_overlay();
+        rom_patch_rp2350_arm();
+    }
+    w5500_board_reattach();
+    enc28j60_board_reattach();
+    w6300_board_reattach();
+    dual_core_init();
+    /* Bootrom stage 1: QSPI flash sizing (mirrors native re-entry). */
+    qdev_detect_flash_size_ex(cpu.flash, FLASH_SIZE_MAX, membus_rp2350_mode);
+    fprintf(stderr, "[BOOTROM] stage=flash-size detected=0x%08X window=0x%08X\n",
+            (unsigned)qdev_flash_size(),
+            (unsigned)qdev_flash_window_size());
     if (current_arch == ARCH_RV32) {
         wasm_bootrom_reapply_rv_entry();
     } else {

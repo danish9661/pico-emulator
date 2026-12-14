@@ -496,6 +496,9 @@ void rv_trap_enter(rv_cpu_state_t *cpu, uint32_t cause, uint32_t tval) {
     if (__builtin_expect(etm_trace_active, 0)) {
         uint32_t code = cause & ~MCAUSE_INTERRUPT_BIT;
         uint32_t vec = (cause & MCAUSE_INTERRUPT_BIT) ? (16u + code) : code;
+        /* Context element first if the trap changed privilege
+         * (privilege was set to M above): EL := new privilege. */
+        etm_observe_context_change(cpu->hart_id, cpu->privilege);
         etm_observe_exception_entry(cpu->hart_id, vec,
                                     cpu->csr[CSR_MEPC], cpu->pc);
     }
@@ -540,9 +543,13 @@ void rv_trap_return(rv_cpu_state_t *cpu) {
     cpu->in_trap = 0;
 
     /* ETM trace: MRET is the RV32 exception return; emit an
-     * Exception Return packet with the restored PC (mepc). */
-    if (__builtin_expect(etm_trace_active, 0))
+     * Exception Return packet with the restored PC (mepc). A
+     * privilege change on the return emits its Context element
+     * (EL := restored privilege) first. */
+    if (__builtin_expect(etm_trace_active, 0)) {
+        etm_observe_context_change(cpu->hart_id, cpu->privilege);
         etm_observe_exception_return(cpu->hart_id, cpu->pc);
+    }
 
     if (cpu->debug_enabled)
         fprintf(stderr, "[RV-CORE%d] MRET -> PC=0x%08X\n", cpu->hart_id, cpu->pc);
@@ -981,11 +988,15 @@ static int rv_cpu_step_inner(rv_cpu_state_t *cpu) {
                                 goto decode;
                             } else if (imm12 == 0x302) { /* MRET */
                                 goto decode;
-                            } else if (imm12 == 0x000 || imm12 == 0x00F) {
-                                cpu->pc = npc; /* FENCE/NOP */
-                                cpu->x[0] = 0;
-                                cpu->step_count++; cpu->cycle_count++; cpu->instret_count++;
-                                return 0;
+                            } else if (imm12 == 0x000) { /* ECALL (0x00000073):
+                               * must trap via the slow path like every
+                               * other SYSTEM imm12; treating it as
+                               * FENCE/NOP (opcode 0x0F, RVCLS_FENCE)
+                               * silently NOP'd kernel ecalls executed
+                               * from flash (TinyOS ktask_sleep never
+                               * blocked, prio-0 USB pump starved the
+                               * shell). */
+                                goto decode;
                             } else {
                                 goto decode;
                             }

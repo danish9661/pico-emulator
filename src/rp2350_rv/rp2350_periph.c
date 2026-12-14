@@ -21,6 +21,18 @@ extern int accessctrl_endpoint_offset(uint32_t addr);
  * (including devtools.h here would clash with the ticks and otp helpers above). */
 uint32_t stubwin_read(uint32_t addr);
 void stubwin_write(uint32_t addr, uint32_t val);
+/* Per-core ETM (0xE0041000) + CTI (0xE0042000) windows dispatch to
+ * the shared devtools.c model, mirroring the ARM membus path
+ * (membus.c etm_match routing). Without this, an RV-mode guest
+ * could not program the ETM registers at all (the RV retirement
+ * observers were unreachable from guest code): writes fell into
+ * the unmapped/default space. etm_core() inside devtools.c reads
+ * the ARM active_core (0 in RV mode), so this wires hart0/live
+ * single-hart guests; hart1 register programming keeps touching
+ * core 0's ETM window, a pre-existing etm_core() limitation. */
+int etm_match(uint32_t addr);
+uint32_t etm_read(uint32_t addr);
+void etm_write(uint32_t addr, uint32_t val);
 /* GPIO pin sampling for POWMAN PWRUP wake channels (gpio.c is always
  * in EMU_SOURCES; declared here like the timer_read32 externs below
  * instead of including gpio.h). */
@@ -136,6 +148,7 @@ int rp2350_periph_match(uint32_t addr) {
     /* CORESIGHT window: raw address (alias-strip would mangle the
      * 0x1000-aligned subwindow bits); no atomic aliases there. */
     if (addr >= RP2350_CORESIGHT_BASE && addr < RP2350_CORESIGHT_BASE + 0x10000) return 1;
+    if (etm_match(addr)) return 1; /* per-core ETM/CTI windows */
     if (addr >= 0x50700000u && addr < 0x50701000u) return 1;
     uint32_t base = addr & ~0x3000u;  /* Strip atomic aliases */
 
@@ -1354,6 +1367,7 @@ uint32_t rp2350_timer1_next_wakeup_us(rp2350_periph_state_t *state) {
  * ======================================================================== */
 
 uint32_t rp2350_periph_read32(rp2350_periph_state_t *state, uint32_t addr) {
+    if (etm_match(addr)) return etm_read(addr);
     if ((addr >= RP2350_CORESIGHT_BASE && addr < RP2350_CORESIGHT_BASE + 0x10000) ||
         (addr >= 0x50700000u && addr < 0x50701000u))
         return stubwin_read(addr);
@@ -1453,6 +1467,7 @@ uint32_t rp2350_periph_read32(rp2350_periph_state_t *state, uint32_t addr) {
 }
 
 void rp2350_periph_write32(rp2350_periph_state_t *state, uint32_t addr, uint32_t val) {
+    if (etm_match(addr)) { etm_write(addr, val); return; }
     if ((addr >= RP2350_CORESIGHT_BASE && addr < RP2350_CORESIGHT_BASE + 0x10000) ||
         (addr >= 0x50700000u && addr < 0x50701000u)) {
         stubwin_write(addr, val);

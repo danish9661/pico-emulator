@@ -132,6 +132,18 @@ int  sdd_create_spimirror(int spi_bus);
  * the SS-pad watch must not fire into the mirror). */
 spi_device_cs_fn sdd_spimirror_cs_fn(void);
 
+/* Secure-element devices (src/sdd_secelem.c) */
+int sdd_create_tpm(int spi_bus);                     /* TPM 2.0 over SPI */
+int sdd_create_atecc608(int i2c_bus, int i2c_addr);  /* ATECC608A over I2C */
+int sdd_create_stsafe(int i2c_bus, int i2c_addr);    /* STSAFE-A120 over I2C */
+/* Test hooks (SHA-1/AES/CMAC vector checks + host-session client
+ * crypto for the suite, without widening the SDD API). */
+int sdd_secelem_test_sha1(const uint8_t *data, int len, uint8_t out[20]);
+int sdd_secelem_test_aes_ecb(const uint8_t *key, int klen, const uint8_t in[16],
+                             uint8_t out[16], int decrypt);
+int sdd_secelem_test_aes_cmac(const uint8_t *key, int klen, const uint8_t *msg,
+                              int len, uint8_t out[16]);
+
 /* SPI-mirror ring: 0x100|spi = CS assert, 0x200|spi = CS deassert,
  * 0x00-0xFF = MOSI byte. MISO replies come from the inject queue
  * (0xFF when empty). */

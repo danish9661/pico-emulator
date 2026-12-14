@@ -94,6 +94,10 @@ uint32_t timing_instruction_cycles_32(uint16_t upper, uint16_t lower);
 
 /* SIO (Single-cycle I/O) - RP2040 core registers */
 #define SIO_BASE        0xD0000000
+/* RP2350 Non-secure SIO bank mirror (pico-sdk addressmap.h
+ * SIO_NONSEC_BASE; datasheet §3.1.1). Secure accesses here reach
+ * the NS bank; NS-executor accesses fault. */
+#define SIO_NONSEC_BASE 0xD0020000u
 
 /* Peripherals - see individual headers (uart.h, spi.h, i2c.h, pwm.h) */
 
@@ -315,6 +319,9 @@ typedef struct {
 extern cpu_state_dual_t cores[NUM_CORES];
 extern uint32_t shared_ram[SHARED_RAM_SIZE / 4];
 extern uint32_t spinlocks[SPINLOCK_SIZE];
+/* Non-secure SIO bank spinlocks (datasheet §3.1.1: duplicated so NS
+ * code cannot starve Secure code by holding Secure locks). */
+extern uint32_t spinlocks_ns[SPINLOCK_SIZE];
 
 /* ========================================================================
  * Multicore FIFO (MCP: Multicore Protocol)
@@ -328,6 +335,9 @@ typedef struct {
 } multicore_fifo_t;
 
 extern multicore_fifo_t fifo[NUM_CORES];
+/* Non-secure SIO bank FIFOs (datasheet §3.1.1/§3.1.5: physically
+ * separate mailboxes + IRQ line 27 for the NS bank). */
+extern multicore_fifo_t fifo_ns[NUM_CORES];
 
 /* ARM exclusive monitor (LDREX/STREX/LDAEX) */
 void arm_excl_set(int core, uint32_t addr);
@@ -465,6 +475,16 @@ void jit_invalidate_addr(uint32_t addr);
 void jit_invalidate_range(uint32_t addr, uint32_t size);
 void jit_invalidate_all(void);
 void jit_report_stats(void);
+
+/* --expect-bkpt CI signal (state/API in harness.h, implemented in
+ * src/harness.c): arm the expectation that the guest executes
+ * BKPT #imm (Thumb 0xBE00|imm; 16-bit only, no 32-bit form). While
+ * armed a match prints "[expect-bkpt] PASS ..." and sets the sticky
+ * hit flag; the CLI then stops through the normal run-loop exit
+ * path with code 0, or 2 if emulation ends first. These wrappers
+ * arm without exit-on-hit for in-suite tests. */
+void emulator_expect_bkpt(int32_t imm);   /* 0..255 arm, -1 disarm+clear */
+int  emulator_expect_bkpt_matched(void);  /* 1 once matching BKPT executed */
 
 /* ========================================================================
  * CPU Control Functions (Dual-Core)
@@ -607,6 +627,16 @@ void cpu_set_debug_core(int core_id, int enabled);
 
 uint32_t spinlock_acquire(uint32_t lock_num);
 void spinlock_release(uint32_t lock_num);
+/* Non-secure bank spinlock twins (SIO_NONSEC_BASE / NS-bank accesses). */
+uint32_t spinlock_ns_acquire(uint32_t lock_num);
+void spinlock_ns_release(uint32_t lock_num);
+/* Force the SIO bank for shared-bus accesses: -1 = by executor/address
+ * (default), 0 = Secure bank, 1 = Non-secure bank. The RV32 shared-bus
+ * bridge (rv_membus.c) pins this to the Secure bank around its
+ * mem_read32/mem_write32 calls so RV accesses never leak ARM-core
+ * world state (datasheet §3.1.1: RV Machine mode -> Secure bank). */
+extern int sio_bank_override;
+void sio_set_bank_override(int bank);
 
 /* ========================================================================
  * Multicore FIFO Operations
@@ -620,6 +650,13 @@ void fifo_push(int core_id, uint32_t val);  /* Write to other core */
 
 int fifo_try_pop(int core_id, uint32_t *val);     /* Non-blocking read */
 int fifo_try_push(int core_id, uint32_t val);     /* Non-blocking write */
+
+/* Non-secure bank FIFO twins (signal IRQ 27 on push, not 25). */
+int fifo_ns_is_empty(int core_id);
+int fifo_ns_is_full(int core_id);
+int fifo_ns_try_pop(int core_id, uint32_t *val);
+int fifo_ns_try_push(int core_id, uint32_t val);
+void sio_signal_fifo_ns_irq(int core);
 
 /* ========================================================================
  * Firmware Loading

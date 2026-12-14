@@ -14,6 +14,7 @@
 #include "rp2350_rv/rv_membus.h"
 #include "rp2350_rv/rp2350_memmap.h"
 #include "emulator.h"
+#include "harness.h"
 
 #define RV_ROM_DATA_FLASH_DEVINFO16_PTR_LITERAL 0x0200
 #define RV_ROM_DATA_FLASH_DEVINFO16_WORD        0x0204
@@ -403,10 +404,14 @@ int rv_rom_intercept(rv_cpu_state_t *cpu) {
         /* flash_range_erase(offset, count) — a0=offset, a1=count */
         uint32_t offset = a0;
         uint32_t count = a1;
-        if (offset + count <= bus->flash_size) {
-            memset(&bus->flash[offset], 0xFF, count);
-            if (cpu->debug_enabled)
-                fprintf(stderr, "[RV-ROM] flash_range_erase(0x%X, %u)\n", offset, count);
+        if (count > 0 && offset + count <= bus->flash_size) {
+            /* Harness flash-op counting/cut (same backing store the
+             * ARM ROM intercepts count); 1 = cut fired, abort op. */
+            if (!harness_flash_op_begin(FLASH_OP_ERASE, offset, count)) {
+                memset(&bus->flash[offset], 0xFF, count);
+                if (cpu->debug_enabled)
+                    fprintf(stderr, "[RV-ROM] flash_range_erase(0x%X, %u)\n", offset, count);
+            }
         }
         break;
     }
@@ -415,12 +420,14 @@ int rv_rom_intercept(rv_cpu_state_t *cpu) {
         /* flash_range_program(offset, data, count) — a0=offset, a1=data_ptr, a2=count */
         uint32_t offset = a0;
         uint32_t count = a2;
-        if (offset + count <= bus->flash_size) {
-            for (uint32_t i = 0; i < count; i++) {
-                bus->flash[offset + i] = rv_mem_read8(bus, a1 + i);
+        if (count > 0 && offset + count <= bus->flash_size) {
+            if (!harness_flash_op_begin(FLASH_OP_PROGRAM, offset, count)) {
+                for (uint32_t i = 0; i < count; i++) {
+                    bus->flash[offset + i] = rv_mem_read8(bus, a1 + i);
+                }
+                if (cpu->debug_enabled)
+                    fprintf(stderr, "[RV-ROM] flash_range_program(0x%X, %u bytes)\n", offset, count);
             }
-            if (cpu->debug_enabled)
-                fprintf(stderr, "[RV-ROM] flash_range_program(0x%X, %u bytes)\n", offset, count);
         }
         break;
     }

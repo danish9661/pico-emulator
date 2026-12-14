@@ -1055,6 +1055,10 @@ void gpio_set_pin(uint8_t pin, uint8_t value) {
         }
         swd_observe(old_pins, gpio_effective_pins());
         gpio_detect_events(old_pins, gpio_effective_pins());
+        /* VCD trace: PIO-driven pins (e.g. STEP) land here, not via the
+         * SIO OUT paths that call gpio_trace_changes. */
+        if (__builtin_expect(gpio_trace_enabled, 0))
+            gpio_trace_record(pin, (uint8_t)((gpio_effective_pins() >> pin) & 1u));
         /* pico-eth CSn/RSTn watch (PIO writes land here). */
         if ((pin == 17 || pin == 20) && w5500_board_enabled()) {
             uint32_t eff = gpio_effective_pins();

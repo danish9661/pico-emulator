@@ -25,6 +25,7 @@
 #include "rp2350_rv/rp2350_periph.h"
 #include "qspidev.h"
 #include "rp2350_rv/rp2350_memmap.h"
+#include "harness.h"
 
 /* ========================================================================
  * Single-Core Global State
@@ -1979,8 +1980,23 @@ void cpu_exception_entry(uint32_t vector_num) {
      * F9 thread/MSP, FD thread/PSP). */
     int src_is_handler = (cpu.current_irq != 0xFFFFFFFFu);
     int src_is_psp = (!src_is_handler && (cpu.control & 2u) != 0);
+    /* ARMv8-M extended (FP) frame: on RP2350 with the FPU enabled
+     * (CPACR) and automatic FP stacking on (FPCCR.ASPEN — FreeRTOS
+     * ARM_CM33 sets it in its SVC scheduler-start handler, whose own
+     * stacked-PC read at frame+0x18 assumes the basic frame before
+     * that), hardware stacks s0-s15+FPSCR under the basic frame and
+     * returns FType=0 in EXC_RETURN (E1/E9/ED). RTOS PendSV handlers key
+     * their s16-s31 save/restore off that bit (vstmdbeq/vldmiaeq):
+     * with the old always-basic F1/F9/FD here, the guest never saved
+     * FP callee-saved regs across task switches, so tasks clobbered
+     * each other's s16-s31 in the shared vfp_s array (SliderMC
+     * planner dt stuck at 0: task_planner's 0.001f constant in s16
+     * was overwritten between iterations). M0+ has no FPU: basic. */
+    int ext_frame = membus_rp2350_mode && cpacr_vfp_allowed() &&
+                    (nvic_states[ac].fpccr & SCB_FPCCR_ASPEN);
     uint32_t exc_lr = src_is_handler ? 0xFFFFFFF1u
                       : src_is_psp ? 0xFFFFFFFDu : 0xFFFFFFF9u;
+    if (ext_frame) exc_lr &= ~0x10u; /* FType=0: E1/E9/ED */
     uint32_t tz_saved_ns = cpu.is_nonsecure;
     uint32_t tz_target_ns = tz_force_secure_entry ? 0 : tz_saved_ns;
     tz_force_secure_entry = 0;
@@ -2078,6 +2094,13 @@ void cpu_exception_entry(uint32_t vector_num) {
     sp -= 4; mem_write32(sp, cpu.r[2]);
     sp -= 4; mem_write32(sp, cpu.r[1]);
     sp -= 4; mem_write32(sp, cpu.r[0]);
+    if (ext_frame) {
+        /* Extended part below the basic frame: FPSCR, then s15..s0,
+         * so the frame reads s0..s15, FPSCR, r0..r12, lr, pc, xPSR
+         * ascending from the new SP (25 words total). */
+        sp -= 4; mem_write32(sp, cpu.vfp_fpscr);
+        for (int i = 15; i >= 0; i--) { sp -= 4; mem_write32(sp, cpu.vfp_s[i]); }
+    }
 
     /* Switch to the handler stack (MSP): if the frame went onto
      * PSP, PSP becomes inactive (banked) and r13 becomes MSP;
@@ -2292,8 +2315,10 @@ void cpu_exception_return(uint32_t lr_value) {
                  * on MSP for F1/F9, on PSP for FD). */
                 if (__builtin_expect(etm_trace_active, 0)) {
                     uint32_t frame_sp = (cpu.r[14] & 4u) ? cpu_sp_psp_read() : cpu.r[13];
+                    /* Stacked PC offset: basic frame +24, extended +92. */
+                    uint32_t pc_off = (cpu.r[14] & 0x10u) ? 24u : 92u;
                     etm_observe_exception_entry(ac, tail_vector,
-                                                mem_read32(frame_sp + 24),
+                                                mem_read32(frame_sp + pc_off),
                                                 cpu.r[15]);
                 }
                 tz_bypass_depth--;
@@ -2340,6 +2365,13 @@ void cpu_exception_return(uint32_t lr_value) {
             printf("[CPU] Popping frame from SP=0x%08X\n", sp);
         }
 
+        /* Extended (FP) frame iff EXC_RETURN.FType==0 (bit4 clear);
+         * guest-built first-task frames use basic FD/F9 (bit4 set). */
+        int ext_frame = (lr_value & 0x10u) == 0;
+        if (ext_frame) {
+            for (int i = 0; i < 16; i++) { cpu.vfp_s[i] = mem_read32(sp); sp += 4; }
+            cpu.vfp_fpscr = mem_read32(sp); sp += 4;
+        }
         uint32_t r0 = mem_read32(sp); sp += 4;
         uint32_t r1 = mem_read32(sp); sp += 4;
         uint32_t r2 = mem_read32(sp); sp += 4;
@@ -2495,6 +2527,12 @@ static void __attribute__((hot)) timing_tick(uint32_t cycles) {
 __attribute__((hot)) void cpu_step(void) {
     uint32_t pc = cpu.r[15];
     int in_it_block = 0;
+
+    /* --expect-bkpt sticky stop: once a matching BKPT has retired
+     * (instr_bkpt -> emulator_bkpt_check sets the hit flag), later
+     * steps are no-ops so run loops exit promptly through their
+     * normal path. One predictable branch when nothing matched. */
+    if (__builtin_expect(emulator_expect_bkpt_hit, 0)) return;
 
     /* Bootrom dead-quiet hang (CORE1_BOOTROM_DEAD_PC): a returned core1
      * entry lands here via its launch LR. Silicon executes
@@ -2748,6 +2786,21 @@ pc_valid:
     }
     cpu.step_count++;
 
+    /* --capstone decode cross-check (interpreter path only; the JIT is
+     * force-disabled when enabled). Length is the cross-checked
+     * quantity; mnemonic text is logged on mismatch. */
+    if (__builtin_expect(capstone_check_enabled, 0)) {
+        uint8_t tb[4];
+        uint32_t ilen = ((instr >> 11) >= 0x1D) ? 4 : 2;
+        tb[0] = (uint8_t)(instr & 0xFF); tb[1] = (uint8_t)(instr >> 8);
+        tb[2] = tb[3] = 0;
+        if (ilen == 4) {
+            uint16_t lo = cpu_fetch16_fast(pc + 2);
+            tb[2] = (uint8_t)(lo & 0xFF); tb[3] = (uint8_t)(lo >> 8);
+        }
+        capstone_check_insn(pc, tb, ilen, ilen, 0);
+    }
+
     if (cpu.debug_enabled) {
         printf("[CPU] Step %3u: PC=0x%08X instr=0x%04X\n", cpu.step_count, pc, instr);
     }
@@ -2858,7 +2911,12 @@ pc_valid:
 cpu_state_dual_t cores[NUM_CORES] = {0};
 uint32_t shared_ram[SHARED_RAM_SIZE / 4] = {0};
 uint32_t spinlocks[SPINLOCK_SIZE] = {0};
+uint32_t spinlocks_ns[SPINLOCK_SIZE] = {0};
 multicore_fifo_t fifo[NUM_CORES] = {0};
+multicore_fifo_t fifo_ns[NUM_CORES] = {0};
+/* SIO bank override for shared-bus bridges (see emulator.h). */
+int sio_bank_override = -1;
+void sio_set_bank_override(int bank) { sio_bank_override = bank; }
 
 int num_active_cores = 1;  /* Runtime-configurable, default to stable single-core */
 static int active_core = CORE0;
@@ -2983,6 +3041,8 @@ void dual_core_init(void) {
 
     /* Reset spinlocks and shared RAM */
     memset(spinlocks, 0, sizeof(spinlocks));
+    memset(spinlocks_ns, 0, sizeof(spinlocks_ns));
+    memset(fifo_ns, 0, sizeof(fifo_ns));
     memset(shared_ram, 0, sizeof(shared_ram));
 
     /* Reset Core 1 bootrom launch state machine. Silicon power-on
@@ -3381,6 +3441,17 @@ void dual_core_step(void) {
                         picoemu_nd_wait_until_ms = 0;
                     }
                 }
+                /* GDB monitor run-for: a sleeping core must not sleep
+                 * past the virtual-time deadline — cap the chunk to
+                 * the remaining time so the wake check below (and the
+                 * loop-top gdb_should_stop deadline check) fires at
+                 * the deadline instead of one FF quantum late. */
+                {
+                    uint32_t rem_us = 0;
+                    if (harness_deadline_remaining_us(&rem_us) &&
+                        rem_us < chunk_us)
+                        chunk_us = rem_us;
+                }
                 /* SysTick keeps running while cores are asleep. */
                 systick_tick_for_core(CORE0, chunk_us * timing_config.cycles_per_us);
                 if (num_active_cores > 1)
@@ -3392,6 +3463,11 @@ void dual_core_step(void) {
                     rp2350_periph_state_t *ps = (rp2350_periph_state_t *)membus_rp2350_periph;
                     rp2350_timer1_tick(ps, chunk_us);
                 }
+                /* Slept time is guest time: advance the shared cycle
+                 * counter (vtime/monitors/script clocks) by the
+                 * fast-forwarded span, which timing_tick never sees. */
+                global_cycle_count += (uint64_t)chunk_us *
+                    (timing_config.cycles_per_us ? timing_config.cycles_per_us : 1);
                 /* Service host I/O while the guest sleeps: without this,
                  * the main loop's step-count polls starve across multi-ms
                  * fast-forward chunks (socket accepts/RX delayed seconds). */
@@ -3409,7 +3485,8 @@ void dual_core_step(void) {
             uint32_t pending = nvic_get_pending_irq();
             int wake = (pending != 0xFFFFFFFF) ||
                        systick_states[c].pending ||
-                       nvic_states[c].pendsv_pending;
+                       nvic_states[c].pendsv_pending ||
+                       harness_deadline_peek();
             set_active_core(saved_core);
             if (!wake && c == CORE0 && ff_us > 0) {
                 /* Bounded spurious wakeup: real HW wakes WFE on SEV and
@@ -3616,14 +3693,22 @@ void cpu_exception_entry_dual(int core_id, uint32_t vector_num) {
     sp -= 4; mem_write32_dual(core_id, sp, c->r[1]);
     sp -= 4; mem_write32_dual(core_id, sp, c->r[0]);
 
+    /* Extended (FP) frame below the basic frame, as in
+     * cpu_exception_entry (FType=0 when the FPU is enabled). */
+    if (membus_rp2350_mode && cpacr_vfp_allowed() && (nvic_states[core_id].fpccr & SCB_FPCCR_ASPEN)) {
+        sp -= 4; mem_write32_dual(core_id, sp, c->vfp_fpscr);
+        for (int i = 15; i >= 0; i--) { sp -= 4; mem_write32_dual(core_id, sp, c->vfp_s[i]); }
+    }
     /* Banked stacks, as in cpu_exception_entry: frame on the
      * interrupted context's stack, handler on MSP. */
     {
         int src_psp = (c->current_irq == 0xFFFFFFFFu) && (c->control & 2u);
         int src_handler = (c->current_irq != 0xFFFFFFFFu);
+        int ext_frame = membus_rp2350_mode && cpacr_vfp_allowed() && (nvic_states[core_id].fpccr & SCB_FPCCR_ASPEN);
         if (src_psp) { c->sp_psp = sp; c->r[13] = c->sp_msp; }
         else c->r[13] = sp;
         c->r[14] = src_handler ? 0xFFFFFFF1u : src_psp ? 0xFFFFFFFDu : 0xFFFFFFF9u;
+        if (ext_frame) c->r[14] &= ~0x10u;
     }
     c->r[15] = handler_addr & ~1u;
     c->in_handler_mode = 1;
@@ -3650,6 +3735,10 @@ void cpu_exception_return_dual(int core_id, uint32_t lr_value) {
         ? (((c->current_irq == 0xFFFFFFFFu && (c->control & 2u)) ? c->r[13] : c->sp_psp))
         : handler_msp;
 
+    if ((lr_value & 0x10u) == 0) { /* extended frame (FType=0) */
+        for (int i = 0; i < 16; i++) { c->vfp_s[i] = mem_read32_dual(core_id, sp); sp += 4; }
+        c->vfp_fpscr = mem_read32_dual(core_id, sp); sp += 4;
+    }
     uint32_t r0 = mem_read32_dual(core_id, sp); sp += 4;
     uint32_t r1 = mem_read32_dual(core_id, sp); sp += 4;
     uint32_t r2 = mem_read32_dual(core_id, sp); sp += 4;
@@ -3859,6 +3948,20 @@ void spinlock_release(uint32_t lock_num) {
     spinlocks[lock_num] = 0;
 }
 
+/* Non-secure SIO bank spinlocks: identical claim/release semantics on
+ * the duplicated bank (datasheet §3.1.1/§3.1.4). */
+uint32_t spinlock_ns_acquire(uint32_t lock_num) {
+    if (lock_num >= SPINLOCK_SIZE) return 0;
+    if (spinlocks_ns[lock_num] & SPINLOCK_LOCKED) return 0;
+    spinlocks_ns[lock_num] = SPINLOCK_VALID | SPINLOCK_LOCKED;
+    return 1u << lock_num;
+}
+
+void spinlock_ns_release(uint32_t lock_num) {
+    if (lock_num >= SPINLOCK_SIZE) return;
+    spinlocks_ns[lock_num] = 0;
+}
+
 /* ========================================================================
  * Multicore FIFO Operations
  * ======================================================================== */
@@ -3955,5 +4058,45 @@ int fifo_try_push(int core_id, uint32_t val) {
     /* Signal SIO IRQ for the receiving core (core-local line) */
     sio_signal_fifo_irq(core_id);
 
+    return 1;
+}
+
+/* Non-secure bank FIFO twins (datasheet §3.1.1/§3.1.5: separate
+ * mailboxes and a separate IRQ line, SIO_IRQ_FIFO_NS = 27). NS pushes
+ * never feed the Secure bootrom core1-launch handshake. */
+void sio_signal_fifo_ns_irq(int core) {
+    if (core < 0 || core >= NUM_CORES) return;
+    if (membus_rp2350_mode)
+        nvic_signal_irq_core(core, RP2350_IRQ_SIO_IRQ_FIFO_NS);
+}
+
+int fifo_ns_is_empty(int core_id) {
+    if (core_id >= NUM_CORES) return 1;
+    return fifo_ns[core_id].count == 0;
+}
+
+int fifo_ns_is_full(int core_id) {
+    if (core_id >= NUM_CORES) return 1;
+    return fifo_ns[core_id].count >= (uint32_t)sio_fifo_depth();
+}
+
+int fifo_ns_try_pop(int core_id, uint32_t *val) {
+    if (core_id >= NUM_CORES) return 0;
+    if (fifo_ns[core_id].count == 0) return 0;
+    *val = fifo_ns[core_id].messages[fifo_ns[core_id].read_ptr];
+    fifo_ns[core_id].read_ptr =
+        (fifo_ns[core_id].read_ptr + 1) % FIFO_DEPTH;
+    fifo_ns[core_id].count--;
+    return 1;
+}
+
+int fifo_ns_try_push(int core_id, uint32_t val) {
+    if (core_id >= NUM_CORES) return 0;
+    if (fifo_ns_is_full(core_id)) return 0;
+    fifo_ns[core_id].messages[fifo_ns[core_id].write_ptr] = val;
+    fifo_ns[core_id].write_ptr =
+        (fifo_ns[core_id].write_ptr + 1) % FIFO_DEPTH;
+    fifo_ns[core_id].count++;
+    sio_signal_fifo_ns_irq(core_id);
     return 1;
 }

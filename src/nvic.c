@@ -538,6 +538,11 @@ uint32_t nvic_read_register(uint32_t addr) {
             if (!membus_rp2350_mode) return 0;
             return ns->cpacr_ns;
 
+        case SCB_FPCCR:
+        case SCB_FPCCR_NS:
+            if (!membus_rp2350_mode) return 0;
+            return ns->fpccr;
+
         case SCB_NSACR:
             if (!membus_rp2350_mode || tz_core_is_nonsecure()) return 0;
             return ns->nsacr;
@@ -806,7 +811,14 @@ void nvic_write_register(uint32_t addr, uint32_t val) {
 
         case SCB_CPACR_NS:
             /* NS-alias instance: always the NS bank */
-            if (membus_rp2350_mode) ns->cpacr_ns = val & 0x00F0FFFFu;
+            if (membus_rp2350_mode) {
+                ns->cpacr_ns = val & 0x00F0FFFFu;
+            }
+            break;
+
+        case SCB_FPCCR:
+        case SCB_FPCCR_NS:
+            if (membus_rp2350_mode) ns->fpccr = val;
             break;
 
         case SCB_NSACR:

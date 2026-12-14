@@ -57,6 +57,9 @@
 #define SCB_CPACR                   (SCB_BASE + 0x88)  /* 0xE000ED88, banked */
 #define SCB_NSACR                   (SCB_BASE + 0x8C)  /* 0xE000ED8C */
 #define SCB_CPACR_NS                0xE002ED88u        /* NS alias of CPACR */
+#define SCB_FPCCR                   (SCB_BASE + 0x234)   /* 0xE000EF34 Floating-Point Context Control (M33) */
+#define SCB_FPCCR_NS                0xE002EF34u        /* NS alias of FPCCR */
+#define SCB_FPCCR_ASPEN             (1u << 30)         /* Automatic state preservation enable */
 #define CPACR_CP11_MASK             (3u << 20)         /* CP11 field [21:20] */
 #define CPACR_CP10_MASK             (3u << 22)         /* CP10 field [23:22] */
 #define CPACR_FPU_MASK              (CPACR_CP10_MASK | CPACR_CP11_MASK)
@@ -217,6 +220,10 @@
 #define RP2350_IRQ_IO_IRQ_QSPI      23
 #define RP2350_IRQ_SIO_IRQ_FIFO     25
 #define RP2350_IRQ_SIO_IRQ_BELL     26
+/* Non-secure SIO bank interrupt lines (datasheet §3.1.5/§3.1.6:
+ * separate FIFO/doorbell IRQs for the NS bank). */
+#define RP2350_IRQ_SIO_IRQ_FIFO_NS  27
+#define RP2350_IRQ_SIO_IRQ_BELL_NS  28
 #define RP2350_IRQ_CLOCKS_IRQ       30
 #define RP2350_IRQ_SPI0_IRQ         31
 #define RP2350_IRQ_SPI1_IRQ         32
@@ -291,6 +298,7 @@ typedef struct {
     uint32_t bfar;
     uint32_t cpacr;                 /* CPACR Secure bank: per-coprocessor access fields (M33) */
     uint32_t cpacr_ns;              /* CPACR_NS Non-secure bank (per-core; ED88 from NS state, or via E002ED88 alias) */
+    uint32_t fpccr;                 /* FPCCR (M33): ASPEN/LSPEN gate extended FP exception frames (cpu.c) */
     uint32_t nsacr;                 /* NSACR: Non-secure coprocessor grants (M33) */
     uint32_t sfsr;                  /* SFSR: SecureFault status (M33 TZ) */
     uint32_t sfar;                  /* SFAR: SecureFault address (M33 TZ) */

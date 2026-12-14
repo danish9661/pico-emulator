@@ -7,6 +7,7 @@
 #include "storage.h"
 #include "fuse_mount.h"
 #include "devtools.h"
+#include "harness.h"
 
 /* ROM image buffer */
 uint8_t rom_image[ROM_SIZE];
@@ -481,10 +482,14 @@ static int rom_intercept_flash(uint32_t pc) {
         uint32_t offs = cpu.r[0];
         uint32_t count = cpu.r[1];
         if (offs < FLASH_SIZE_MAX && count <= FLASH_SIZE_MAX - offs) {
-            pthread_mutex_lock(&fuse_flash_mutex);
-            memset(&cpu.flash[offs], 0xFF, count);
-            flash_persist_sync(offs, count);
-            pthread_mutex_unlock(&fuse_flash_mutex);
+            /* Harness flash-op counting/cut (returns 1 = power cut:
+             * abort this op untouched, run loop power-cycles). */
+            if (!harness_flash_op_begin(FLASH_OP_ERASE, offs, count)) {
+                pthread_mutex_lock(&fuse_flash_mutex);
+                memset(&cpu.flash[offs], 0xFF, count);
+                flash_persist_sync(offs, count);
+                pthread_mutex_unlock(&fuse_flash_mutex);
+            }
         }
         return 1;
     }
@@ -505,12 +510,14 @@ static int rom_intercept_flash(uint32_t pc) {
             }
         }
         if (offs < FLASH_SIZE_MAX && count <= FLASH_SIZE_MAX - offs) {
-            pthread_mutex_lock(&fuse_flash_mutex);
-            for (uint32_t i = 0; i < count; i++) {
-                cpu.flash[offs + i] = mem_read8(src + i);
+            if (!harness_flash_op_begin(FLASH_OP_PROGRAM, offs, count)) {
+                pthread_mutex_lock(&fuse_flash_mutex);
+                for (uint32_t i = 0; i < count; i++) {
+                    cpu.flash[offs + i] = mem_read8(src + i);
+                }
+                flash_persist_sync(offs, count);
+                pthread_mutex_unlock(&fuse_flash_mutex);
             }
-            flash_persist_sync(offs, count);
-            pthread_mutex_unlock(&fuse_flash_mutex);
         }
         return 1;
     }

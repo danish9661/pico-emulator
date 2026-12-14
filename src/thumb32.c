@@ -203,9 +203,11 @@ static void t32_dp_exec(uint32_t pc, int op, int S, int Rn, int Rd, uint32_t imm
     if (wr && Rd < 16) {
         if (Rd == 15) {
             /* MOV/MVN to PC with an EXC_RETURN value is an
-             * exception return (same check as BX/POP/16-bit MOV). */
+             * exception return (same check as BX/POP/16-bit MOV).
+             * Mask 0xE0 (not 0xF0) so extended-frame values with
+             * FType=0 (E1/E9/ED) are recognised too. */
             if ((op == 0x2 || op == 0x3) &&
-                (res & 0xFFFFFFF0u) == 0xFFFFFFF0u) {
+                (res & 0xFFFFFFE0u) == 0xFFFFFFE0u) {
                 extern void cpu_exception_return(uint32_t lr_value);
                 cpu_exception_return(res);
                 pc_updated = 1;
@@ -288,7 +290,7 @@ static void t32_ldst_multiple(uint32_t pc, uint16_t upper, uint16_t lower) {
                  * path (unstack + tail-chain check). Branching to the
                  * magic value HardFaults the core (every SDK IRQ handler
                  * epilogue does this; the alarm-pool pump never ran). */
-                if (i == 15 && (val & 0xFFFFFFF0u) == 0xFFFFFFF0u) {
+                if (i == 15 && (val & 0xFFFFFFE0u) == 0xFFFFFFE0u) {
                     addr += 4;
                     /* Drain any remaining list slots (none follow PC
                      * architecturally, but keep addr accounting exact). */
@@ -2068,25 +2070,30 @@ static uint32_t dcp_d2u(double f, int rnd) {
  * (littleOS shell crash). Unordered sets IOC. APSR is untouched
  * (a following VMRS makes flags visible). */
 static void vfp_cmp32(float a, float b) {
+    /* ARM FP compare flags (ARM blog "Condition Codes 4" table):
+     * EQ: Z|C, LT: N, GT: C, Unordered: C|V. C=1 for GT is
+     * required: compilers emit unsigned conditions (HS/LS) for
+     * FP >= / <= (e.g. SliderMC axis_floor_speed's `bls` on
+     * config_speed<=0 taken iff C==0 or Z==1). */
     uint32_t nzcv;
     if (isnan(a) || isnan(b)) {
-        nzcv = FLAG_C;
+        nzcv = FLAG_C | FLAG_V;
         vfp_exc(VFP_EXC_IOC);
     }
     else if (a == b)               nzcv = FLAG_Z | FLAG_C;
     else if (a < b)                nzcv = FLAG_N;
-    else                           nzcv = 0;
+    else                           nzcv = FLAG_C;
     cpu.vfp_fpscr = (cpu.vfp_fpscr & ~0xF0000000u) | nzcv;
 }
 static void vfp_cmp64(double a, double b) {
     uint32_t nzcv;
     if (isnan(a) || isnan(b)) {
-        nzcv = FLAG_C;
+        nzcv = FLAG_C | FLAG_V;
         vfp_exc(VFP_EXC_IOC);
     }
     else if (a == b)               nzcv = FLAG_Z | FLAG_C;
     else if (a < b)                nzcv = FLAG_N;
-    else                           nzcv = 0;
+    else                           nzcv = FLAG_C;
     cpu.vfp_fpscr = (cpu.vfp_fpscr & ~0xF0000000u) | nzcv;
 }
 

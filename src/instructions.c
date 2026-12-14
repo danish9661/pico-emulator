@@ -4,6 +4,7 @@
 #include "instructions.h"
 #include "nvic.h"
 #include "devtools.h"
+#include "harness.h"
 
 /* pc_updated flag: instruction handlers set this when they modify cpu.r[15] */
 extern int pc_updated;
@@ -315,7 +316,7 @@ void instr_pop(uint16_t instr) {
         }
 
         /* Check if PC is a magic exception return value */
-        if ((pc_val & 0xFFFFFFF0) == 0xFFFFFFF0) {
+        if ((pc_val & 0xFFFFFFE0) == 0xFFFFFFE0) {
             if (cpu.debug_asm) {
                 printf("[POP] *** MAGIC VALUE DETECTED - EXCEPTION RETURN ***\n");
             }
@@ -455,7 +456,7 @@ void instr_bx(uint16_t instr) {
     }
 
     /* Check for Exception Return (Magic values like 0xFFFFFFF9) */
-    if ((target & 0xFFFFFFF0) == 0xFFFFFFF0) {
+    if ((target & 0xFFFFFFE0) == 0xFFFFFFE0) {
         if (cpu.debug_asm) {
             printf("[BX] *** EXCEPTION RETURN DETECTED ***\n");
         }
@@ -898,7 +899,7 @@ void instr_mov_high_reg(uint16_t instr) {
     if (reg_dst == 15) {
         /* MOV PC, LR with an EXC_RETURN value is an exception
          * return, not a branch (same check as BX/POP). */
-        if ((value & 0xFFFFFFF0u) == 0xFFFFFFF0u) {
+        if ((value & 0xFFFFFFE0u) == 0xFFFFFFE0u) {
             cpu_exception_return(value);
             pc_updated = 1;
             return;
@@ -1192,6 +1193,13 @@ void instr_cpsie(uint16_t instr) {
 
 void instr_bkpt(uint16_t instr) {
     uint8_t imm = instr & 0xFF;
+    /* --expect-bkpt CI signal: a matching BKPT is a PASS, not a fault.
+     * In CLI mode this exits 0 inside the check; otherwise step past. */
+    if (emulator_bkpt_check(imm, cpu.r[15])) {
+        cpu.r[15] += 2;
+        pc_updated = 1;
+        return;
+    }
     if (cpu.debug_enabled) {
         printf("[CPU] BKPT #%d at 0x%08X\n", imm, cpu.r[15]);
         printf("Register State:");

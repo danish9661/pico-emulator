@@ -16,7 +16,7 @@ keeps byte-identical mirrors in `src/engines/pico-emu/` and
 | CPU | ✅ | ✅ | ✅ |
 | **Buses and storage** | | | |
 | GPIO (SIO) · UART · I2C · SPI | ✅ | ✅ | ✅ |
-| PIO (SM0–3 ×2 blocks) | ✅ | ✅ | ✅ |
+| PIO (SM0–3; RP2350 adds a 3rd block, PIO2) | ✅ | ✅ | ✅ |
 | HSTX (RP2350 TMDS/FIFO) | N/A | ✅ | ✅ |
 | PWM (8 slices) | ✅ | ✅ | ✅ |
 | ADC (4 ch + temp) | ✅ | ✅ | ✅ |
@@ -27,7 +27,7 @@ keeps byte-identical mirrors in `src/engines/pico-emu/` and
 | Dual-core SIO (spinlocks · FIFOs · interpolators) | ✅ | ✅ | ✅ |
 | TRNG · SHA-256 accelerator (RP2350) | N/A | ✅ | ✅ |
 | SYSINFO (chip/platform ID) | ✅ | ✅ | ✅ |
-| OTP (one-time programmable) | ❌ | ✅ | ✅ |
+| OTP (one-time programmable) | N/A | ✅ | ✅ |
 | TICKS (RP2350 counter) | N/A | ✅ | ✅ |
 | POWMAN/PSM (power sequencing) | N/A | ✅ | ✅ |
 | TrustZone (SAU + ACCESSCTRL enforcement) | N/A | ✅ | ✅ |
@@ -48,6 +48,8 @@ keeps byte-identical mirrors in `src/engines/pico-emu/` and
 | Flash load (UF2/ELF, bounds-checked) | ✅ | ✅ | ✅ |
 | **Debug** | | | |
 | SWD debug responder | ✅ | ✅ | ✅ |
+| GDB monitor harness (`vtime`/`run-for`/`power-cycle`/`flash cut`) | ✅ | ✅ | ✅ |
+| TUI debugger (`--tui`, ARM cooperative) | ✅ | ✅ | ❌ |
 | CoreSight ETM trace generation | N/A | ✅ | ✅ |
 <!-- chip-matrix:end -->
 
@@ -299,16 +301,55 @@ is the normal XIP window (2 MB default).
   modes are implemented: Retransmission (mode 1, FCS mandatory),
   Flow Control (mode 2), ERTM (mode 3), Streaming (mode 4), with
   FCS compute/verify when negotiated (§3.3.5, corrupt FCS dropped)
-  and Extended Window Size ≤63 (option 0x07; >63 rejected — needs
-  Extended Control Field). Enhanced Setup/Accept Synchronous
-  Connection (0x043D/0x043E, BT5 coding formats) creates/modifies
+  and Extended Window Size (option 0x07, §5.7): ≤63 keeps the
+  Enhanced Control Field byte-identical; ERTM 64..0x3FFF switches
+  both directions to the Extended Control Field (§3.3.2, 14-bit
+  TxSeq/ReqSeq) with the option value as the send window (echoed in
+  the positive Configure Response; in-flight retention is capped at
+  the 128-frame window ring, excess stays pending — sequence
+  arithmetic remains 14-bit exact); >0x3FFF, modes 1/2 >63 and
+  Streaming nonzero are rejected result=1 with the option repeated,
+  Streaming ExtWin=0 enables the Extended field. The synchronous-
+  setup family (legacy 0x0428/0x0429 and Enhanced Setup/Accept
+  Synchronous Connection 0x043D/0x043E, BT5 coding formats) acks
+  HCI_Command_Status per §7.1.26/27/45/46 (completion rides the
+  Synchronous Connection Complete/Changed events), creates/modifies
   eSCO links with Air_Mode reporting, and SCO data relays between
-  instances (op 0xC3 on 0x88B7). Residual limits: FCS is computed
-  over this model's literal ACL framing (length-field convention),
-  mode-1 idle monitor S-frames and the §5.4 mode-precedence
-  reconfiguration dance are not generated, enhanced-sync ack is
-  Command Complete (spec: Command Status), and sniff anchor phase
-  is recorded against the virtual slot clock (no master CLK).
+  instances (op 0xC3 on 0x88B7). Mode-1 idle MonitorTimer RR
+  S-frames (§8.4.1/§8.4.4) are generated while no I-frames are
+  outstanding. The §5.4 mode-precedence dance is implemented for
+  the ranked modes (state 1: Basic > Enhanced Retransmission >
+  Streaming; §5.4 ranks no order for the directional legacy modes
+  1/2, which keep their per-direction handling — including the
+  mode-1 idle monitor above, which the dance never gates):
+  part-2 negative Configure Responses proposing our desired mode
+  (explicit mode-0 RFC option for Basic), part-1 second Configure
+  Requests adopting the guest's proposed mode, OPEN→CONFIG
+  reconfiguration gating (channel data suspended until the dance
+  completes), and disconnects on a wrong second Request, on a
+  negative Response during part 2, and on a Request/Response mode
+  mismatch; ExtWin negotiation composes with the dance (an
+  accepted guest-direction ExtWin >63 / Streaming ExtWin=0 still
+  selects the Extended Control Field, and a mode-0 second Request
+  clears it). Sniff anchors are computed from a per-link master
+  CLK (Vol 2 Part B 1.1/2.2.4/8.7: 28-bit clock, CLK27-1 at slot
+  granularity, Dsniff even, init-1/2 selection by CLK27): Central
+  links use the native clock (offset 0), Peripheral links snapshot
+  the peer's inquiry clock_offset (HCI bits[16:2], 1 LSB = 2
+  slots) at link allocation. Residual limits: FCS is computed over
+  this model's literal ACL framing (length-field convention);
+  in-flight retention for negotiated windows >128 stays capped at
+  the 128-frame ring (excess frames remain pending — see the
+  Extended Window entry above); the §6.1.5 outgoing-SDU completion
+  precondition for OPEN→CONFIG and the §6.2.1 RTX timer are not
+  modelled (reconfiguration enters CONFIG immediately, unacked
+  frames are dropped by the mode-switch sequence reset; an
+  unanswered Configure Request waits indefinitely); and the
+  Peripheral-role CLK offset is the allocation-time inquiry
+  snapshot — exact derivation needs the FHS reception slot timing
+  and clock-offset updates, which this packet model does not
+  carry (no drift/clock-dragging; anchor residues are not
+  specially handled across the 2^27 day wrap).
 - BLE: full in-engine stack over the CYW43 bus — GATT responder
   (loopback + room), legacy + Secure Connections (P-256 ECDH, f4/f5/f6)
   + OOB SMP pairing with file-backed bonding (`-bond-file`), and HCI
@@ -427,9 +468,30 @@ modes: `-net-live` (W5500), `-net-live6300` (W6300).
   MTIME_CTRL are modelled at their datasheet offsets (SIO+0x1A4/
   0x1B0–0x1BF), and all 32 spinlocks are reachable on the RV
   personality (the synthetic CLINT window moved to SIO+0x1000, off
-  the spinlock block). RP2350 erratum E2 aliasing and the NS SIO
-  bank are not emulated; the RV hart-launch mailbox register still
-  shares SIO+0x1C0 with TMDS_CTRL (documented compatibility).
+  the spinlock block). RP2350 erratum **E2 is emulated** (datasheet
+  Appendix E + §3.1.4 note; pico-sdk `hardware/sync.h` workaround
+  note): the spinlock write decoder keys on address bit 8, so any
+  write to SIO offsets 0x180–0x1FC also releases spinlock
+  (offset−0x180)/4 in the same bank, in addition to the register's
+  own effect; reads never alias. Applies on both the ARM and RV
+  buses in RP2350 mode; RP2040 unaffected. The **NS SIO bank is
+  emulated** (datasheet §3.1.1; `SIO_NONSEC_BASE` 0xD0020000 per
+  pico-sdk `hardware/regs/addressmap.h`): mailbox FIFOs, doorbells,
+  spinlocks and IRQ lines (27 FIFO_NS / 28 BELL_NS) are duplicated
+  per bank; SIO_BASE accesses bank by executing security state and
+  Secure code reaches the NS bank via the mirror window (NS-executor
+  mirror accesses are dropped). GPIO registers stay shared, filtered
+  in the NS view by ACCESSCTRL GPIO_NSMASK0/1 (§3.1.3); INTERP0/1
+  and TMDS attach to one bank at a time via PERI_NONSEC (wrong-bank
+  access reads 0 / drops writes — the emulator's bus-error
+  approximation); MTIME/MTIMECMP/MTIME_CTRL and RISCV_SOFTIRQ stay
+  Secure-bank only, and the RV path always uses the Secure bank
+  (Machine mode; RV User-mode banking not modelled). The RV
+  hart-launch mailbox at SIO+0x1C0–0x1CC and ARM TMDS_CTRL at the
+  same offsets now have **personality-keyed separate storages**
+  (`rv_membus_state_t` vs the membus TMDS statics, with the RV
+  shared-bus bridge pinned to the Secure bank and never forwarding
+  the mailbox range), so neither side's writes clobber the other.
 
 ## DMA
 
@@ -450,7 +512,7 @@ modes: `-net-live` (W5500), `-net-live6300` (W6300).
 - **SYSINFO**: chip ID / platform / ROM gitref readback on all three
   personalities (RP2040 values in RP2040 mode, RP2350 in RP2350 mode).
 - **OTP**: programmable OTP data window (unprogrammed = all-ones) on
-  the RP2350 paths. The RP2040 ❌ is permanent, not a missing model:
+  the RP2350 paths. The RP2040 N/A is permanent, not a missing model:
   RP2040 silicon has no OTP peripheral visible to guests — no MMIO
   window (no OTP block in the RP2040 datasheet memory map) and no
   ROM API (pico-sdk `bootrom.h` exposes `otp_access` and
@@ -562,6 +624,146 @@ modes: `-net-live` (W5500), `-net-live6300` (W6300).
 - **Bus-fault tracing**: opt-in `-busfaults` logs faulting accesses.
 - **GDB remote** stub (`gdb.c`) for native debugging sessions;
   **semihosting** support for bare-metal guests.
+- **GDB monitor harness** (m33mu-style, `qRcmd`): `monitor vtime`
+  (guest cycles + Hz; monotonic across resets), `monitor run-for
+  <us|off>` (next continue stops with S05 at the virtual-time
+  deadline; checked in `gdb_should_stop` on both ARM and RV loops),
+  `monitor power-cycle` (RAM — main SRAM, the RP2350 520 KiB window
+  and the XIP-SRAM cache-as-RAM — cleared, flash kept, watchdog
+  scratch cleared unlike a watchdog reboot, cores reset through
+  the bootrom re-entry stage), and `monitor flash info|ops [reset]|
+  cut <N>|cut erase <addr>|cut off|cut status|trace <file|off>`.
+  Flash ops are counted once per guest operation at the two layers
+  that mutate `cpu.flash` in this model: the ROM
+  `flash_range_erase/program` intercepts and QSPI-direct
+  erase/program; an armed cut aborts the target op untouched,
+  records it for `cut status`, and latches the device powered off
+  (powered-off dwell: run loops stay stopped, continue re-stops,
+  further flash ops are suppressed) until an explicit
+  `monitor power-cycle`. Live RSP cells verified: scratch RAM
+  zeroed by power-cycle, PC/SP back at the vector entry, run-for
+  stops at the exact deadline cycle, and a ROM-erase guest cut
+  firing live with dwell/re-stop/power-cycle/resume.
+- **Bootrom re-entry stage** (`bootrom_stage_reentry` in `main.c`):
+  watchdog reboots, power-cycles and flash-cut restarts funnel
+  through one staged sequence — QSPI flash-size detect (JEDEC
+  capacity with the RP2350 4 MiB floor) → picobin scan / LOAD_MAP /
+  partition-or-RAM-image entry — with `[BOOTROM] stage=` logging.
+  The initial-boot path is unchanged.
+- **`--expect-bkpt <imm>`** (alias `--expect-bkpt`, strict 0..255):
+  the first guest `BKPT #imm` prints `[expect-bkpt] PASS`, stops the
+  run loops through their normal exit path (sticky hit in
+  `cpu_step`) and exits 0; ending without it is exit 2 (overriding
+  timeout/-expect/semihost codes). BKPT is JIT-terminal via the
+  interpreter dispatch, so the JIT stays enabled. Test API:
+  `emulator_expect_bkpt[_set/_matched]` (`harness.c`).
+- **`--capstone [stride]` / `--capstone-every <n>` /
+  `--capstone-verbose`**: sample executed instructions on the
+  interpreter path (JIT bypassed while enabled) and cross-check
+  against libcapstone — decoded length for every sampled
+  instruction, plus mnemonic on the Thumb families classified in
+  `capstone_our_mnemonic()` (first 20 mismatches logged; exit
+  prints `checked/len_mismatch/mnem_mismatch/skipped` counters).
+  Auto-detected at configure time (headers + library, including a
+  versioned runtime `.so.5` without a `-dev` symlink and headers
+  bundled with the python capstone wheel; nothing vendored). Where
+  neither is found the flag prints "not compiled in" and disables
+  itself. Verified compiled-in on the build host (wheel headers +
+  `/lib64/libcapstone.so.5`): live run over a branch-loop guest
+  reports 20001 checks, 0 length/mnemonic mismatches.
+- **TUI debugger** (`--tui`, `tui.c`, native ncurses, ARM
+  cooperative mode): register/PC-window/memory panes, breakpoint
+  list shared with the GDB stub, Secure/Non-secure + PRIMASK
+  status; keys `c` continue (stops on breakpoint), `s` step,
+  `b` toggle breakpoint at PC, `m` memory address, `t` switch
+  core, `r` reset core, `q` quit. With `-dwarf <elf>` (32-bit
+  little-endian ELF, DWARF v2-v5 `.debug_line` parser in
+  `dwarf_src.c`) a source pane shows the file:line for the viewed
+  PC plus ±2 lines of host source context (needs a ≥30-row
+  terminal); verified live against gcc DWARF4 and DWARF5 fixtures
+  and a synthetic in-suite ELF. Gated off for RV32/threaded runs
+  and in the WASM build.
+- **Secure-element SDDs** (`-sdd`, `sdd_secelem.c`): TPM 2.0 over
+  SPI (`tpm`: Startup/Shutdown/SelfTest/GetRandom/PCR_Read
+  (multi-bank, selection echo, update counter)/PCR_Extend over
+  real SHA-1+SHA-256 PCR banks 0..23 (extend chains verified
+  against the SHA-256 oracle), GetCapability including
+  TPM_CAP_PCRS, over the Part-1 SPI request/WAIT/size framing;
+  ECC P-256 key objects (CreatePrimary/Create/Load/LoadExternal/
+  ReadPublic/Sign/VerifySignature/ECDH_KeyGen/ECDH_ZGen/HMAC/
+  EncryptDecrypt-XOR/CertifyCreation/Duplicate/Import/
+  FlushContext) over silicon-format protection (TPM 2.0 Library
+  Part 1): hierarchy seeds are KDFa(STORAGE/ENDORSEMENT) from the
+  device proof, primary keypairs derive from a KDFa stream
+  ("Primary Object Creation", the DRBG choice real TPMs make),
+  private blobs are the real outer wrap (integrity HMAC || IV ||
+  AES-CFB marshalled TPMT_SENSITIVE, KDFa STORAGE/INTEGRITY keys
+  from the parent seedValue), and Duplicate/Import use the real
+  inner integrity+encryption wrap with no-IV outer wrap under the
+  CryptSecretEncrypt ECDH seed (KDFe "DUPLICATE") — duplicate to a
+  second primary, import, then sign+verify under the original
+  handle asserted in-suite,
+  ATECC608A over I2C (`atecc608`: INFO, RANDOM, zone READ/WRITE
+  with the datasheet param1 zone encoding, real SHA-256, and real
+  P-256 GenKey (modes 0/1/2)/Sign/Verify/ECDH/PrivWrite plus
+  AES-128 slot command (0x51) over 16 slots selected by wire
+  KeyId; datasheet config-zone personalization is modelled with
+  real offsets (serial/revision, SlotConfig bytes 20-51,
+  KeyConfig 96-127, lock bytes 86/87, SlotLocked bits 88-89) and
+  enforced: KeyConfig/SlotConfig writes take effect (slot type,
+  GEN_KEY/EXT_SIG/ECDH/PRIV_WRITE rights, WRITE_CONFIG, secret
+  and private-key read masking), LOCK blows the fuse bytes and
+  clears lockable slots' SlotLocked bits, factory bytes [0,16)
+  reject writes, OTP zone is AND-write fuse storage, data zone
+  is 1208 bytes with per-slot regions — ECDSA roundtrips, slot
+  isolation, ECDH-vs-generator, personalization and FIPS-197 AES
+  vectors in-suite), STSAFE-A120 over I2C (`stsafe`: STSELib
+  wire framing `[status][lenBE16][payload][CRC-16/X-25]` with
+  ECHO/RESET/RANDOM, READ/UPDATE data zones, PUT_ATTRIBUTE +
+  QUERY host-key provisioning (V1 tag 0x17 and extended V2
+  plaintext), C-MAC/R-MAC host-session authentication (AES-CMAC
+  truncated to 4B over the counter subject block, counters
+  persist in the QUERY slot response) and per-command AES-CBC
+  encryption via perso flags, plus GENERATE_KEY (0x11)/
+  GENERATE_SIGNATURE (0x16)/VERIFY_SIGNATURE (0x17)/
+  ESTABLISH_KEY (0x18) with real P-256 over five slots +
+  ephemeral 0xFF and SPL05-style slot rights (slot0 sign-only,
+  slots1-4 generate-once, ephemeral establish-only) — encrypted
+  sign + R-MAC verify flow asserted in-suite), plus GENERATE_MAC/
+  VERIFY_MAC (CMAC; HMAC under a documented distinguisher),
+  WRAP/UNWRAP_LOCAL_ENVELOPE, INCREMENT/DECREMENT counters,
+  VERIFY_PASSWORD/DELETE, ENCRYPT/DECRYPT dispatch by symmetric
+  slot mode (ECB/CCM/GCM, oracle-vector verified), QUERY tables
+  (private/symmetric key, data-partition config, product data,
+  lifecycle, I2C params, provisioning control, generic public
+  key), and the extended command set: START/PROCESS/FINISH_HASH
+  streaming (SHA-1/256/384/512, "abc" vectors in-suite),
+  DERIVE_KEYS (HKDF-SHA256 extract/expand, RFC 5869 TC1 OKM
+  in-suite), streaming CCM/GCM START/PROCESS/FINISH sessions with
+  byte-stream CTR carry across chunks, volatile-KEK sessions with
+  wrapped host/symmetric-key provisioning, WRITE_PUBLIC_KEY +
+  GENERATE_CHALLENGE/VERIFY_ENTITY_SIGNATURE,
+  GENERATE_ECDHE/ESTABLISH_SYMMETRIC_KEYS+CONFIRM,
+  ESTABLISH_HOST_KEY_V2 and DECOMPRESS_PUBLIC_KEY (P-256 sqrt
+  mod p), plus DERIVE_LORA_KEY and UNWRAP_ISSUER_ENVELOPE. The P-256/AES/
+  CMAC cores are implemented in-tree (AES verified against
+  FIPS-197 and SP 800-38B vectors); all random scalars come from
+  a ChaCha20 DRBG seeded from OS entropy (`/dev/urandom` native,
+  `crypto.getRandomValues` in WASM, reseeding every 2^20
+  outputs) — devices no longer share reproducible key/RANDOM
+  streams (asserted in-suite). Remaining modelled subsets:
+  ATECC encrypted writes follow the Nonce+GenDig TempKey flow
+  (WRITE_CONFIG=7 slots, data zone locked; MAC over the plaintext
+  per the host-mirror format); STSAFE perso blobs beyond
+  host-key/encryption-flag/AC tags use a generic tag store;
+  STSAFE WRAP/UNWRAP use a documented CTR+CMAC8 envelope (the
+  overhead is exactly 8 for every payload, matching silicon's
+  STSAFEA_WRAP_OVERHEAD_SIZE; the silicon encoding is not public);
+  DERIVE_LORA_KEY and UNWRAP_ISSUER_ENVELOPE are likewise
+  documented model formats in `sdd_secelem.c`.
+  Fidelity-style unit tests (timing/WFE SysTick accounting, NVIC
+  W1C side effects, virtual time monotonicity) live in the native
+  suite alongside the harness/element tests above (893 tests).
 - **Devtools** (`devtools.c`): coverage bitmap/heatmap, VCD trace,
   execution tracing — used by the test/tooling flows, not guest-visible.
 - **SWD debug responder** (`swd.c`, `-swd [clk[,dio]]` /
@@ -596,12 +798,35 @@ modes: `-net-live` (W5500), `-net-live6300` (W6300).
   independent test-side decoders over branches, SVC, guest
   STR-enable, overflow resync, RV ECALL, formatter/timestamp
   streams, stall/resume, and dual-core demux. Residual subset
-  limits: Short/Exact compression and Atom F2 batching only in the
-  TRCCONFIGR.BB=0 profile (BB=1 broadcasts Long/F1), Atom F3–F6
-  and context/event/data packets not generated, no full 16-byte
-  formatter framing/CSPSR repacking (32-bit-word FIFO capture;
-  FSYNC/HSYNC/TraceID markers instead). The GDB stub above remains
-  emulator-side.
+  limits: Short/Exact compression and Atom F2–F6 batching (all six
+  IHI0064 Table 6-21 atom formats; greedy F6>F5>F4>F3>F2 packing
+  of BB=0 batchable atoms) only in the TRCCONFIGR.BB=0 profile
+  (BB=1 broadcasts Long/F1); Context packets (0x81 P=1 form,
+  C/V=0) only on RV32 privilege changes (EL = privilege, before
+  the matching Exception/Exception Return) — CONTEXTID/VMID
+  sections never generated (modelled TRCIDR2 has CIDSIZE=
+  VMIDSIZE=0) and the M33 path's traced context never changes;
+  Event packets (0x70|EVENT mask, IHI0064 §6.4.9) generated
+  from the resources RP2350 silicon implements: reduced-function
+  counter0 (TRCCNTRLDVR0, TRCRSCTLR GROUP counter-at-zero),
+  DWT PE comparator inputs (minimal DWT COMP0-3/MASK/FUNCTION
+  model at 0xE0001000 feeding GROUP PE-comparator and the
+  single-shot comparator via TRCSSPCICR/TRCSSCSR/TRCSSCCR.RST),
+  through TRCRSCTLR2/3 pair logic gated by TRCEVENTCTL1R.INSTEN
+  (ETM-M33 implements EVENT0/1; generic EVENT2/3 fields also
+  decoded — documented deviation). Still no faithful trigger
+  exists for ETM address/CID/VMID comparators, sequencer or
+  external inputs (TRCIDR4 NUMACPAIRS/NUMCIDC/NUMVMIDC=0,
+  NUMSEQSTATE=0, no external-input source in-tree), so those
+  selector groups never fire. Data-trace packets (P1/P2) are
+  architecturally absent on RP2350 (ETM-M33 is instruction-trace
+  only: TRCIDR2 DVSIZE=DASIZE=0, TRCIDR0.TRCDATA=0, CONFIGR.DA/DV
+  RES0, no ViewData registers — assessed and pinned, not
+  implemented; silicon data trace goes DWT->ITM, also
+  unmodelled); no full 16-byte formatter framing/CSPSR
+  repacking (32-bit-word FIFO capture; FSYNC/HSYNC/TraceID
+  markers instead — exact contract change documented in
+  devtools.c). The GDB stub above remains emulator-side.
 - **Power (POWMAN/PSM modelling)**: RP2350 POWMAN register model with
   password gating (`0x5AFE0000`, BADPASSWD latch), STATE sequencer
   semantics (inverted domain bits, invalid-request BAD_SW_REQ,
@@ -698,9 +923,9 @@ modes: `-net-live` (W5500), `-net-live6300` (W6300).
 - **TinyOS (both archs)**: boots to its shell prompt and stays up
   (USB enumeration fixed by gating the first SETUP on the guest's
   BUS_RESET acknowledgement; RV32 privilege/MPP tracking and the
-  Thumb ADD-high PC-operand (+4) semantics fixed). Minor: one guest
-  soft-reboot after the first prompt on console EOF, and interactive
-  shell input is unverified.
+  Thumb ADD-high PC-operand (+4) semantics fixed; interactive
+  `help` verified on both archs). Minor: one guest soft-reboot
+  after the first prompt on console EOF.
 - **Zephyr (CircuitPython-on-Zephyr Pico 2)**: boots through kernel
   and flash init (FAT format at flash 0x100000) and idles in its stdio
   poll loop — the SysTick announce stall is fixed (CVR-write reloads
@@ -732,12 +957,21 @@ modes: `-net-live` (W5500), `-net-live6300` (W6300).
   both archs (threaded `-cores 2`): a WFE-parked core's SysTick now
   free-runs through sleep by the peer-executed cycle delta, so the
   guest tick advances and `setup()`/`delay()` complete (cooperative
-  mode reaches the banner too, just slower). App-level motion
-  behaviour beyond the banner is not yet evidenced.
-- **No live RP2350 MAXRAM firmware verified**: XIP-SRAM UF2 windows
-  load and boot (pico-debug-maxram reaches USB enumeration); RP2350
-  window coverage is synthetic-test only, and no CMSIS-DAP host
-  session has been exercised against MAXRAM yet.
+  mode reaches the banner too, just slower). Motion commands verified
+  live on both archs (position moves and returns, STEP/DIR GPIO pulses,
+  reversal stall fixed via extended FP exception frames — ASPEN-gated
+  s0–s15/FPSCR stacking); homing mode 1 completes against a driven
+  limit input. Remaining: homing modes 2–4 unexercised, cooperative
+  guest-time dilation makes runs slow.
+- **No public RP2350 MAXRAM firmware exists** (release asset
+  inventories checked; pico2-debug ships gimmecache only): RP2350
+  XIP-window execution is verified with a self-built bare-metal
+  firmware (vector table + picobin at 0x13FFC000, UART0 heartbeat,
+  hotspots in-window) plus synthetic tests. RP2040 pico-debug-maxram
+  boots and enumerates its CMSIS-DAP HID interface fully; a host
+  CMSIS-DAP session over USB isn't reachable (guest USB is never
+  host-exposed here), but the `-gdb` RSP server advertises an XML
+  target description and works with host gdb end-to-end.
 
 ## Performance baselines (measured 2026-12-12/13, host node, engine wasm only)
 
