@@ -725,7 +725,8 @@ static void usb_cdc_rx_drain(void) {
  * handled by usb_handle_cdc/usb_cdc_rx_drain above. EPn buffer addr
  * comes from EP_CTRL (dpram offset, 64B aligned), LEN from BUF_CTRL. */
 static void usbhost_pump(void) {
-    for (int i = 0; i < usbhost_ep_count_get(); i++) {
+    int ep_count = usbhost_ep_count_get();
+    for (int i = 0; i < ep_count; i++) {
         int epnum, is_in, xfer, cls;
         if (!usbhost_ep(i, &epnum, &is_in, &xfer, &cls)) continue;
         if (epnum == 0) continue;

@@ -5410,17 +5410,32 @@ static void hmac_sha256(const uint8_t *key, int klen, const uint8_t *msg,
 #define BT_CLASSIC_ERTM_WIN_MAX     63
 /* Extended Window Size (§5.7): valid ERTM values 1..0x3FFF switch both
  * directions to the 4-octet Extended Control Field (§3.3.2) with
- * 14-bit TxSeq/ReqSeq (mod 16384). The retained-window ring holds 128
- * frames, so negotiated windows 64..127 are fully usable in flight;
- * larger accepted windows (to 16383) are honoured by the sequence
- * arithmetic while in-flight retention stays ring-bounded. */
+ * 14-bit TxSeq/ReqSeq (mod 16384). In-flight retention is a per-channel
+ * ring of BT_CLASSIC_ERTM_WIN_RING frames; negotiated windows above the
+ * ring capacity are honoured by the 14-bit sequence arithmetic while
+ * the excess frames stay pending. Ring sizing: one retained frame is
+ * 528 octets (512-octet MPS payload + header fields), so 1024 frames
+ * cost 540672 octets per channel. Measured cyw43.o BSS delta for
+ * 128 -> 1024 is 5681088 octets total: 8 link channels plus the
+ * 4-channel function-static scratch link in the SBC feed hook
+ * (12 channels x 896 frames x 528 B), i.e. ~5.4 MiB added BSS in a
+ * 256 MiB-max WASM module — the documented cap chosen in place of
+ * the full 0x3FFF (16383 x 528 ~= 8.6 MiB per channel, ~103 MiB). */
 #define BT_CLASSIC_ERTM_EXT_WIN_MAX 0x3FFF
-#define BT_CLASSIC_ERTM_WIN_RING    128
+#define BT_CLASSIC_ERTM_WIN_RING    1024
 #define BT_CLASSIC_ERTM_PEND_MAX    32
 #define BT_CLASSIC_ERTM_SDU_MAX     4096
 #define BT_CLASSIC_ERTM_TICK_MS     10
 #define BT_CLASSIC_ERTM_RETX_DEF_TICKS 200
 #define BT_CLASSIC_ERTM_MON_DEF_TICKS  1200
+/* L2CAP RTX timer (§6.2.1), in the same 10 ms poll ticks: initial
+ * value 500 ticks = 5 s (spec bounds the initial value to 1..60 s),
+ * at most 3 retransmissions with the interval at least doubled each
+ * time, and channel termination initiated no later than 6000 ticks
+ * (60 s) after the initial start, per §6.2.1's total bound. */
+#define BT_CLASSIC_RTX_INIT_TICKS      500
+#define BT_CLASSIC_RTX_MAX_TOTAL_TICKS 6000
+#define BT_CLASSIC_RTX_MAX_RETX        3
 #define BT_CLASSIC_ERTM_SDU_RING    4
 
 /* One retained ERTM I-frame segment (pending or unacked-in-window). */
@@ -5510,6 +5525,31 @@ typedef struct {
     int prec_guest_rsp_valid;
     int prec_guest_rsp_mode;
     int cfg_reconf;
+    /* §6.1.5 outgoing-SDU completion precondition: a Configure
+     * Request received while OPEN is not acted on (no RSP, no entry
+     * to CONFIG) while this entity still has unacked or pending
+     * outgoing I-frames; the saved signaling PDU is reprocessed by
+     * bt_classic_ch_cfg_defer_flush once the window drains (all PDUs
+     * of the outgoing SDU reliably transmitted and acknowledged,
+     * per the §6.1.5 note). One-deep: a second Request arriving
+     * while one is deferred is dropped (documented leniency). */
+    int cfg_defer_pending;
+    uint16_t cfg_defer_len;
+    uint8_t cfg_defer_pdu[256];
+    /* §6.2.1 RTX (Response Timeout eXpired) timer for our
+     * outstanding Configure Request: saved PDU (retransmitted
+     * verbatim, same identifier, on expiry), start/deadline in
+     * poll ticks, current interval (doubled per retransmission),
+     * and retransmissions sent. Disarmed by any Configure Response;
+     * on final expiry (retries exhausted or the 60 s total bound)
+     * the channel is disconnected. */
+    int rtx_running;
+    int rtx_retries;
+    uint32_t rtx_start;
+    uint32_t rtx_deadline;
+    uint32_t rtx_interval;
+    uint16_t rtx_pdu_len;
+    uint8_t rtx_pdu[48];
     int extwin_applied;       /* guest ExtWin applied to win_to_guest */
     uint16_t extwin_guest;
     int ext_ctrl;             /* Extended Control Field (§3.3.2) both dirs */
@@ -5598,10 +5638,12 @@ typedef struct {
      *                           + master_clk_offset) mod 2^27.
      * Central links offset 0 (our native clock IS the piconet CLK,
      * 2.2.4: Peripheral clock offset is zero for the Central).
-     * Peripheral links offset = peer clock_offset snapshot << 1
+     * Peripheral links offset = peer clock_offset << 1
      * (HCI bits 14:0 are CLK[16:2] of the difference, so 1 LSB =
-     * 2 slots; Vol 4 Part E 7.7.2). Snapshotted at link allocation;
-     * no LMP clock-offset refresh is modelled. */
+     * 2 slots; Vol 4 Part E 7.7.2). Taken from the peer registry at
+     * link allocation and refreshed live on any later
+     * clock-offset update for that peer (see
+     * bt_classic_test_set_peer_clock_offset). */
     uint32_t master_clk_offset;
     uint16_t clk_peer_offset15;   /* snapshot, bits 14:0 */
     uint32_t sniff_dsniff;
@@ -6039,7 +6081,11 @@ static void bt_classic_send_acl_raw(bt_classic_link_t *L, uint16_t cid,
                                     int to_guest, int relay) {
     uint8_t acl[4 + 4 + 1032 + 4];
     if (!L || !L->in_use || len < 0 || len > 1024) return;
-    int l2len = len + 2;
+    /* L2CAP PDU Length (§3.3.1): octets following the CID field
+     * (Control/SDU-Length/Information/FCS) — the CID itself is not
+     * counted. This matches the LE path (acl[4] = att_len) and the
+     * §3.3.5 examples (I-frame PDU Length 14 = ctrl2+info10+FCS2). */
+    int l2len = len;
     int totlen = 8 + len;
     acl[0] = L->handle & 0xFF;
     acl[1] = ((L->handle >> 8) & 0x0F) | 0x20;  /* PB=10 */
@@ -6270,15 +6316,17 @@ static uint32_t bt_classic_master_clk27_1(bt_classic_link_t *L) {
  * residue, strictly in the future. sniff_anchor_phase reports
  * Dsniff (the CLK residue), NOT a slot-counter residue.
  * Approximation vs silicon: the Peripheral-role offset comes from
- * the peer's inquiry clock_offset snapshot at link allocation
- * (HCI bits[16:2] of the difference). Exact derivation would add
- * the FHS clock_offset to the Central CLK27 at the FHS reception
- * slot and track peripheral_clock_offset updates (2.2.4) — this
- * packet model carries no FHS air timing, so the snapshot stands
- * in for it and drift/clock-dragging are not modelled. The
- * init-2 transform is applied to the residue computation; anchor
- * spacing stays eff slots, which preserves the residue except
- * across the 2^27 day wrap (not specially handled). */
+ * the peer's inquiry clock_offset (HCI bits[16:2] of the
+ * difference), refreshed live when that value updates (2.2.4
+ * peripheral_clock_offset tracking; a sniffing link re-anchors).
+ * Exact derivation would add the FHS clock_offset to the Central
+ * CLK27 at the FHS reception slot — this packet model carries no
+ * FHS air timing, so the registry value stands in for it, and
+ * per-link drift/clock-dragging are not modelled (one global
+ * virtual slot clock). The init-2 transform is applied to the
+ * residue computation; anchor spacing stays eff slots, and
+ * crossing the 2^27 day wrap re-anchors (bt_classic_power_process)
+ * so the CLK residue survives the wrap. */
 static void bt_classic_sniff_reanchor(bt_classic_link_t *L) {
     uint32_t eff = bt_classic_sniff_effective(L);
     uint32_t clk = bt_classic_master_clk27_1(L);
@@ -6345,7 +6393,18 @@ static void bt_classic_power_process(void) {
                 uint64_t missed =
                     (bt_classic_slots - L->sniff_next_anchor) / eff + 1;
                 L->sniff_anchors += missed;
-                L->sniff_next_anchor += missed * eff;
+                /* 2^27 day wrap (CLK27-1 wraps at 2^27 slots): slot-
+                 * space anchor spacing no longer matches the CLK
+                 * residue when eff does not divide 2^27, so crossing
+                 * a wrap boundary re-anchors from the current master
+                 * CLK (recomputing Dsniff/init) rather than advancing
+                 * arithmetically. */
+                if (((L->sniff_next_anchor + L->master_clk_offset) >> 27) !=
+                    ((bt_classic_slots + L->master_clk_offset) >> 27)) {
+                    bt_classic_sniff_reanchor(L);
+                } else {
+                    L->sniff_next_anchor += missed * eff;
+                }
                 bt_classic_defq_flush(L);
             }
         } else if (L->power_mode == BT_CLASSIC_MODE_HOLD) {
@@ -9240,12 +9299,14 @@ static int bt_classic_frame_with_fcs(bt_classic_channel_t *ch,
     }
     uint8_t hdr[4];
     uint8_t cov[4 + 1028];
-    /* Length-field value as bt_classic_send_acl_raw actually emits
-     * it (payload incl. FCS, plus the CID 2 octets — this model's
-     * established ACL framing convention): the FCS covers the
-     * literal header bytes on the wire, matching the receiver-side
-     * recomputation over q+4 in the H2B ACL path. */
-    uint16_t plen = (uint16_t)(flen + 4);
+    /* PDU Length per §3.3.1/§3.3.5: Control (+ SDU Length) +
+     * Information Payload + FCS, excluding the CID octets (the
+     * §3.3.5 worked examples: I-frame len 14, RR len 4). The FCS
+     * covers the Basic L2CAP header (that Length + CID), Control,
+     * SDU Length and Information Payload as transmitted, exactly
+     * the literal header bytes bt_classic_send_acl_raw emits now
+     * that its length field uses the same spec convention. */
+    uint16_t plen = (uint16_t)(flen + 2);
     hdr[0] = (uint8_t)(plen & 0xFF); hdr[1] = (uint8_t)(plen >> 8);
     hdr[2] = (uint8_t)(ch->cid_guest & 0xFF);
     hdr[3] = (uint8_t)(ch->cid_guest >> 8);
@@ -9397,6 +9458,29 @@ static int bt_classic_write_rfc_opt_mode(bt_classic_link_t *L,
     out[9] = mps & 0xFF; out[10] = (mps >> 8) & 0xFF;
     return 11;
 }
+/* §6.2.1 RTX timer: arm for an outgoing Configure Request and send
+ * it. The PDU is saved verbatim so a retransmission reuses the same
+ * identifier and options in the same state context (§6.2.1). */
+static void bt_classic_rtx_arm(bt_classic_channel_t *ch,
+                               const uint8_t *pdu, int len) {
+    if (!pdu || len <= 0 || len > (int)sizeof(ch->rtx_pdu)) {
+        ch->rtx_running = 0;
+        return;
+    }
+    memcpy(ch->rtx_pdu, pdu, (size_t)len);
+    ch->rtx_pdu_len = (uint16_t)len;
+    ch->rtx_start = bt_classic_ertm_ticks;
+    ch->rtx_interval = BT_CLASSIC_RTX_INIT_TICKS;
+    ch->rtx_deadline = ch->rtx_start + ch->rtx_interval;
+    ch->rtx_retries = 0;
+    ch->rtx_running = 1;
+}
+static void bt_classic_send_cfg_req_rtx(bt_classic_link_t *L,
+                                        bt_classic_channel_t *ch,
+                                        const uint8_t *pdu, int len) {
+    bt_classic_rtx_arm(ch, pdu, len);
+    bt_classic_sig_send(L, pdu, len);
+}
 /* Our Configure Request for a channel. Basic channels keep the exact
  * pre-ERTM 12-octet MTU-only request; an ERTM-offering peer instead
  * sends MTU(2048) + RFC(mode=3) + FCS(No FCS) options. */
@@ -9432,7 +9516,7 @@ static void bt_classic_l2cap_send_config_req(bt_classic_link_t *L,
         ch->win_from_guest = bt_classic_ertm_clamp_win32(L->l2mode_window);
         ch->maxtx_from_guest = L->l2mode_max_transmit;
         ch->mps_from_guest = bt_classic_ertm_clamp_mps(L->l2mode_mps);
-        bt_classic_sig_send(L, r, o);
+        bt_classic_send_cfg_req_rtx(L, ch, r, o);
         return;
     }
     if (L->ertm_on) {
@@ -9458,7 +9542,7 @@ static void bt_classic_l2cap_send_config_req(bt_classic_link_t *L,
         ch->win_from_guest = bt_classic_ertm_clamp_win(L->ertm_window);
         ch->maxtx_from_guest = L->ertm_max_transmit;
         ch->mps_from_guest = bt_classic_ertm_clamp_mps(L->ertm_mps);
-        bt_classic_sig_send(L, r, o);
+        bt_classic_send_cfg_req_rtx(L, ch, r, o);
         return;
     }
     {
@@ -9469,7 +9553,7 @@ static void bt_classic_l2cap_send_config_req(bt_classic_link_t *L,
         r[8] = 1; r[9] = 2;                 /* MTU option */
         r[10] = BT_CLASSIC_LOCAL_MTU & 0xFF;
         r[11] = (BT_CLASSIC_LOCAL_MTU >> 8) & 0xFF;
-        bt_classic_sig_send(L, r, 12);
+        bt_classic_send_cfg_req_rtx(L, ch, r, 12);
     }
 }
 /* Defined with the ERTM engine below; used by the §5.4 dance. */
@@ -9563,7 +9647,14 @@ static void bt_classic_l2cap_send_config_req_mode(bt_classic_link_t *L,
         ch->maxtx_from_guest = 0;
         ch->mps_from_guest = 0;
     }
-    bt_classic_sig_send(L, r, o);
+    bt_classic_send_cfg_req_rtx(L, ch, r, o);
+}
+/* §6.1.5 completion precondition, as observable in this model: no
+ * pending (never-yet-transmitted) and no unacked in-window I-frames.
+ * (Basic-mode channels hold no I-frames, so their outgoing SDUs are
+ * complete as soon as the ACL packet is queued.) */
+static int bt_classic_ch_outgoing_complete(bt_classic_channel_t *ch) {
+    return ch->pend_count == 0 && ch->win_count == 0;
 }
 static void bt_classic_ch_maybe_open(bt_classic_link_t *L,
                                      bt_classic_channel_t *ch) {
@@ -9700,6 +9791,24 @@ static void bt_classic_l2cap_signaling(bt_classic_link_t *L,
         uint16_t dcid = (uint16_t)(d[0] | ((int)d[1] << 8));
         bt_classic_channel_t *ch = bt_classic_ch_by_cid_us(L, dcid);
         if (!ch) return;
+        /* §6.1.5 OPEN-state rows: an incoming Configure Request is
+         * answered only after the outgoing SDU is completed from
+         * the remote entity's view (all its PDUs reliably
+         * transmitted and acknowledged). While our TX window still
+         * holds unacked/pending I-frames, save the Request and
+         * defer it (channel stays OPEN, data keeps flowing); it is
+         * reprocessed verbatim by bt_classic_ch_cfg_defer_flush
+         * once the window drains. A second Request arriving while
+         * one is deferred is dropped (one-deep, documented). */
+        if (ch->open && !bt_classic_ch_outgoing_complete(ch)) {
+            if (!ch->cfg_defer_pending &&
+                len <= (int)sizeof(ch->cfg_defer_pdu)) {
+                memcpy(ch->cfg_defer_pdu, pdu, (size_t)len);
+                ch->cfg_defer_len = (uint16_t)len;
+                ch->cfg_defer_pending = 1;
+            }
+            break;
+        }
         bt_classic_cfg_opts_t o;
         uint16_t result = 0;  /* 0 ok, 1 unacceptable, 3 unknown option */
         int guest_ertm = 0;
@@ -10026,6 +10135,9 @@ static void bt_classic_l2cap_signaling(bt_classic_link_t *L,
         uint16_t result = (uint16_t)(d[4] | ((int)d[5] << 8));
         bt_classic_channel_t *ch = bt_classic_ch_by_cid_us(L, scid);
         if (!ch) return;
+        /* §6.2.1: the RTX timer is disabled when the response to
+         * our Configure Request is received (any result). */
+        ch->rtx_running = 0;
         if (result != 0) {
             /* §5.4 negative-response handling. The mode proposed in
              * the guest's negative RSP RFC option is remembered for
@@ -10203,6 +10315,27 @@ static void bt_classic_l2cap_signaling(bt_classic_link_t *L,
         break;
     }
 }
+/* §6.1.5: reprocess a deferred OPEN-state Configure Request once
+ * the outgoing SDU has completed (window drained). Clears the
+ * deferral before re-entering the signaling handler so the
+ * reprocessed Request takes the normal CONFIG-entry paths. */
+static void bt_classic_ch_cfg_defer_flush(bt_classic_link_t *L,
+                                          bt_classic_channel_t *ch) {
+    uint8_t pdu[256];
+    int len;
+    if (!ch->in_use || !ch->cfg_defer_pending) return;
+    if (!bt_classic_ch_outgoing_complete(ch)) return;
+    len = ch->cfg_defer_len;
+    if (len <= 0 || len > (int)sizeof(pdu)) {
+        ch->cfg_defer_pending = 0;
+        ch->cfg_defer_len = 0;
+        return;
+    }
+    memcpy(pdu, ch->cfg_defer_pdu, (size_t)len);
+    ch->cfg_defer_pending = 0;
+    ch->cfg_defer_len = 0;
+    bt_classic_l2cap_signaling(L, pdu, len);
+}
 static void bt_classic_l2cap_data(bt_classic_link_t *L,
                                   bt_classic_channel_t *ch,
                                   const uint8_t *pdu, int len) {
@@ -10254,11 +10387,13 @@ static void bt_classic_l2cap_data(bt_classic_link_t *L,
  * notes on bt_classic_channel_t). Modes 1/2 are directional legacy
  * modes §5.4 does not rank; they keep the pre-existing handling.
  * Deferred, documented: S-frame retransmission beyond the monitor
- * poll, the §6.1.5 outgoing-SDU completion precondition for
- * OPEN->CONFIG (reconfiguration enters CONFIG immediately; unacked
- * frames are dropped by the mode-switch sequence reset, not
- * carried), and the §6.2.1 RTX timer (a party that never answers a
- * Configure Request leaves the channel in CONFIG indefinitely).
+ * poll. Modelled: the §6.1.5 outgoing-SDU completion precondition
+ * for OPEN->CONFIG (an incoming Configure Request is deferred,
+ * channel staying OPEN, until our TX window drains — see
+ * cfg_defer_* on bt_classic_channel_t) and the §6.2.1 RTX timer
+ * (our Configure Requests are retransmitted verbatim with doubled
+ * intervals and the channel is disconnected after the retry budget
+ * / 60 s total bound — see bt_classic_rtx_arm).
  * Retransmission-mode idle MonitorTimer RR S-frames
  * (§8.4.1/§8.4.4) ARE generated by bt_classic_ertm_tick_all().
  * The 16-bit FCS (3.3.5) is implemented per 5.5 above; modes 1/2
@@ -10385,7 +10520,8 @@ static void bt_classic_ertm_send_iframe(bt_classic_link_t *L,
 /* Advance ExpectedAckSeq per a received ReqSeq (§8.3.1.3): valid iff
  * ExpectedAckSeq <= ReqSeq <= NextTxSeq (mod 64 Enhanced / mod 16384
  * Extended); out-of-range acks are ignored (documented leniency). */
-static void bt_classic_ertm_update_ack(bt_classic_channel_t *ch,
+static void bt_classic_ertm_update_ack(bt_classic_link_t *L,
+                                       bt_classic_channel_t *ch,
                                        uint16_t reqseq) {
     uint16_t mask = bt_classic_seq_mask(ch);
     int outstanding = (int)((ch->tx_next - ch->tx_expected_ack) & mask);
@@ -10399,6 +10535,9 @@ static void bt_classic_ertm_update_ack(bt_classic_channel_t *ch,
     }
     ch->tx_expected_ack = (uint16_t)(reqseq & mask);
     if (ch->win_count == 0) ch->retx_running = 0;
+    /* §6.1.5: an ack that drains the window may release a deferred
+     * OPEN-state Configure Request. */
+    bt_classic_ch_cfg_defer_flush(L, ch);
 }
 /* Retransmit one retained frame. Returns 0 when MaxTransmit forced a
  * channel disconnect (the channel has been cleared by the callee). */
@@ -10569,7 +10708,7 @@ static void bt_classic_ertm_rx_i_frame(bt_classic_link_t *L,
      * caller-decoded F bit is only meaningful in ERTM; in modes 1/2
      * the same position is the R bit (no poll). */
     if (ch->l2mode != 4)
-        bt_classic_ertm_update_ack(ch, reqseq);
+        bt_classic_ertm_update_ack(L, ch, reqseq);
     if (ch->l2mode == 3 && final && ch->poll_outstanding) {
         ch->poll_outstanding = 0; ch->mon_running = 0; ch->mon_poll_count = 0;
     }
@@ -10715,7 +10854,7 @@ static void bt_classic_ertm_rx(bt_classic_link_t *L, bt_classic_channel_t *ch,
          * from ExpectedAckSeq after the ack update is the same
          * observable). RNR/SREJ do not exist in this mode. */
         if (func == 0) {
-            bt_classic_ertm_update_ack(ch, reqseq);
+            bt_classic_ertm_update_ack(L, ch, reqseq);
             ch->remote_busy = final ? 1 : 0;  /* R=1 stops retransmission */
             if (!ch->remote_busy && ch->tx_rej_pending &&
                 ch->win_count > 0) {
@@ -10725,7 +10864,7 @@ static void bt_classic_ertm_rx(bt_classic_link_t *L, bt_classic_channel_t *ch,
             }
             bt_classic_ertm_tx_process(L, ch);
         } else if (func == 1) {
-            bt_classic_ertm_update_ack(ch, reqseq);
+            bt_classic_ertm_update_ack(L, ch, reqseq);
             if (ch->win_count > 0 &&
                 !bt_classic_ertm_retransmit_window(L, ch, 0))
                 return;
@@ -10737,7 +10876,7 @@ static void bt_classic_ertm_rx(bt_classic_link_t *L, bt_classic_channel_t *ch,
         /* Flow Control (8.5): RR acks only; REJ shall not be
          * used (receiving one is ignored), R always 0. */
         if (func == 0) {
-            bt_classic_ertm_update_ack(ch, reqseq);
+            bt_classic_ertm_update_ack(L, ch, reqseq);
             bt_classic_ertm_tx_process(L, ch);
         }
         return;
@@ -10747,7 +10886,7 @@ static void bt_classic_ertm_rx(bt_classic_link_t *L, bt_classic_channel_t *ch,
         ch->mon_poll_count = 0;
     }
     if (func == 0) {  /* RR: ack + ready (clears any RNR state) */
-        bt_classic_ertm_update_ack(ch, reqseq);
+        bt_classic_ertm_update_ack(L, ch, reqseq);
         ch->remote_busy = 0;
         if (poll) bt_classic_ertm_send_sframe(L, ch, 0, 0, 1);
         if (ch->tx_rej_pending && ch->win_count > 0) {
@@ -10756,11 +10895,11 @@ static void bt_classic_ertm_rx(bt_classic_link_t *L, bt_classic_channel_t *ch,
         }
         bt_classic_ertm_tx_process(L, ch);
     } else if (func == 2) {  /* RNR: ack up to ReqSeq-1, then busy */
-        bt_classic_ertm_update_ack(ch, reqseq);
+        bt_classic_ertm_update_ack(L, ch, reqseq);
         ch->remote_busy = 1;
         if (poll) bt_classic_ertm_send_sframe(L, ch, 2, 0, 1);
     } else if (func == 1) {  /* REJ: go-back-N from ReqSeq */
-        bt_classic_ertm_update_ack(ch, reqseq);
+        bt_classic_ertm_update_ack(L, ch, reqseq);
         if (ch->win_count > 0) {
             if (!bt_classic_ertm_retransmit_window(L, ch, poll)) return;
         } else if (poll) {
@@ -10769,7 +10908,7 @@ static void bt_classic_ertm_rx(bt_classic_link_t *L, bt_classic_channel_t *ch,
         bt_classic_ertm_tx_process(L, ch);
     } else {  /* SREJ: selective retransmission of one frame */
         int found = 0;
-        if (poll) bt_classic_ertm_update_ack(ch, reqseq);
+        if (poll) bt_classic_ertm_update_ack(L, ch, reqseq);
         for (int i = 0; i < ch->win_count; i++) {
             bt_classic_ertm_frame_t *f =
                 &ch->win[(ch->win_head + i) % BT_CLASSIC_ERTM_WIN_RING];
@@ -10789,6 +10928,35 @@ static void bt_classic_ertm_rx(bt_classic_link_t *L, bt_classic_channel_t *ch,
  * the bt_classic_test_ertm_tick() hook (same counter). */
 static void bt_classic_ertm_tick_all(void) {
     bt_classic_ertm_ticks++;
+    /* §6.2.1 RTX timers (CONFIG-state channels are not OPEN, so this
+     * sweep is independent of the numbered-mode timer loop below).
+     * On expiry the saved Configure Request is retransmitted
+     * verbatim with the interval at least doubled; once the retry
+     * budget is spent or the 60 s total bound is reached the
+     * channel is disconnected (a Disconnect Request is sent, then
+     * the channel is cleared — §6.2.1 also permits direct CLOSED). */
+    for (int li = 0; li < BT_CLASSIC_MAX_LINKS; li++) {
+        bt_classic_link_t *L = &bt_classic_links[li];
+        if (!L->in_use) continue;
+        for (int ci = 0; ci < BT_CLASSIC_MAX_CHANNELS; ci++) {
+            bt_classic_channel_t *ch = &L->ch[ci];
+            if (!ch->in_use || !ch->rtx_running) continue;
+            if ((int32_t)(bt_classic_ertm_ticks - ch->rtx_deadline) < 0)
+                continue;
+            if (ch->rtx_retries < BT_CLASSIC_RTX_MAX_RETX) {
+                uint32_t cap = ch->rtx_start +
+                               BT_CLASSIC_RTX_MAX_TOTAL_TICKS;
+                bt_classic_sig_send(L, ch->rtx_pdu, ch->rtx_pdu_len);
+                ch->rtx_retries++;
+                ch->rtx_interval *= 2;
+                ch->rtx_deadline = bt_classic_ertm_ticks +
+                                   ch->rtx_interval;
+                if (ch->rtx_deadline > cap) ch->rtx_deadline = cap;
+            } else {
+                bt_classic_ertm_disconnect_channel(L, ch);
+            }
+        }
+    }
     for (int li = 0; li < BT_CLASSIC_MAX_LINKS; li++) {
         bt_classic_link_t *L = &bt_classic_links[li];
         if (!L->in_use) continue;
@@ -10863,6 +11031,18 @@ static void bt_classic_ertm_tick_all(void) {
                 bt_classic_ertm_ticks >= ch->retx_deadline) {
                 (void)bt_classic_ertm_retransmit_window(L, ch, 0);
             }
+        }
+    }
+    /* §6.1.5: release deferred Configure Requests whose outgoing
+     * SDU completed through a timer path (e.g. Flow Control mode-2
+     * drop-oldest above) rather than an ack. */
+    for (int li = 0; li < BT_CLASSIC_MAX_LINKS; li++) {
+        bt_classic_link_t *L = &bt_classic_links[li];
+        if (!L->in_use) continue;
+        for (int ci = 0; ci < BT_CLASSIC_MAX_CHANNELS; ci++) {
+            bt_classic_channel_t *ch = &L->ch[ci];
+            if (ch->in_use && ch->cfg_defer_pending)
+                bt_classic_ch_cfg_defer_flush(L, ch);
         }
     }
 }
@@ -12083,7 +12263,9 @@ static int bt_classic_handle_h2b_acl_raw(const uint8_t *p, int len) {
     }
     uint16_t cid = (uint16_t)(q[6] | ((int)q[7] << 8));
     int l2len = q[4] | ((int)q[5] << 8);
-    int paylen = l2len - 2;
+    /* PDU Length excludes the CID octets (§3.3.1), so the payload
+     * after the 4-octet Basic header is exactly l2len octets. */
+    int paylen = l2len;
     if (paylen < 0 || 8 + paylen > efflen) return 1;
     if (cid == 0x0001) {
         bt_classic_l2cap_signaling(L, q + 8, paylen);
@@ -12198,6 +12380,25 @@ void bt_classic_test_set_peer_clock_offset(const uint8_t addr[6],
                                            uint16_t clock_offset) {
     bt_classic_peer_t *P = bt_classic_peer_ensure(addr);
     if (P) P->clock_offset = clock_offset;
+    /* Peripheral-role clock-offset update (Vol 2 Part B 2.2.4): a
+     * new peer clock_offset (fresh FHS / inquiry information — the
+     * same registry value the inquiry results above report live)
+     * replaces the allocation-time snapshot on any live
+     * Peripheral-role link to this peer, and a sniffing link
+     * re-anchors its schedule on the corrected master CLK
+     * (Vol 2 Part B 8.7). Central-role links keep offset 0 (our
+     * native clock is the piconet CLK). Per-link oscillator drift
+     * remains unmodelled: the virtual slot clock is a single global
+     * counter, so there is no rate error to track. */
+    for (int i = 0; i < BT_CLASSIC_MAX_LINKS; i++) {
+        bt_classic_link_t *L = &bt_classic_links[i];
+        if (!L->in_use || L->outgoing) continue;
+        if (memcmp(L->peer, addr, 6) != 0) continue;
+        L->clk_peer_offset15 = (uint16_t)(clock_offset & 0x7FFFu);
+        L->master_clk_offset = (uint32_t)L->clk_peer_offset15 << 1;
+        if (L->power_mode == BT_CLASSIC_MODE_SNIFF)
+            bt_classic_sniff_reanchor(L);
+    }
 }
 int bt_classic_test_handle_for_peer(const uint8_t addr[6]) {
     bt_classic_link_t *L = bt_classic_link_by_peer(addr);

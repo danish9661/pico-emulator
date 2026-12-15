@@ -2203,9 +2203,12 @@ void cpu_exception_entry(uint32_t vector_num) {
     }
 
     /* ETM: exception entry packet (vector_num is final after any
-     * late-arriving switch; handler is cpu.r[15]). */
-    if (__builtin_expect(etm_trace_active, 0))
+     * late-arriving switch; handler is cpu.r[15]). The EL context
+     * element (Handler=EL3) precedes it (devtools.c). */
+    if (__builtin_expect(etm_trace_active, 0)) {
+        etm_observe_arm_el(ac, 3u);
         etm_observe_exception_entry(ac, vector_num, etm_ret_pc, cpu.r[15]);
+    }
 }
 
 void cpu_exception_return(uint32_t lr_value) {
@@ -2317,6 +2320,9 @@ void cpu_exception_return(uint32_t lr_value) {
                     uint32_t frame_sp = (cpu.r[14] & 4u) ? cpu_sp_psp_read() : cpu.r[13];
                     /* Stacked PC offset: basic frame +24, extended +92. */
                     uint32_t pc_off = (cpu.r[14] & 0x10u) ? 24u : 92u;
+                    /* Tail-chain stays in Handler mode (EL3->EL3):
+                     * the EL observe is a no-change there by design. */
+                    etm_observe_arm_el(ac, 3u);
                     etm_observe_exception_entry(ac, tail_vector,
                                                 mem_read32(frame_sp + pc_off),
                                                 cpu.r[15]);
@@ -2453,9 +2459,14 @@ void cpu_exception_return(uint32_t lr_value) {
         if (cpu.debug_enabled) {
             printf("[CPU] <<< EXCEPTION RETURN COMPLETE\n");
         }
-        /* ETM: exception return packet + resumed PC (cpu.r[15]). */
-        if (__builtin_expect(etm_trace_active, 0))
+        /* ETM: exception return packet + resumed PC (cpu.r[15]).
+         * EL context first: Thread (EL0) when this return leaves
+         * handler mode, Handler (EL3) when it returns into a
+         * still-active outer handler. */
+        if (__builtin_expect(etm_trace_active, 0)) {
+            etm_observe_arm_el(ac, returning_to_thread ? 0u : 3u);
             etm_observe_exception_return(ac, cpu.r[15]);
+        }
         tz_bypass_depth--;
 
     } else {
@@ -2919,11 +2930,7 @@ int sio_bank_override = -1;
 void sio_set_bank_override(int bank) { sio_bank_override = bank; }
 
 int num_active_cores = 1;  /* Runtime-configurable, default to stable single-core */
-static int active_core = CORE0;
-
-int get_active_core(void) {
-    return active_core;
-}
+int cpu_active_core_id = CORE0;
 
 /* ARM exclusive monitor (LDREX/STREX/LDAEX): per-core reservation.
  * Previously STREX always reported success, so spinlocks never excluded
@@ -2973,7 +2980,7 @@ void arm_excl_observe_store(int core, uint32_t addr) {
 
 void set_active_core(int core_id) {
     if (core_id < NUM_CORES) {
-        active_core = core_id;
+        cpu_active_core_id = core_id;
     }
 }
 
@@ -2994,7 +3001,7 @@ void dual_core_init(void) {
      * protocol. NOTE: num_active_cores is the user's -cores setting (host
      * thread count), NOT firmware state — resetting it here silently
      * discarded -cores 2 (emulated cores stayed 1). Preserve it. */
-    active_core = CORE0;
+    cpu_active_core_id = CORE0;
 
     /* Initialize core structures */
     for (int i = 0; i < NUM_CORES; i++) {
@@ -3717,8 +3724,10 @@ void cpu_exception_entry_dual(int core_id, uint32_t vector_num) {
     c->it_pos = 0;
     c->it_len = 0;
 
-    if (__builtin_expect(etm_trace_active, 0))
+    if (__builtin_expect(etm_trace_active, 0)) {
+        etm_observe_arm_el(core_id, 3u);
         etm_observe_exception_entry(core_id, vector_num, etm_ret_pc, c->r[15]);
+    }
 }
 
 void cpu_exception_return_dual(int core_id, uint32_t lr_value) {
@@ -3764,8 +3773,12 @@ void cpu_exception_return_dual(int core_id, uint32_t lr_value) {
         printf("[CORE%d] Exception return to PC=0x%08X\n", core_id, c->r[15]);
     }
 
-    if (__builtin_expect(etm_trace_active, 0))
+    if (__builtin_expect(etm_trace_active, 0)) {
+        /* This helper always clears in_handler_mode above (return
+         * to Thread), so the EL element is EL0. */
+        etm_observe_arm_el(core_id, 0u);
         etm_observe_exception_return(core_id, c->r[15]);
+    }
 }
 
 int any_core_running(void) {

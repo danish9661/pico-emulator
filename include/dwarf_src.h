@@ -6,9 +6,11 @@
  * table. Pure host-side tooling: no guest-visible effect.
  *
  * Scope limits (documented in FEATURES.md): ELF32-LE only (RP2040/
- * RP2350 firmware ELFs), DWARF32/64 unit lengths, strx string forms
- * resolve via .debug_str_offsets assuming the first contribution
- * header, lookup = nearest preceding row.
+ * RP2350 firmware ELFs, ARM EM_ARM=40 and RISC-V EM_RISCV=243 alike
+ * — e_machine is not inspected, only the ELF32-LE class), DWARF32/64
+ * unit lengths, strx string forms resolve via .debug_str_offsets
+ * assuming the first contribution header, lookup = nearest
+ * preceding row.
  */
 #ifndef DWARF_SRC_H
 #define DWARF_SRC_H

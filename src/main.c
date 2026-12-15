@@ -679,7 +679,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "  -capstone             Cross-check decode vs libcapstone: length + mnemonic on classified families (alias --capstone [stride]; interpreter only, JIT bypassed; needs lib+headers at build)\n");
         fprintf(stderr, "  -capstone-every <n>   Check every Nth instruction (default 1; alias --capstone-every)\n");
         fprintf(stderr, "  -capstone-verbose     Operand strings in mnemonic-mismatch logs (implies -capstone; alias --capstone-verbose)\n");
-        fprintf(stderr, "  -tui                  Native ncurses TUI debugger (ARM cooperative mode)\n");
+        fprintf(stderr, "  -tui                  Native ncurses TUI debugger (ARM/RV32 cooperative mode)\n");
         fprintf(stderr, "  -dwarf <elf>          DWARF ELF for TUI source pane (32-bit LE, .debug_line)\n");
         fprintf(stderr, "  -coverage <file>      Write code coverage bitmap on exit\n");
         fprintf(stderr, "  -hotspots [N]         Print top N PCs by execution count (default: 20)\n");
@@ -1905,12 +1905,18 @@ skip_fuse:
     fprintf(stderr,"Executing...\n");
     fprintf(stderr,"═══════════════════════════════════════════════════════════\n\n");
 
-    /* Native TUI debugger owns the run loop in ARM cooperative mode. */
-    if (tui_mode) {
-        if (arch == ARCH_RV32 || threaded_mode) {
-            fprintf(stderr, "[TUI] requires ARM cooperative mode (not rv32/threaded)\n");
-            return EXIT_FAILURE;
-        }
+    /* Native TUI debugger owns the run loop in cooperative mode:
+     * ARM here, RV32 further down (after the RV setup the TUI
+     * registration needs). Threaded/corepool runs stay gated: the
+     * workers execute guest cores under emu_lock quanta
+     * (include/corepool.h: start/stop/wake/lock only, no
+     * pause-for-debugger or step-under-lock handshake, WFI sleepers
+     * on wfi_cond), so TUI sampling/stepping would race them. */
+    if (tui_mode && threaded_mode) {
+        fprintf(stderr, "[TUI] requires cooperative mode (threaded/corepool workers have no pause/step handshake)\n");
+        return EXIT_FAILURE;
+    }
+    if (tui_mode && arch != ARCH_RV32) {
         picoemu_tui_set_dwarf(dwarf_path_arg);
         return picoemu_tui_run() == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
     }
@@ -2059,6 +2065,15 @@ skip_fuse:
         fprintf(stderr, "[RV] SRAM: %uKB, Flash: %uKB, ROM: %uKB\n",
                 RP2350_SRAM_SIZE / 1024, FLASH_SIZE / 1024,
                 rv_bus.rom_size / 1024);
+
+        /* Native TUI debugger owns the run loop (cooperative RV32;
+         * threaded rejected above). Registration captures each
+         * hart's reset PC/SP for the TUI 'r' (reset) key. */
+        if (tui_mode) {
+            picoemu_tui_set_rv(1, &rv_cores[0], &rv_cores[1], &rv_bus);
+            picoemu_tui_set_dwarf(dwarf_path_arg);
+            return picoemu_tui_run() == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+        }
 
         while (!rv_cpu_is_halted(&rv_cores[0])) {
             /* Step hart 0: block budget 1 keeps the per-iteration

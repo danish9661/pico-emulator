@@ -589,10 +589,16 @@ void etm_observe_exception_return(int core, uint32_t return_pc);
  * to EL; see the encoder comment in devtools.c). Emits only when
  * the EL value differs from the last traced one for that core. */
 void etm_observe_context_change(int core, uint32_t el);
+/* M33 Thread(EL0)<->Handler(EL3) EL context element, called from
+ * cpu.c before the exception entry/return observes (IHI0064
+ * Table 5-8 Armv8-M column). Same P=1 C=0 V=0 encoding; tracked
+ * separately from the RV32 privilege state above. */
+void etm_observe_arm_el(int core, uint32_t el);
 /* RV32 (Hazard3) retirement observer, used by rv_cpu.c: branches are
  * classified by the caller (cond_branch=1 for BEQ/BNE/... and
- * C.BEQZ/C.BNEZ), taken discontinuities broadcast a Long Address +
- * Atom E, not-taken conditional branches emit Atom N. Trap entry
+ * C.BEQZ/C.BNEZ), taken discontinuities broadcast an Address
+ * element (Short/Exact/Long encoding, as on the M33 path) + Atom E,
+ * not-taken conditional branches emit Atom N. Trap entry
  * (ECALL/IRQ/fault) is packetised inside rv_trap_enter as an
  * Exception packet and MRET inside rv_trap_return as an Exception
  * Return packet, with the documented TYPE mapping there.
@@ -619,13 +625,28 @@ int etm_should_stall(int core);
 int etm_core_enabled(int core);
 /* Minimal DWT window (0xE0001000, ARM cores only): COMPn/MASKn/
  * FUNCTIONn storage for the four RP2350 comparators -- the state
- * feeding the ETM PE comparator inputs / single-shot resource
- * (see devtools.c). Performance counters and watchpoint/ITM side
- * effects are not modelled. Routed in membus.c only (Hazard3 has
- * no DWT). */
+ * feeding the ETM PE comparator inputs / single-shot resource and
+ * the ACTION=0b10 DWT->ITM Match packets (see devtools.c).
+ * Performance counters and watchpoint debug events are not
+ * modelled. Routed in membus.c only (Hazard3 has no DWT). */
 int dwt_match(uint32_t addr);
 uint32_t dwt_read(uint32_t addr);
 void dwt_write(uint32_t addr, uint32_t val);
+/* Data-address DWT comparator observe, called from the membus
+ * read/write entry hooks: emits an ITM Data Trace Match packet on
+ * an armed ACTION=0b10 data-address match (self-gating, near-zero
+ * cost when ITM/DWT trace is not armed). */
+void dwt_observe_data_access(int core, uint32_t addr, uint32_t size,
+                             int is_write);
+/* Minimal ITM window (0xE0000000, ARM cores only; RP2350 silicon
+ * implements an ITM per M33 core — pico-sdk m33.h M33_ITM_*):
+ * STIM0-31 stimulus packets into the trace FIFO, TER0/TPR/TCR/
+ * ITCTRL storage, ID readbacks. Routed in membus.c (32-bit path
+ * plus size-carrying subword paths). See devtools.c for the exact
+ * subset (no SYNCENA/TSENA packet generation, no DEMCR gating). */
+int itm_match(uint32_t addr);
+uint32_t itm_read(uint32_t addr);
+void itm_write(uint32_t addr, uint32_t val, int size);
 
 /* ACCESSCTRL (RP2350, base 0x40060000) — M33 TrustZone peripheral gate.
  * Register map + reset values follow pico-sdk hardware/regs/accessctrl.h

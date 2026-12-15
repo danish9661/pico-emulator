@@ -143,6 +143,10 @@ int sdd_secelem_test_aes_ecb(const uint8_t *key, int klen, const uint8_t in[16],
                              uint8_t out[16], int decrypt);
 int sdd_secelem_test_aes_cmac(const uint8_t *key, int klen, const uint8_t *msg,
                               int len, uint8_t out[16]);
+int sdd_secelem_test_hmac_sha256(const uint8_t *key, int klen, const uint8_t *msg,
+                                 int len, uint8_t out[32]);
+int sdd_secelem_test_aes_kw_wrap(const uint8_t *key, int klen, const uint8_t *in,
+                                 int len, uint8_t *out);
 
 /* SPI-mirror ring: 0x100|spi = CS assert, 0x200|spi = CS deassert,
  * 0x00-0xFF = MOSI byte. MISO replies come from the inject queue

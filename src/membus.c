@@ -731,6 +731,11 @@ static uint32_t active_ram_base = RAM_BASE;
 static uint32_t active_ram_size = RAM_SIZE;
 
 void mem_set_ram_ptr(uint8_t *ram, uint32_t base, uint32_t size) {
+    /* Bind/unbind call this per instruction in the cooperative loop;
+     * skip the stores when the window is unchanged. */
+    if (active_ram == ram && active_ram_base == base &&
+        active_ram_size == size)
+        return;
     active_ram = ram;
     active_ram_base = base;
     active_ram_size = size;
@@ -1803,6 +1808,7 @@ static int sio_mirror_access_blocked(uint32_t addr) {
 void mem_write32(uint32_t addr, uint32_t val) {
     if (__builtin_expect(gdb.active, 0))
         gdb_check_watchpoint_write(addr, 4);
+    dwt_observe_data_access(get_active_core(), addr, 4, 1);
 
     /* Exclusive monitor: a store clears the other core's reservation */
     arm_excl_observe_store(get_active_core(), addr);
@@ -2287,6 +2293,7 @@ void mem_write32(uint32_t addr, uint32_t val) {
     if (otp_match(addr)) { otp_write(addr & 0xFFF, val); return; }
     if (etm_match(addr)) { etm_write(addr, val); return; }
     if (dwt_match(addr)) { dwt_write(addr, val); return; }
+    if (itm_match(addr)) { itm_write(addr, val, 4); return; }
     if (stubwin_match(addr)) { stubwin_write(addr, val); return; }
     if (ticks_match(addr)) { ticks_write(addr & 0xFFF, val); return; }
 
@@ -2327,9 +2334,13 @@ void mem_write32(uint32_t addr, uint32_t val) {
 void mem_write16(uint32_t addr, uint16_t val) {
     if (__builtin_expect(gdb.active, 0))
         gdb_check_watchpoint_write(addr, 2);
+    dwt_observe_data_access(get_active_core(), addr, 2, 1);
     arm_excl_observe_store(get_active_core(), addr);
     addr = sram_alias_translate(addr);
     if (tz_gate(addr)) return;
+    /* ITM stimulus ports are size-sensitive (packet size = access
+     * size): route halfword writes here, the 32-bit path cannot. */
+    if (itm_match(addr)) { itm_write(addr, val, 2); return; }
 
     /* XIP SRAM window first (see mem_write32). */
     {
@@ -2484,9 +2495,12 @@ void mem_write16(uint32_t addr, uint16_t val) {
 void mem_write8(uint32_t addr, uint8_t val) {
     if (__builtin_expect(gdb.active, 0))
         gdb_check_watchpoint_write(addr, 1);
+    dwt_observe_data_access(get_active_core(), addr, 1, 1);
     arm_excl_observe_store(get_active_core(), addr);
     addr = sram_alias_translate(addr);
     if (tz_gate(addr)) return;
+    /* ITM stimulus: byte writes are the printf-style common case. */
+    if (itm_match(addr)) { itm_write(addr, val, 1); return; }
 
     /* XIP SRAM window first (see mem_write32). */
     {
@@ -2629,6 +2643,7 @@ uint32_t mem_read32(uint32_t addr) {
 
     if (__builtin_expect(gdb.active, 0))
         gdb_check_watchpoint_read(addr, 4);
+    dwt_observe_data_access(get_active_core(), addr, 4, 0);
     /* SRAM alias translation */
     addr = sram_alias_translate(addr);
 
@@ -2934,6 +2949,7 @@ uint32_t mem_read32(uint32_t addr) {
     if (otp_match(addr)) return otp_read(addr & 0xFFF);
     if (etm_match(addr)) return etm_read(addr);
     if (dwt_match(addr)) return dwt_read(addr);
+    if (itm_match(addr)) return itm_read(addr);
     if (stubwin_match(addr)) return stubwin_read(addr);
     if (hstx_match(addr)) {
         uint32_t base = addr & ~0x3000u;
@@ -2966,8 +2982,11 @@ uint32_t mem_read32(uint32_t addr) {
 uint16_t mem_read16(uint32_t addr) {
     if (__builtin_expect(gdb.active, 0))
         gdb_check_watchpoint_read(addr, 2);
+    dwt_observe_data_access(get_active_core(), addr, 2, 0);
     addr = sram_alias_translate(addr);
     if (tz_gate(addr)) return 0;
+    if (itm_match(addr))
+        return (uint16_t)((itm_read(addr & ~3u) >> ((addr & 3u) * 8u)) & 0xFFFFu);
 
     /* XIP SRAM window first (see mem_write32). */
     {
@@ -3082,8 +3101,11 @@ uint16_t mem_read16(uint32_t addr) {
 uint8_t mem_read8(uint32_t addr) {
     if (__builtin_expect(gdb.active, 0))
         gdb_check_watchpoint_read(addr, 1);
+    dwt_observe_data_access(get_active_core(), addr, 1, 0);
     addr = sram_alias_translate(addr);
     if (tz_gate(addr)) return 0;
+    if (itm_match(addr))
+        return (uint8_t)((itm_read(addr & ~3u) >> ((addr & 3u) * 8u)) & 0xFFu);
 
     /* XIP SRAM window first (see mem_write32). */
     {

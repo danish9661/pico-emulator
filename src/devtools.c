@@ -1759,6 +1759,12 @@ void hstx_fifo_write(uint32_t offset, uint32_t val) {
  * (assembled & ~class == 0xB105000D, OpenOCD arm_coresight.h) and is
  * replaced with spec values. */
 static uint32_t stubwin_regs[3][16];
+/* TPIU CSPSR (0x004) / FSCR (0x308) storage: kept out of the generic
+ * cs_store slots because the (off/4)&63 wrap in the TPIU window
+ * aliases 0x004 with FFCR (0x304) and 0x308 with ACPR (0x008).
+ * Storage/readback only — no width repacking or frame counting
+ * (see the formatter assessment in the ETM encoder comment). */
+static uint32_t tpiu_cspsr_st, tpiu_fscr_st;
 
 /* ---- CoreSight SoC window (0x40140000) + trace FIFO (0x50700000) -- */
 #define CS_BASE        0x40140000u
@@ -1805,9 +1811,12 @@ typedef struct {
      * drain can always form a packet from a full queue. */
     uint8_t atom_q[24];
     int atom_qn;
-    int last_el; /* last traced EL for Context packets (RV32 privilege
-                    mapping only; reset value 3 = RV reset privilege
+    int last_el; /* last traced EL for RV32 Context packets (privilege
+                    mapping; reset value 3 = RV reset privilege
                     M-mode, see etm_observe_context_change) */
+    int arm_last_el; /* last traced EL for M33 Context packets
+                    (Thread=0 reset, Handler=3, see
+                    etm_observe_arm_el) */
     /* ETM resource state (etm5 event packets; see the encoder comment
      * and etm_eval_events): reduced-function counter0 current value
      * (reload value in TRCCNTRLDVR0, 0x140; loaded on each 0->1
@@ -1820,9 +1829,10 @@ typedef struct {
  * state the ETM PE comparator inputs can observe -- COMPn/MASKn/
  * FUNCTIONn for the four RP2350 comparators (datasheet §3.7.4.10,
  * "full configuration, containing four comparators") plus
- * DWT_CTRL.CYCCNTENA storage. DWT performance counters, PCSR,
- * watchpoint debug events and ITM trace packets are NOT modelled
- * (see dwt_read/dwt_write and the encoder comment). Hazard3 (RV32)
+ * DWT_CTRL.CYCCNTENA storage. DWT performance counters, PCSR and
+ * watchpoint debug events are NOT modelled; ACTION=0b10 DWT->ITM
+ * Match packets ARE (see dwt_read/dwt_write, the ITM window, and
+ * the encoder comment). Hazard3 (RV32)
  * has no DWT window: rp2350_periph does not route dwt_match(), so
  * on the RV path every FUNCTION register stays 0 (disabled) and no
  * PE comparator input ever matches. */
@@ -1830,6 +1840,10 @@ static uint32_t dwt_comp[2][4];
 static uint32_t dwt_mask[2][4];
 static uint32_t dwt_func[2][4];
 static uint32_t dwt_ctrl_st[2];
+/* ITM register state (0xE0000000 window, model below by dwt_write). */
+static uint32_t itm_ter[2], itm_tpr[2], itm_tcr[2], itm_itctrl[2];
+static int dwt_itm_armed[2];
+static int dwt_itm_any_armed;
 static etm_enc_t etm_enc[2];
 static int etm_on[2];
 static int etm_overflow_pending;
@@ -1865,6 +1879,7 @@ static void cti_recompute(cti_state_t *c) {
 void coresight_init(void) {
     memset(cs_store, 0, sizeof(cs_store));
     memset(cs_locked, 0, sizeof(cs_locked));
+    tpiu_cspsr_st = 0; tpiu_fscr_st = 0;
     memset(&cti_st, 0, sizeof(cti_st));
     for (int i = 0; i < 3; i++) cti_st[i].gate = 0xFu; /* CTIGATE reset */
     cs_store[7][0] = 0x700u; /* FUNCTL HOLDTIME=7 reset (Linux funnel) */
@@ -1883,6 +1898,12 @@ void coresight_init(void) {
     memset(dwt_mask, 0, sizeof(dwt_mask));
     memset(dwt_func, 0, sizeof(dwt_func));
     memset(dwt_ctrl_st, 0, sizeof(dwt_ctrl_st));
+    memset(itm_ter, 0, sizeof(itm_ter));
+    memset(itm_tpr, 0, sizeof(itm_tpr));
+    memset(itm_tcr, 0, sizeof(itm_tcr));
+    memset(itm_itctrl, 0, sizeof(itm_itctrl));
+    memset(dwt_itm_armed, 0, sizeof(dwt_itm_armed));
+    dwt_itm_any_armed = 0;
     etm_on[0] = etm_on[1] = 0;
     etm_trace_active = 0;
     etm_overflow_pending = 0;
@@ -1920,9 +1941,9 @@ uint32_t coresight_trace_fifo_level(void) {
  * INFO bit0 = cycle counting enabled, CYCT = TRCCCCTLR threshold as a
  * continuation field), Long Address IS1 (0x9B; IS1 = Thumb-2, payload
  * addr[7:1], addr[15:8], addr[23:16], addr[31:24]), Atom Formats
- * 1-6 (Table 6-21; F1 0xF6 = N, 0xF7 = E, F2-F6 batching in the
- * BB=0 profile only), Context (0x81 P=1 form, RV privilege changes
- * only), Exception (0x06; TYPE[4:0] in bits[5:1],
+ * 1-6 (Table 6-21; F1 0xF6 = N, 0xF7 = E, F2-F6 batching in both
+ * BB profiles), Context (0x81 P=1 form, RV privilege changes and
+ * M33 Thread/Handler EL changes), Exception (0x06; TYPE[4:0] in bits[5:1],
  * [E1:E0]=01 in bits[6]/[0] meaning an address indicating the
  * preferred exception return address follows, extended byte when
  * TYPE>31), Exception Return (0x07), Cycle Count Format 1 (0x0E,
@@ -1936,9 +1957,19 @@ uint32_t coresight_trace_fifo_level(void) {
  * - Address elements follow TRCCONFIGR.BB (bit3; a RW field because
  *   TRCIDR0.TRCBB=1 in the 0x280006E1 readback -- IHI0064 TRCCONFIGR:
  *   "BB, bit[3] When TRCIDR0.TRCBB == 1: 0 = disabled, 1 = enabled").
- *   BB=1 (the pre-existing tests' programming): taken targets are
- *   broadcast as Long Address packets, byte-identical to the earlier
- *   model. BB=0: a taken DIRECT branch (B/Bcond/BL/BLX-imm/CBZ/CBNZ
+ *   BB=1: taken targets (direct and indirect) are broadcast as
+ *   Address elements, encoded with the same Short/Exact compression
+ *   queue as BB=0 indirect targets below. IHI0064 §2.7.5 makes BB a
+ *   property of element generation ("explicitly traces the target
+ *   addresses ... using Address elements"); §6.4.12/Table 6-20 define
+ *   the packet encoding of an Address element (Exact/Short/Long)
+ *   as the packetizer's choice with no BB restriction, and §1.2.1
+ *   describes the stream as elements compressed into packets, so a
+ *   broadcast Address element encoded Short/Exact is the same
+ *   element a decoder reconstructs identically. (An earlier revision
+ *   of this model emitted only Long forms under BB=1; the decoded
+ *   element sequence is unchanged by the encoding choice.) BB=0: a
+ *   taken DIRECT branch (B/Bcond/BL/BLX-imm/CBZ/CBNZ
  *   on M33; cond/JAL on RV32) emits no address packet (the decoder
  *   derives the target from the binary -- that is what BB=0 means),
  *   and a taken INDIRECT branch (BX/MOV-PC/LDR-PC/POP-PC/... on M33;
@@ -1956,8 +1987,8 @@ uint32_t coresight_trace_fifo_level(void) {
  *   following Long form in this subset). Not-taken outcomes are
  *   Atom N only, as before.
  * - Atom Format 1 per branch by default; Atom F2-F6 batching is
- *   used only in the non-broadcast (BB=0) profile for consecutive
- *   batchable atoms with no intervening packet. Header encodings
+ *   used in both BB profiles for consecutive batchable atoms with
+ *   no intervening packet. Header encodings
  *   are IHI0064 Table 6-21 / §6.4.13 (all single-byte):
  *   F1 0b1111011x; F2 0b110110xx = 0xD8|A (Fig. 6-40, A0=oldest,
  *   1=E/0=N); F3 0b11111xxx = 0xF8|A (Fig. 6-41, A0=oldest) for ANY
@@ -1969,9 +2000,13 @@ uint32_t coresight_trace_fifo_level(void) {
  *   initial-E count - 3 (0..20), i.e. 4..24 atoms total.
  *   The spec defines no configuration bit for atom packet format --
  *   the format choice is the trace unit's (formats F1-F6 are all
- *   legal encodings of the same element sequence) -- so the gate
- *   chosen here remains BB itself: BB=1 streams (addresses between
- *   atoms) stay byte-identical F1, BB=0 streams batch. Packing is
+ *   legal encodings of the same element sequence, Table 6-21 lists
+ *   no BB applicability condition) -- so batching applies in both
+ *   BB profiles. In BB=1 each taken branch's broadcast Address
+ *   element still flushes held atoms ahead of itself (etm_put_byte),
+ *   so batches only span atom runs with no intervening packet
+ *   (not-taken runs, and a taken E followed by not-taken atoms);
+ *   the decoded E/N sequence is identical either way. Packing is
  *   greedy from the oldest held atom with preference F6 > F5 >
  *   F4 > F3 > F2 > F1: atoms are held (max 24, the F6 cap) and an
  *   opportunistic drain runs once 5 are held, except that an
@@ -2079,37 +2114,47 @@ uint32_t coresight_trace_fifo_level(void) {
  *   granularity for this 32-bit-word FIFO model. NOT implemented,
  *   with reasons: (a) the full 16-byte formatter framing of
  *   IHI0029 D4.2 (7 data bytes + 8 mixed ID/data bytes + 1 aux
- *   byte per frame) -- the FIFO here is the RP2350 trace-FIFO
- *   register capture (0x50700000), whose established contract
- *   (etm/etm2 tests) is the unframed packet stream with aligned
- *   marker words; reframing every byte would break that contract
- *   and is a sink-side (TPIU pin) transform, not a FIFO transform.
+ *   byte per frame). Silicon note (verified against the RP2350
+ *   datasheet): §3.5.7.1 describes the trace FIFO as capturing
+ *   "the 32-bit TPIU trace stream" on-device and §3.5.7.3 defines
+ *   TRACE_CAPTURE_FIFO data as "trace data captured from the
+ *   TPIU", pushed on clk_sys sampling TRACECTL/TRACEDATA — i.e.
+ *   on silicon the FIFO words ARE the post-formatter stream when
+ *   FFCR.EnFmt=1, not raw ATB bytes. This emulator nevertheless
+ *   keeps its established unframed contract (raw packets +
+ *   aligned marker words, etm/etm2/etm3 tests) as a documented
+ *   deviation: reframing would change the byte contract every
+ *   in-tree FIFO consumer was written against, and there is no
+ *   guest-discoverable mode bit to gate it on (FFCR.EnFmt is the
+ *   silicon framing enable; using it to switch framing on here
+ *   would break the pinned marker-word tests that set it).
  *   Exact contract change a framed migration would require
- *   (assessed etm5, deliberately NOT done): (1) the 0x50700000
+ *   (assessed etm5/etm6, deliberately NOT done): (1) the 0x50700000
  *   FIFO word stream changes from raw ETM packet bytes to
  *   IHI0029 D4.2 16-byte frames (frame synchronisation pattern
  *   0x7FFFFFFF at every A-Sync, 7 data + 8 ID/data + aux bytes,
- *   TraceID in the ID/data bytes, FSCR period counting) --
- *   every consumer must deformatt first: the etm/etm2/etm3
+ *   TraceID in the ID/data bytes, FSCR period counting) —
+ *   every consumer must deformatt first: the etm/etm2/etm3/etm6
  *   test decoders in tests/test_suite.c, any guest code
  *   draining 0x50700004 expecting packet bytes, and external
- *   live-cell decoders (decode_live.py pattern); (2) CSPSR
- *   repacking only becomes meaningful if the sink is the TPIU
- *   pin port, i.e. a new pin-level capture API -- the FIFO has
- *   no port width; (3) dual-core funnel staging already
- *   packetises per source, so framing would be a pure final
- *   transform in etm_out_byte/etm_funnel_drain plus a
- *   formatter-on/off mode bit guests can discover (no such bit
- *   exists today: FFCR.EnFmt currently only gates the marker
- *   words). Until a framed consumer exists in-tree, the
- *   unframed FIFO + aligned FSYNC/HSYNC/TraceID marker contract
- *   stands (pinned by the etm2/etm3 formatter tests);
- *   (b) CSPSR width repacking -- TPIU_CSPSR.CWIDTH[m] selects a
- *   parallel trace-port width of m+1 wires (1/2/4/... bit symbols
- *   with control), which has no meaning for a 32-bit-word FIFO
- *   capture with no pins to serialise onto; the register remains
+ *   live-cell decoders (decode_live.py pattern); (2) CSPSR width
+ *   repacking: the silicon FIFO samples the TPIU port signals,
+ *   so a framed-accurate model must also repack at the programmed
+ *   CSPSR.CWIDTH (RP2350's TPIU pin port is 4-bit DDR; the FIFO
+ *   captures that stream as 32-bit words) — today CSPSR/FSCR are
+ *   dedicated storage/readback slots (tpiu_cspsr_st/tpiu_fscr_st)
+ *   with no repacking or frame counting; (3) dual-core funnel
+ *   staging already packetises per source, so framing would be a
+ *   pure final transform in etm_out_byte/etm_funnel_drain plus
+ *   FSCR frame counting. Until a framed consumer exists in-tree,
+ *   the unframed FIFO + aligned FSYNC/HSYNC/TraceID marker
+ *   contract stands (pinned by the etm2/etm3 formatter tests);
+ *   (b) CSPSR width repacking — TPIU CSPSR.CWIDTH selects the
+ *   parallel trace-port width (pin symbols with control), which
+ *   has no meaning for this model's unframed 32-bit-word FIFO
+ *   capture (see silicon note above); the register remains
  *   storage/readback in the TPIU window; (c) TPIU FSCR frame-count
- *   periodic FSYNC -- with no 16-byte frames there is nothing to
+ *   periodic FSYNC — with no 16-byte frames there is nothing to
  *   count; periodic FSYNC here rides the TRCSYNCPR periodic
  *   A-Sync above, which is the ETM-side periodic mechanism.
  * - Timestamps: emitted when TRCCONFIGR.TS (bit11) is set,
@@ -2148,20 +2193,30 @@ uint32_t coresight_trace_fifo_level(void) {
  *   RISC-V has no exception-return atom
  *   equivalence and no Thumb IS1; the Long Address IS1 encoding is
  *   reused for RV addresses (2-byte aligned, bit0 always 0).
- * - Context packets (IHI0064 Fig. 6-36/Tables 6-8, 6-20): generated
- *   ONLY for RV32 privilege changes (see
- *   etm_observe_context_change): P=1, C=0, V=0, NS=0, SF=0, EL =
- *   new privilege. The C/V sections (the actual CONTEXTID/VMID
- *   values) are never generated on either path because this
- *   macrocell model reports TRCIDR2.CIDSIZE = VMIDSIZE = 0
- *   (datasheet T.295 value 0x00000004: IASIZE=4 only; IHI0064
- *   §7.3.32: CIDSIZE=0b00000 means "Context identifier tracing is
- *   not supported", §7.3.19: TRCCONFIGR.CID is then RES0), and
- *   neither core here has a CONTEXTIDR register in the model.
- *   The M33 path emits no Context packet at all: its traced
- *   context (NS traced Secure for Armv8-M, SF=0, no EL change, no
- *   CONTEXTIDR) never changes. No Context packet is emitted at
- *   sync time (documented deviation from the §2.5.1
+ * - Context packets (IHI0064 Fig. 6-36/Tables 6-8, 6-20): P=1, C=0,
+ *   V=0, NS=0, SF=0 forms generated (a) for RV32 privilege changes
+ *   (see etm_observe_context_change, EL = new privilege) and (b) on
+ *   the M33 path for Thread<->Handler EL changes at exception
+ *   entry/return (see etm_observe_arm_el: IHI0064 Table 5-8 maps
+ *   Armv8-M Thread to EL0 and Handler to EL3, and §5.2.10 requires
+ *   a Context element when a context-synchronisation event
+ *   (exception entry/return) changes the context). The C/V sections
+ *   (the actual CONTEXTID/VMID values) are never generated on
+ *   either path because this macrocell model reports
+ *   TRCIDR2.CIDSIZE = VMIDSIZE = 0 (datasheet T.295 value
+ *   0x00000004: IASIZE=4 only; IHI0064 §7.3.32: CIDSIZE=0b00000
+ *   means "Context identifier tracing is not supported", §7.3.19:
+ *   TRCCONFIGR.CID is then RES0; ETM-M33 TRM Table 1-2: "Context ID
+ *   tracing No"), and neither core here has a CONTEXTIDR register
+ *   in the model (Armv8-M has no CONTEXTIDR; TRCCONTEXTID is an
+ *   A-profile ETMv4 register absent from the ETM-M33 register map).
+ *   Security-state changes are NOT traced-context changes on
+ *   Armv8-M: IHI0064 Fig. 6-36 (NS field) states the security state
+ *   "is not presented in the instruction trace stream" for Armv8-M
+ *   PEs (always traced 0/Secure) and Table 5-8 fn. c treats both
+ *   states as Secure, so Secure<->Non-secure transitions (incl.
+ *   BXNS/SG) emit no Context packet here. No Context packet is
+ *   emitted at sync time (documented deviation from the §2.5.1
  *   recommendation; EL is unknown until the first change).
  * - Event packets (IHI0064 §6.4.9 Fig. 6-27/Table 6-8: single byte
  *   0x70|EVENT, EVENT bits[3:0] one bit per event, value 0 is the
@@ -2263,9 +2318,12 @@ uint32_t coresight_trace_fifo_level(void) {
  *   it is deliberately not done ("anything advertised must
  *   generate" also forbids advertising DASIZE>0 without it).
  *   Silicon data tracing on RP2350 goes through DWT->ITM
- *   packets (datasheet §3.7.4.10 DWT_FUNCTION EMITRANGE/data
+ *   packets (datasheet §3.7.4.10 DWT_FUNCTION MATCH/ACTION data
  *   actions) at the ITM window 0xE0000000, not this ETM FIFO;
- *   ITM stimulus/trace output is likewise unmodelled here.
+ *   the minimal ITM window + ACTION=0b10 DWT->ITM Match packets
+ *   are modelled (see the ITM window comment at dwt_write);
+ *   ACTION=0b11 PC-Value/Data-Address/Data-Value packets remain
+ *   unmodelled (no PC/value sampling hook — see there).
  *   Design sketch if a generic-ETMv4 data mode is ever wanted
  *   as an explicit deviation: TRCIDR2 DASIZE=4 + TRCDATA=1,
  *   CONFIGR.DA storage, TRCVDCTLR EVENT/SPREL/PCREL storage,
@@ -2781,25 +2839,35 @@ static void etm_emit_addr_compressed(int core, uint32_t addr) {
     etm_emit_long_addr(core, a);
 }
 
-/* Taken-branch target address element: Long broadcast in BB=1,
- * compressed in BB=0. */
+/* Taken-branch target address element. BB (TRCCONFIGR.BB) controls
+ * whether an Address element is generated for a taken DIRECT branch
+ * at all (broadcast in BB=1, decoder-derived in BB=0 — callers gate
+ * on that); the packet ENCODING of a generated element is the
+ * packetizer's choice in both profiles (IHI0064 §6.4.12/Table 6-20
+ * define Short/Exact/Long encodings of the same Address element with
+ * no BB restriction), so BB=1 broadcast targets use the same
+ * compression queue as BB=0 indirect targets. Sync-resume and
+ * exception entry/return addresses stay Long (see above). */
 static void etm_emit_branch_addr(int core, uint32_t addr) {
-    if (etm_bb(core))
-        etm_emit_long_addr(core, addr);
-    else
-        etm_emit_addr_compressed(core, addr);
+    etm_emit_addr_compressed(core, addr);
 }
 
-/* Atom element. batchable=1: held in the BB=0 packing queue and
- * emitted as Atom F2-F6 (see encoder comment; opportunistic drain
- * once 5 atoms are held, so F5/F6 packing decisions can be made,
- * with an all-E run held for a possible F6 final atom up to the
- * 24-atom cap). Any intervening packet drains the queue first
- * (etm_put_byte), so the decoded E/N sequence is unchanged.
- * Non-batchable atoms (and every atom in the BB=1 broadcast
- * profile) flush the queue and emit Atom Format 1 immediately. */
+/* Atom element. batchable=1: held in the packing queue and emitted
+ * as Atom F2-F6 (see encoder comment; opportunistic drain once 5
+ * atoms are held, so F5/F6 packing decisions can be made, with an
+ * all-E run held for a possible F6 final atom up to the 24-atom
+ * cap). Any intervening packet drains the queue first
+ * (etm_put_byte), so the decoded E/N sequence is unchanged. Atom
+ * formats F1-F6 (IHI0064 Table 6-21) are encodings of the same Atom
+ * element sequence with no TRCCONFIGR.BB applicability restriction,
+ * so batching applies in the BB=1 profile too: a taken branch's
+ * E atom (emitted after its broadcast Address element) may batch
+ * with following not-taken atoms; the next Address/CC/exception
+ * packet flushes the queue ahead of itself, preserving order.
+ * Non-batchable atoms (indirect branches, whose Address element
+ * precedes the atom) flush the queue and emit Atom Format 1. */
 static void etm_emit_atom_ex(int core, int is_e, int batchable) {
-    if (batchable && !etm_bb(core)) {
+    if (batchable) {
         etm_enc_t *e = &etm_enc[core];
         if (e->atom_qn >= 24)
             etm_flush_pending_atom(core); /* bounded queue: drain now */
@@ -2926,8 +2994,9 @@ static int etm_classify(uint16_t up, uint16_t lo, int is32) {
 }
 
 /* Direct (target derivable from the encoding alone) vs indirect
- * taken discontinuity, for the BB=0 profile. Conservative: anything
- * not recognised here is treated as indirect (address emitted). */
+ * taken discontinuity. BB=0 uses this to skip the Address element
+ * for direct branches; BB=1 broadcasts all of them. Conservative:
+ * anything not recognised here is treated as indirect. */
 static int etm_is_direct_branch(uint16_t up, uint16_t lo, int is32) {
     if (!is32) {
         if ((up & 0xF000u) == 0xD000u && ((up >> 8) & 0xFu) < 14u)
@@ -2953,11 +3022,16 @@ static int etm_is_direct_branch(uint16_t up, uint16_t lo, int is32) {
  * MASKn[4:0] is the v7-M low-bits mask: match iff
  * (pc & ~mask) == (COMPn & ~mask), mask = grains of 2^n-1 low bits.
  * A match also sets FUNCTIONn.MATCHED (bit24, cleared on read). */
+static void itm_emit_dwt_match_pkt(int core, int n); /* ITM window below */
+
 static int dwt_match_inst(int core, uint32_t pc, int n) {
     uint32_t f = dwt_func[core][n];
     if (f & (1u << 8)) return 0;                /* DATAVMATCH */
     if (n == 0 && (f & (1u << 7))) return 0;    /* CYCMATCH */
-    int sel = ((f & 0xFu) == 4u) || ((f & 0xFu) == 8u) ||
+    /* v7-M FUNCTION 4 (PC watchpoint) / 8 (ETM trigger), the
+     * pre-existing FUNCTION[31:28]==5 acceptance, and the Armv8-M
+     * MATCH=0b0010 (Instruction Address, D1.2.63) encoding. */
+    int sel = ((f & 0xFu) == 4u) || ((f & 0xFu) == 8u) || ((f & 0xFu) == 2u) ||
               (((f >> 28) & 0xFu) == 5u);
     if (!sel) return 0;
     uint32_t mg = dwt_mask[core][n] & 0x1Fu;
@@ -3029,6 +3103,17 @@ static int etm_pair_output(int core, int pair, const int pe[4],
 static void etm_eval_events(int core, uint32_t pc, uint32_t cycles) {
     int pe[4];
     for (int n = 0; n < 4; n++) pe[n] = dwt_match_inst(core, pc, n);
+    /* DWT->ITM forwarding (TXENA): an Armv8-M instruction-address
+     * comparator (MATCH=0b0010) with ACTION=0b10 emits a Data Trace
+     * Match packet to the ITM stream on match. Subset limits are in
+     * the ITM window comment (rides this ETM observe hook). */
+    if (dwt_itm_any_armed && dwt_itm_armed[core]) {
+        for (int n = 0; n < 4; n++) {
+            uint32_t f = dwt_func[core][n];
+            if (pe[n] && (f & 0xFu) == 2u && ((f >> 4) & 3u) == 2u)
+                itm_emit_dwt_match_pkt(core, n);
+        }
+    }
     /* Reduced-function counter0: decrement by this instruction's
      * cycles, pulse at zero, self-reload from TRCCNTRLDVR0. */
     int cnt0_zero = 0;
@@ -3114,7 +3199,7 @@ void etm_observe_retire(int core, uint32_t pc, uint32_t next_pc,
     int bb = etm_bb(core);
     if (etm_classify(instr, instr2, is32)) {
         if (taken_discont) {
-            if (bb) etm_emit_long_addr(core, next_pc); /* broadcast */
+            if (bb) etm_emit_branch_addr(core, next_pc); /* broadcast */
             /* BB=0 direct taken: no address packet (decoder-side) */
             etm_emit_atom_ex(core, 1, 1);
         } else if (next_pc == seq) {
@@ -3130,7 +3215,7 @@ void etm_observe_retire(int core, uint32_t pc, uint32_t next_pc,
         int direct = etm_is_direct_branch(instr, instr2, is32);
         if (bb || !direct)
             etm_emit_branch_addr(core, next_pc);
-        etm_emit_atom_ex(core, 1, direct && !bb);
+        etm_emit_atom_ex(core, 1, direct);
     } else {
         etm_periodic_maybe(core);
         etm_funnel_drain();
@@ -3149,7 +3234,8 @@ void etm_observe_retire(int core, uint32_t pc, uint32_t next_pc,
  * emitted), 1 = conditional branch, 2 = direct unconditional
  * (JAL/C.J/C.JAL), 3 = indirect (JALR/C.JR/C.JALR/return). In BB=0,
  * kinds 1/2 taken emit no address (direct, decoder-derived) and
- * kinds 0/3 emit a compressed address. */
+ * kinds 0/3 emit a compressed address; in BB=1 all taken kinds
+ * broadcast a (compressed-encoded) Address element. */
 void etm_observe_rv_retire_ex(int core, uint32_t pc, uint32_t next_pc,
                               uint32_t cycles, int size, int kind) {
     if (core < 0 || core > 1 || !etm_on[core]) return;
@@ -3167,7 +3253,7 @@ void etm_observe_rv_retire_ex(int core, uint32_t pc, uint32_t next_pc,
     int bb = etm_bb(core);
     if (kind == 1) { /* conditional */
         if (taken_discont) {
-            if (bb) etm_emit_long_addr(core, next_pc);
+            if (bb) etm_emit_branch_addr(core, next_pc);
             etm_emit_atom_ex(core, 1, 1);
         } else if (next_pc == seq) {
             etm_emit_atom_ex(core, 0, 1);
@@ -3180,7 +3266,7 @@ void etm_observe_rv_retire_ex(int core, uint32_t pc, uint32_t next_pc,
         int direct = (kind == 2);
         if (bb || !direct)
             etm_emit_branch_addr(core, next_pc);
-        etm_emit_atom_ex(core, 1, direct && !bb);
+        etm_emit_atom_ex(core, 1, direct);
     } else {
         etm_periodic_maybe(core);
         etm_funnel_drain();
@@ -3246,17 +3332,16 @@ void etm_observe_exception_return(int core, uint32_t return_pc) {
  * as 32-bit (0), matching the Armv8-M note in IHI0064 Fig. 6-36
  * ("For Armv8-M PEs ... NS ... always traced as 0").
  *
- * Bounded source: RISC-V privilege changes only. rv_trap_enter /
+ * Bounded source (RV32): privilege changes only. rv_trap_enter /
  * rv_trap_return call this with the new privilege (U=0, M=3;
  * Hazard3 has no S-mode in this model), mapped onto EL. A packet
  * is emitted only when the traced EL actually changes (last_el
  * reset to the RV reset privilege 3 in coresight_init), placed
  * immediately BEFORE the corresponding Exception / Exception
  * Return packet so a decoder applies the new EL to that element
- * and everything after it. The ARM (M33) path never calls this:
- * its traced context is constant in this model (no EL/SF/NS
- * distinction, no CONTEXTIDR, CID/VMID RES0 in the ETM-M register
- * definition), so no context change can occur there.
+ * and everything after it. The ARM (M33) path uses the separate
+ * etm_observe_arm_el below (Thread/Handler EL), never this RV32
+ * tracking state.
  * Deliberate subset deviation: no Context packet is emitted at
  * A-Sync/Trace-Info time (IHI0064 §2.5.1 recommends one after a
  * synchronisation); EL is therefore unknown to a decoder until
@@ -3266,6 +3351,29 @@ void etm_observe_context_change(int core, uint32_t el) {
     el &= 3u;
     if ((uint32_t)etm_enc[core].last_el == el) return;
     etm_enc[core].last_el = (int)el;
+    etm_maybe_resync(core);
+    etm_put_byte(core, 0x81u); /* Context, P=1 */
+    etm_put_byte(core, (uint8_t)el); /* C=0 V=0 NS=0 SF=0 SBZ=0 EL */
+    etm_funnel_drain();
+}
+
+/* M33 EL context element (Thread EL0 <-> Handler EL3; IHI0064
+ * Table 5-8 Armv8-M column, §5.2.10): called from cpu.c immediately
+ * before the exception entry observe (el=3) and exception return
+ * observe (el=0 when returning to Thread, 3 when returning to a
+ * still-active handler). Same P=1, C=0, V=0, NS=0, SF=0 encoding as
+ * the RV32 path (NS always 0 for Armv8-M per Fig. 6-36; no
+ * CONTEXTIDR/VMID on this macrocell). arm_last_el resets to 0
+ * (Thread, the M33 reset state) in coresight_init, so entry into
+ * the first handler emits EL3 and the matching return to Thread
+ * emits EL0; nested entry/return within Handler mode is a no-change
+ * and emits nothing. Does not bump etm_exc_seq (placed before the
+ * Exception packet, whose seq bookkeeping is unchanged). */
+void etm_observe_arm_el(int core, uint32_t el) {
+    if (core < 0 || core > 1 || !etm_on[core]) return;
+    el &= 3u;
+    if ((uint32_t)etm_enc[core].arm_last_el == el) return;
+    etm_enc[core].arm_last_el = (int)el;
     etm_maybe_resync(core);
     etm_put_byte(core, 0x81u); /* Context, P=1 */
     etm_put_byte(core, (uint8_t)el); /* C=0 V=0 NS=0 SF=0 SBZ=0 EL */
@@ -3398,6 +3506,8 @@ static uint32_t cs_window_read(uint32_t addr) {
         return off < 0x100 ? cs_store[sub][off / 4] : 0; /* PRICLT etc */
     case 8: /* TPIU */
         if (off == 0x000) return 0x8000000Bu; /* SSPSR sizes 32,4,2,1; bit map UNVERIFIED */
+        if (off == 0x004) return tpiu_cspsr_st; /* CSPSR storage (see declaration) */
+        if (off == 0x308) return tpiu_fscr_st; /* FSCR storage (see declaration) */
         if (off == 0x300) /* FFSR: FT_STOPPED bit1 when formatter off */
             return (cs_store[sub][0x304/4] & 1u) ? 0 : 2u;
         if (cs_id_read(1, off, &v)) return v;
@@ -3441,6 +3551,8 @@ static void cs_window_write(uint32_t addr, uint32_t val) {
         return;
     case 8:
         if (off == 0x000) return; /* SSPSR RO */
+        if (off == 0x004) { tpiu_cspsr_st = val; return; } /* CSPSR */
+        if (off == 0x308) { tpiu_fscr_st = val; return; } /* FSCR */
         if (off == 0x304) cs_store[sub][0x304/4] = val & 0x1073u; /* FFCR */
         else if (off < 0x500 && off < 0x100) cs_store[sub][off / 4] = val;
         else if (off >= 0x100 && off < 0x500) cs_store[sub][(off >> 2) & 63] = val;
@@ -3482,11 +3594,11 @@ static void cs_window_write(uint32_t addr, uint32_t val) {
  * ROM-intercept and WFI-wake tracing, and RV32-core tracing via
  * the rv_cpu.c retirement wrapper. Also implemented: periodic
  * A-Sync via TRCSYNCPR.PERIOD, Short/Exact-Match compression and
- * Atom F2 batching in the TRCCONFIGR.BB=0 profile, and dual-core
+ * Atom F2-F6 batching in both TRCCONFIGR.BB profiles, and dual-core
  * funnel staging/arbitration with TraceID-on-switch (see the
  * encoder comment for the exact subset and gates). Also
- * implemented: Atom Formats F3-F6, Context packets on RV32
- * privilege change, and Event packets from the reduced-function
+ * implemented: Context packets on RV32 privilege change and on
+ * M33 Thread/Handler EL change, and Event packets from the reduced-function
  * counter0 / DWT PE-comparator / single-shot resources the
  * RP2350 ETM-M33 actually implements (etm5; resource audit in
  * the encoder comment). NOT implemented: OS-programme-flow /
@@ -3496,7 +3608,9 @@ static void cs_window_write(uint32_t addr, uint32_t val) {
  * assessment), full 16-byte formatter framing / CSPSR
  * repacking (contract assessment in the encoder comment),
  * compression of exception/sync addresses (see the encoder
- * comment). ITM stimulus at 0xE0000000 is likewise unmodelled. */
+ * comment). The ITM window at 0xE0000000 (stimulus packets) and
+ * ACTION=0b10 DWT->ITM Match packets are modelled minimally (see
+ * the ITM window comment at dwt_write). */
 int etm_match(uint32_t addr) {
     return (addr >= 0xE0041000u && addr < 0xE0042000u) ||
            (addr >= 0xE0042000u && addr < 0xE0043000u);
@@ -3513,7 +3627,11 @@ static int etm_id_read(uint32_t off, uint32_t *out) {
     case 0x1E8: *out = 0x00000004u; return 1; /* TRCIDR2 T.295 */
     case 0x1EC: *out = 0x0F090004u; return 1; /* TRCIDR3 T.296 */
     case 0x1F0: *out = 0x00114000u; return 1; /* TRCIDR4 T.297 */
-    case 0x1F4: *out = 0x90CC0004u; return 1; /* TRCIDR5 T.298 */
+    case 0x1F4: *out = 0x90C70004u; return 1; /* TRCIDR5 (datasheet
+        * TRCIDR5 table: REDFUNCNTR=1, NUMCNTR=1, NUMSEQSTATE=0,
+        * LPOVERRIDE=ATBTRIG=1, TRACEIDSIZE=0x07, NUMEXTINSEL=0,
+        * NUMEXTIN=4; an earlier model value 0x90CC0004 had
+        * TRACEIDSIZE=12 — corrected against the datasheet/SVD) */
     case 0x1F8: case 0x1FC: *out = 0; return 1; /* TRCIDR6/7 reserved */
     case 0xFA0: case 0xFA4: case 0xFB0: case 0xFB4:
     case 0xFB8: case 0xFBC: case 0xFC8: case 0xFCC:
@@ -3695,11 +3813,13 @@ void etm_write(uint32_t addr, uint32_t val) {
  * (0x20+n*0x10, +0/+4/+8) of the four RP2350 comparators, plus
  * FUNCTIONn.MATCHED set-on-match / clear-on-read. Everything else
  * in the window (CYCCNT/CPICNT/EXCCNT/SLEEPCNT/LSUCNT/FOLDCNT/PCSR,
- * PID/CID block, LAR) reads 0 and ignores writes -- PERFORMANCE
- * counters and watchpoint/ITM side effects are not modelled; the
- * only observable behaviour is the ETM PE-comparator match path
- * (dwt_match_inst). NUMCOMP in DWT_CTRL[7:4] reads 4 (datasheet
- * §3.7.4.10). Reset via coresight_init(). */
+ * PID/CID block, LAR) reads 0 and ignores writes -- performance
+ * counters and watchpoint debug events are not modelled; the
+ * observable behaviours are the ETM PE-comparator match path
+ * (dwt_match_inst) and the DWT->ITM Data Trace Match packets for
+ * ACTION=0b10 comparators (ITM window below). NUMCOMP in
+ * DWT_CTRL[7:4] reads 4 (datasheet §3.7.4.10). Reset via
+ * coresight_init(). */
 int dwt_match(uint32_t addr) {
     return (addr & ~0xFFFu) == 0xE0001000u;
 }
@@ -3721,6 +3841,9 @@ uint32_t dwt_read(uint32_t addr) {
     }
     return 0;
 }
+static void itm_dwt_recompute_armed(void); /* defined with the ITM window below */
+static int ac_privileged(void);            /* defined with ACCESSCTRL below */
+
 void dwt_write(uint32_t addr, uint32_t val) {
     cs_ensure_init();
     int core = etm_core();
@@ -3732,6 +3855,193 @@ void dwt_write(uint32_t addr, uint32_t val) {
         if (sub == 0x0) dwt_comp[core][n] = val;
         else if (sub == 0x4) dwt_mask[core][n] = val & 0x1Fu;
         else if (sub == 0x8) dwt_func[core][n] = val & ~(1u << 24);
+        else return;
+        itm_dwt_recompute_armed();
+    }
+}
+
+/* ---- ITM window (0xE0000000, ARM cores only) -------------------- *
+ * RP2350 silicon DOES implement an ITM per M33 core: pico-sdk's
+ * SVD-generated m33.h lists M33_ITM_STIM0..31/TER0/TPR/TCR/ITCTRL
+ * and the ITM ID block at PPB 0xE0000000 (datasheet §3.5.7.1 lists
+ * "Cortex-M33 ITM: for software-generated messages" in the trace
+ * subsystem), so this window is modelled rather than pinned N/A.
+ * Register offsets/reset values are the pico-sdk m33.h values
+ * (M33_ITM_*): TER0 0xE00, TPR 0xE40, TCR 0xE80, ITCTRL 0xF00,
+ * DEVARCH 0x47701A01, DEVTYPE 0x43, PIDR/CIDR as in itm_read.
+ *
+ * Modelled subset:
+ * - ITM_STIMn writes (word-aligned byte/half/word accesses, Armv8-M
+ *   ARM RPTXV) emit Instrumentation packets (ARMv8-M ARM F1.2.10:
+ *   header = port[7:3] | SH=0 | SS, SS 01=1B/10=2B/11=4B, payload
+ *   little-endian) into the shared trace-FIFO word packer, but only
+ *   when TCR.ITMENA=1 and TER0[port]=1 (RCGVD/RVRGP: writes to a
+ *   disabled port are ignored) and, for unprivileged writers,
+ *   TPR.PRIVMASK allows the port group (RCSFV; ac_privileged()).
+ *   STIM reads return {DISABLED,FIFOREADY} (D1.2.159): 2 when the
+ *   port/ITM is disabled, 0 when enabled but the FIFO is held
+ *   flushed/full, else 1. Writes while the FIFO is flushed/full
+ *   are dropped by the packer (no Overflow packet is generated for
+ *   the ITM stream — documented subset).
+ * - TCR.ITMENA 1->0 flushes the partial FIFO word (the ITM-side
+ *   analogue of the ETM disable flush; ETM disable also flushes a
+ *   shared partial word). TCR.TSENA/SYNCENA local-timestamp and
+ *   synchronization packet generation are NOT modelled (register
+ *   storage only, mask 0x007F0F3F = SDK M33_ITM_TCR_BITS less the
+ *   RO BUSY bit23).
+ * - DWT->ITM hardware-source packets (TXENA=1 forwarding, Armv8-M
+ *   F1.2.3 Data Trace Match packet: byte0 0b01|CMPN|SH=1|SS=01,
+ *   byte1 MATCH=1) for Armv8-M MATCH/ACTION combinations that need
+ *   no PC/value sampling at the observe point:
+ *     * instruction-address comparators (MATCH=0b0010, ACTION=0b10)
+ *       matched in etm_eval_events via the existing PE-comparator
+ *       path — hence only while that core's ETM observe hook is
+ *       running (documented subset: silicon ITM trace is ETM-
+ *       independent, this model's DWT->ITM inst-addr path rides
+ *       the ETM retirement observation);
+ *     * data-address comparators (MATCH=0b01xx except the 0b0111
+ *       limit form, ACTION=0b10) matched in
+ *       dwt_observe_data_access() from the membus entry hooks
+ *       (same sampling class as the GDB watchpoint hooks there:
+ *       instruction fetch through mem_read16 can also match a
+ *       read comparator — documented limitation). Range = COMPn
+ *       for DATAVSIZE bytes (D1.2.63 DATAVSIZE 00=1B/01=2B/10=4B),
+ *       MASKn low-bits grain applied to COMPn as in
+ *       dwt_match_inst; access-type filters 0101=writes-only,
+ *       0110=reads-only.
+ *   ACTION=0b11 forms (PC Value / Data Address / Data Value
+ *   packets) and MATCH=0b11xx data-address-with-value are NOT
+ *   emitted: they need the accessing instruction's PC and the
+ *   transferred value at a point the membus entry hooks do not
+ *   reliably have (same blocker as ETM data trace) — documented,
+ *   and no ID readback is changed to pretend otherwise.
+ * - ITM bytes bypass the dual-core ETM funnel staging/arbitration
+ *   (etm_out_byte direct path): with both ETMs staging, ITM packets
+ *   may overtake staged ETM packets. Single-source streams (the
+ *   common case) are byte-identical either way.
+ * - DEMCR.TRCENA / non-invasive-debug gating of ITM generation
+ *   (Armv8-M RLBSR) is not modelled. Secure ITM window only
+ *   (0xE0000000; the 0xE0020000 Non-secure PPB alias is not routed,
+ *   matching the existing DWT/ETM windows). Reset via
+ *   coresight_init(). (State declared with the DWT state above.) */
+
+static void itm_dwt_recompute_armed(void) {
+    int any = 0;
+    for (int core = 0; core < 2; core++) {
+        int armed = (itm_tcr[core] & 1u) && (itm_tcr[core] & (1u << 3));
+        if (armed) {
+            int en = 0;
+            for (int n = 0; n < 4; n++) {
+                uint32_t f = dwt_func[core][n];
+                uint32_t match = f & 0xFu, action = (f >> 4) & 3u;
+                if (match == 2u && action == 2u) en = 1; /* inst-addr -> Match pkt */
+                if ((match & 0xCu) == 4u && match != 7u && action == 2u) en = 1;
+            }
+            armed = en;
+        }
+        dwt_itm_armed[core] = armed;
+        any |= armed;
+    }
+    dwt_itm_any_armed = any;
+}
+
+static int itm_port_enabled(int core, int port) {
+    return (itm_tcr[core] & 1u) && ((itm_ter[core] >> port) & 1u);
+}
+
+static void itm_emit_dwt_match_pkt(int core, int n) {
+    /* Data Trace Match packet (F1.2.3): 0b01 CMPN 0 SH=1 SS=01, MATCH=1 */
+    etm_out_byte(core, (uint8_t)(0x40u | ((uint32_t)n << 4) | 0x04u | 0x01u));
+    etm_out_byte(core, 0x01u);
+    dwt_func[core][n] |= (1u << 24); /* MATCHED */
+}
+
+/* Data-address DWT comparator observe (membus entry hooks): emits a
+ * Data Trace Match packet on an ACTION=0b10 data-address match when
+ * the ITM/DWT trace path is armed. Self-gates on the cached armed
+ * flag so the membus hot path pays one branch when unarmed. */
+void dwt_observe_data_access(int core, uint32_t addr, uint32_t size,
+                             int is_write) {
+    if (!dwt_itm_any_armed || core < 0 || core > 1 || !dwt_itm_armed[core])
+        return;
+    for (int n = 0; n < 4; n++) {
+        uint32_t f = dwt_func[core][n];
+        uint32_t match = f & 0xFu;
+        if ((match & 0xCu) != 4u || match == 7u) continue; /* data-addr only */
+        if (match == 5u && !is_write) continue;           /* writes only */
+        if (match == 6u && is_write) continue;            /* reads only */
+        if (((f >> 4) & 3u) != 2u) continue;              /* ACTION=Match pkt */
+        uint32_t dsz_code = (f >> 10) & 3u;
+        if (dsz_code == 3u) continue;                     /* reserved */
+        uint32_t dsz = 1u << dsz_code;
+        uint32_t mg = dwt_mask[core][n] & 0x1Fu;
+        uint32_t mask = mg ? ((1u << mg) - 1u) : 0u;
+        uint32_t lo = dwt_comp[core][n] & ~mask;
+        uint32_t hi = lo + dsz;
+        if (addr < hi && lo < addr + size)
+            itm_emit_dwt_match_pkt(core, n);
+    }
+}
+
+int itm_match(uint32_t addr) {
+    return (addr & ~0xFFFu) == 0xE0000000u;
+}
+
+uint32_t itm_read(uint32_t addr) {
+    cs_ensure_init();
+    int core = etm_core();
+    uint32_t off = addr & 0xFFFu;
+    if (off < 0x80u) { /* ITM_STIMn status {DISABLED(bit1), FIFOREADY(bit0)} */
+        if (!itm_port_enabled(core, (int)(off >> 2))) return 2u;
+        return (cs_trace_ctrl & 1u) ? 0u : 1u;
+    }
+    switch (off) {
+    case 0xE00: return itm_ter[core];
+    case 0xE40: return itm_tpr[core] & 0xFu;
+    case 0xE80: return itm_tcr[core] & 0x007F0F3Fu; /* BUSY(23) reads 0 */
+    case 0xEF0: return 0; /* INT_ATREADY: AFVALID reads 0 in this model */
+    case 0xF00: return itm_itctrl[core] & 1u;
+    case 0xFBC: return 0x47701A01u; /* DEVARCH (SDK M33_ITM_DEVARCH reset) */
+    case 0xFCC: return 0x00000043u; /* DEVTYPE */
+    case 0xFD0: return 0x04u; case 0xFD4: case 0xFD8: case 0xFDC: return 0;
+    case 0xFE0: return 0x21u; case 0xFE4: return 0xBDu;
+    case 0xFE8: return 0x0Bu; case 0xFEC: return 0;
+    case 0xFF0: return 0x0Du; case 0xFF4: return 0x90u;
+    case 0xFF8: return 0x05u; case 0xFFC: return 0xB1u;
+    default: return 0;
+    }
+}
+
+/* size = access size in bytes (1/2/4 from the membus subword paths;
+ * anything else is treated as a word access). */
+void itm_write(uint32_t addr, uint32_t val, int size) {
+    cs_ensure_init();
+    int core = etm_core();
+    uint32_t off = addr & 0xFFFu;
+    if (off < 0x80u) { /* ITM_STIMn: emit an Instrumentation packet */
+        int port = (int)((off >> 2) & 31u);
+        if (!itm_port_enabled(core, port)) return;
+        if (!ac_privileged() && !(itm_tpr[core] & (1u << (port >> 3)))) return;
+        int ss = (size == 1) ? 1 : (size == 2) ? 2 : 3;
+        int nbytes = (ss == 1) ? 1 : (ss == 2) ? 2 : 4;
+        etm_out_byte(core, (uint8_t)(((uint32_t)port << 3) | (uint32_t)ss));
+        for (int i = 0; i < nbytes; i++)
+            etm_out_byte(core, (uint8_t)(val >> (8 * i)));
+        return;
+    }
+    switch (off) {
+    case 0xE00: itm_ter[core] = val; itm_dwt_recompute_armed(); break;
+    case 0xE40: itm_tpr[core] = val & 0xFu; break;
+    case 0xE80: {
+        uint32_t old = itm_tcr[core];
+        itm_tcr[core] = val & 0x007F0F3Fu;
+        itm_dwt_recompute_armed();
+        if ((old & 1u) && !(itm_tcr[core] & 1u))
+            etm_out_flush(); /* ITMENA off: flush partial FIFO word */
+        break;
+    }
+    case 0xF00: itm_itctrl[core] = val & 1u; break;
+    default: break; /* INT_ATREADY/INT_ATVALID + ID block: RO/ignored */
     }
 }
 

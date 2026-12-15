@@ -837,6 +837,10 @@ static void aes_cmac(const uint8_t *key, int klen, const uint8_t *msg, int len,
     memcpy(out16, X, 16);
 }
 
+static void se_hmac_sha256(const uint8_t *key, int klen,
+                           const uint8_t *msg, int mlen, uint8_t out[32]);
+static int se_aes_kw_wrap(const uint8_t *kek, int klen, const uint8_t *in,
+                          int len, uint8_t *out);
 /* Test hooks (host-side crypto for suite session clients). */
 int sdd_secelem_test_aes_ecb(const uint8_t *key, int klen, const uint8_t in[16],
                              uint8_t out[16], int decrypt) {
@@ -852,6 +856,17 @@ int sdd_secelem_test_aes_cmac(const uint8_t *key, int klen, const uint8_t *msg,
         return 0;
     aes_cmac(key, klen, msg, len, out);
     return 1;
+}
+int sdd_secelem_test_hmac_sha256(const uint8_t *key, int klen, const uint8_t *msg,
+                                 int len, uint8_t out[32]) {
+    if (!key || !out || len < 0) return 0;
+    se_hmac_sha256(key, klen, msg, len, out);
+    return 1;
+}
+int sdd_secelem_test_aes_kw_wrap(const uint8_t *key, int klen, const uint8_t *in,
+                                 int len, uint8_t *out) {
+    if (!key || !in || !out || len < 0) return 0;
+    return se_aes_kw_wrap(key, klen, in, len, out);
 }
 
 /* ================================================================== */
@@ -1043,6 +1058,11 @@ static void atecc_process(atecc_state_t *s) {
     case 0x12: { /* WRITE zone (same encoding as READ). Bit6 of
                   * Param1 = encrypted write (TempKey XOR + SHA256
                   * auth MAC appended, 32B blocks, data zone locked).
+                  * MAC construction verified against Microchip
+                  * cryptoauthlib atcah_write_auth_mac (lib/host/
+                  * atca_host.c): SHA256(TempKey || opcode 0x12 ||
+                  * Param1 || Param2 LE || SN[8] || SN[0:1] || 25 zero
+                  * bytes || plaintext), ciphertext = plaintext^TempKey.
                   * Clear-write policy: locked zones reject; config
                   * factory bytes [0,16) reject the whole write;
                   * SlotLocked bytes are read-only; data writes
@@ -1536,6 +1556,121 @@ static void sha512_oneshot(const uint8_t *data, size_t len, int is384, uint8_t *
             out[i * 8 + j] = (uint8_t)(state[i] >> (56 - 8 * j));
 }
 
+/* ---- SHA-224 (FIPS 180-4: SHA-256 core, SHA-224 IV, 28-byte output)
+ * and SHA3 (FIPS 202 Keccak-f[1600] sponge) for STSAFE hash streaming.
+ * Algorithm availability/OIDs per STSELib stsafea_hash.h
+ * (STSAFEA_HASH_ALGO_ID_SHA_224 = 60 86 48 01 65 03 04 02 04,
+ *  SHA3-256 = ...02 08, SHA3-384 = ...02 09, SHA3-512 = ...02 0A). ---- */
+static const uint32_t sha256_k[64] = {
+    0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+    0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+    0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+    0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+    0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+    0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+    0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+    0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u};
+#define ROTR32(x, n) (((x) >> (n)) | ((x) << (32 - (n))))
+static void sha256fam_block(uint32_t state[8], const uint8_t *p) {
+    uint32_t w[64];
+    for (int i = 0; i < 16; i++)
+        w[i] = ((uint32_t)p[4*i] << 24) | ((uint32_t)p[4*i+1] << 16) |
+               ((uint32_t)p[4*i+2] << 8) | p[4*i+3];
+    for (int i = 16; i < 64; i++) {
+        uint32_t s0 = ROTR32(w[i-15],7) ^ ROTR32(w[i-15],18) ^ (w[i-15] >> 3);
+        uint32_t s1 = ROTR32(w[i-2],17) ^ ROTR32(w[i-2],19) ^ (w[i-2] >> 10);
+        w[i] = w[i-16] + s0 + w[i-7] + s1;
+    }
+    uint32_t a=state[0],b=state[1],c=state[2],d=state[3],e=state[4],f=state[5],g=state[6],h=state[7];
+    for (int i = 0; i < 64; i++) {
+        uint32_t S1 = ROTR32(e,6) ^ ROTR32(e,11) ^ ROTR32(e,25);
+        uint32_t ch = (e & f) ^ (~e & g);
+        uint32_t t1 = h + S1 + ch + sha256_k[i] + w[i];
+        uint32_t S0 = ROTR32(a,2) ^ ROTR32(a,13) ^ ROTR32(a,22);
+        uint32_t mj = (a & b) ^ (a & c) ^ (b & c);
+        uint32_t t2 = S0 + mj;
+        h=g; g=f; f=e; e=d+t1; d=c; c=b; b=a; a=t1+t2;
+    }
+    state[0]+=a; state[1]+=b; state[2]+=c; state[3]+=d;
+    state[4]+=e; state[5]+=f; state[6]+=g; state[7]+=h;
+}
+/* One-shot SHA-256 family with caller IV (is224 selects the FIPS 180-4
+ * SHA-224 IV c1059ed8..befa4fa4 and 28-byte truncation). */
+static void sha256fam_oneshot(const uint8_t *data, size_t len, int is224, uint8_t *out) {
+    static const uint32_t iv256[8] = {0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,
+                                      0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u};
+    static const uint32_t iv224[8] = {0xc1059ed8u,0x367cd507u,0x3070dd17u,0xf70e5939u,
+                                      0xffc00b31u,0x68581511u,0x64f98fa7u,0xbefa4fa4u};
+    uint32_t state[8];
+    memcpy(state, is224 ? iv224 : iv256, sizeof(state));
+    size_t total = len;
+    while (len >= 64) { sha256fam_block(state, data); data += 64; len -= 64; }
+    uint8_t tail[128];
+    memcpy(tail, data, len);
+    size_t t = len;
+    tail[t++] = 0x80;
+    while (t % 64 != 56) tail[t++] = 0;
+    uint64_t bits = (uint64_t)total * 8u;
+    for (int i = 7; i >= 0; i--) tail[t++] = (uint8_t)(bits >> (8 * i));
+    for (size_t off = 0; off < t; off += 64) sha256fam_block(state, tail + off);
+    int words = is224 ? 7 : 8;
+    for (int i = 0; i < words; i++)
+        for (int j = 0; j < 4; j++)
+            out[i * 4 + j] = (uint8_t)(state[i] >> (24 - 8 * j));
+}
+/* Keccak-f[1600] (FIPS 202): 24 rounds over 25x64-bit lanes, lane
+ * index = x + 5*y, little-endian byte order within lanes. */
+static const uint64_t keccak_rc[24] = {
+    0x0000000000000001ULL,0x0000000000008082ULL,0x800000000000808aULL,0x8000000080008000ULL,
+    0x000000000000808bULL,0x0000000080000001ULL,0x8000000080008081ULL,0x8000000000008009ULL,
+    0x000000000000008aULL,0x0000000000000088ULL,0x0000000080008009ULL,0x000000008000000aULL,
+    0x000000008000808bULL,0x800000000000008bULL,0x8000000000008089ULL,0x8000000000008003ULL,
+    0x8000000000008002ULL,0x8000000000000080ULL,0x000000000000800aULL,0x800000008000000aULL,
+    0x8000000080008081ULL,0x8000000000008080ULL,0x0000000080000001ULL,0x8000000080008008ULL};
+static const int keccak_rho[25] = {
+    0,1,62,28,27, 36,44,6,55,20, 3,10,43,25,39, 41,45,15,21,8, 18,2,61,56,14};
+#define ROTL64(x, n) (((x) << (n)) | ((x) >> (64 - (n))))
+static void keccak_f1600(uint64_t a[25]) {
+    for (int round = 0; round < 24; round++) {
+        uint64_t c[5], d[5];
+        for (int x = 0; x < 5; x++) c[x] = a[x] ^ a[x+5] ^ a[x+10] ^ a[x+15] ^ a[x+20];
+        for (int x = 0; x < 5; x++) d[x] = c[(x+4)%5] ^ ROTL64(c[(x+1)%5], 1);
+        for (int x = 0; x < 5; x++)
+            for (int y = 0; y < 5; y++) a[x + 5*y] ^= d[x];
+        uint64_t b[25];
+        for (int x = 0; x < 5; x++)
+            for (int y = 0; y < 5; y++)
+                b[y + 5*((2*x + 3*y) % 5)] = ROTL64(a[x + 5*y], keccak_rho[x + 5*y]);
+        for (int x = 0; x < 5; x++)
+            for (int y = 0; y < 5; y++)
+                a[x + 5*y] = b[x + 5*y] ^ ((~b[(x+1)%5 + 5*y]) & b[(x+2)%5 + 5*y]);
+        a[0] ^= keccak_rc[round];
+    }
+}
+/* SHA3 sponge: rate = 200 - 2*outlen bytes (136/104/72 for 256/384/512),
+ * delimited suffix 01 (0x06) + pad10*1 (FIPS 202). */
+static void sha3_oneshot(const uint8_t *data, size_t len, int outlen, uint8_t *out) {
+    int rate = 200 - 2 * outlen;
+    uint64_t a[25];
+    memset(a, 0, sizeof(a));
+    while (len >= (size_t)rate) {
+        for (int i = 0; i < rate; i++)
+            a[i / 8] ^= (uint64_t)data[i] << (8 * (i % 8));
+        keccak_f1600(a);
+        data += rate; len -= (size_t)rate;
+    }
+    uint8_t blk[200];
+    memset(blk, 0, sizeof(blk));
+    if (len) memcpy(blk, data, len);
+    blk[len] ^= 0x06;
+    blk[rate - 1] ^= 0x80;
+    for (int i = 0; i < rate; i++)
+        a[i / 8] ^= (uint64_t)blk[i] << (8 * (i % 8));
+    keccak_f1600(a);
+    for (int i = 0; i < outlen; i++)
+        out[i] = (uint8_t)(a[i / 8] >> (8 * (i % 8)));
+}
+
 /* ---- HMAC-SHA256 / AES-CCM / AES-GCM helpers (STSAFE sym ops) ---- */
 static void se_hmac_sha256(const uint8_t *key, int klen,
                            const uint8_t *msg, int mlen, uint8_t out[32]) {
@@ -1731,6 +1866,73 @@ static int se_gcm_crypt(const uint8_t *key, int klen, const uint8_t *iv, int ivl
     return 1;
 }
 
+static void se_hkdf_expand(const uint8_t *prk, int prk_len,
+                           const uint8_t *info, int info_len,
+                           uint8_t *out, int out_len);
+/* HKDF-SHA256 (RFC 5869 extract+expand), matching STSELib
+ * stse_platform_hmac_sha256_compute (core/stse_platform.c). */
+static void se_hkdf_sha256(const uint8_t *salt, int saltlen,
+                           const uint8_t *ikm, int ikmlen,
+                           const uint8_t *info, int infolen,
+                           uint8_t *out, int outlen) {
+    uint8_t prk[32], zerosalt[32];
+    if (saltlen <= 0) { memset(zerosalt, 0, 32); salt = zerosalt; saltlen = 32; }
+    se_hmac_sha256(salt, saltlen, ikm, ikmlen, prk);
+    se_hkdf_expand(prk, 32, info, infolen, out, outlen);
+}
+
+/* RFC 3394 AES Key Wrap with padding-free semantics (payload multiple
+ * of 8): A6A6.. integrity register, 6 rounds. Host-side wrap used by
+ * STSELib stse_KEK_wrap via stse_platform_nist_kw_encrypt
+ * (api/stse_symmetric_keys_management.c); unwrap is its inverse. */
+static int se_aes_kw_wrap(const uint8_t *kek, int klen, const uint8_t *in,
+                          int len, uint8_t *out) {
+    if (len < 8 || (len % 8)) return 0;
+    aes_ctx_t c;
+    if (aes_key_setup(&c, kek, klen) < 0) return 0;
+    int n = len / 8;
+    uint8_t A[8];
+    memset(A, 0xA6, 8);
+    memcpy(out + 8, in, (size_t)len);
+    for (int j = 0; j <= 5; j++)
+        for (int i = 1; i <= n; i++) {
+            uint8_t blk[16], enc[16];
+            uint64_t t = (uint64_t)n * j + i;
+            memcpy(blk, A, 8);
+            memcpy(blk + 8, out + 8 * i, 8);
+            aes_ecb_encrypt(&c, blk, enc);
+            memcpy(A, enc, 8);
+            for (int b = 0; b < 8; b++) A[b] ^= (uint8_t)(t >> (56 - 8 * b));
+            memcpy(out + 8 * i, enc + 8, 8);
+        }
+    memcpy(out, A, 8);
+    return 1;
+}
+static int se_aes_kw_unwrap(const uint8_t *kek, int klen, const uint8_t *in,
+                            int len, uint8_t *out) {
+    if (len < 16 || (len % 8)) return 0;
+    aes_ctx_t c;
+    if (aes_key_setup(&c, kek, klen) < 0) return 0;
+    int n = (len - 8) / 8;
+    uint8_t A[8];
+    memcpy(A, in, 8);
+    memcpy(out, in + 8, (size_t)(len - 8));
+    for (int j = 5; j >= 0; j--)
+        for (int i = n; i >= 1; i--) {
+            uint8_t blk[16], dec[16];
+            uint64_t t = (uint64_t)n * j + i;
+            memcpy(blk, A, 8);
+            for (int b = 0; b < 8; b++) blk[b] ^= (uint8_t)(t >> (56 - 8 * b));
+            memcpy(blk + 8, out + 8 * (i - 1), 8);
+            aes_ecb_decrypt(&c, blk, dec);
+            memcpy(A, dec, 8);
+            memcpy(out + 8 * (i - 1), dec + 8, 8);
+        }
+    for (int i = 0; i < 8; i++)
+        if (A[i] != 0xA6) return 0;
+    return 1;
+}
+
 /* ================================================================== */
 /* STSAFE-A120 (I2C) — STSELib wire framing + host session           */
 /* ================================================================== */
@@ -1800,15 +2002,21 @@ typedef struct {
     stsafe_sym_t sym[8];        /* symmetric key slots */
     uint8_t sym_ctrl[8][3];     /* provisioning ctrl fields per sym slot */
     struct { uint8_t pub[64]; int valid; } pub_slots[8];
-    uint8_t volatile_kek[32];
+    uint8_t volatile_kek[32];   /* base KEK (STSELib session context) */
     int kek_active;
+    uint8_t kek_counter;        /* working KEK counter (host mirror) */
+    uint8_t est_shared[32];     /* ESTABLISH_SYMMETRIC_KEYS shared x */
+    int est_valid;
     uint8_t est_alg;            /* last establish algorithm id */
+    uint8_t lifecycle_state;    /* subject tag 0x08 (default BORN=1) */
+    uint8_t i2c_params[2];      /* subject tag 0x0A bitfield bytes */
     uint8_t challenge[32];
     int challenge_valid;
     /* HASH streaming buffer (START/PROCESS/FINISH) */
     uint8_t hash_buf[2048];
     int hash_len;
-    int hash_algo;              /* 0=SHA1 1=SHA256 2=SHA384 3=SHA512 */
+    int hash_algo;              /* 0=SHA1 1=SHA256 2=SHA384 3=SHA512
+                                 * 4=SHA224 5=SHA3-256 6=SHA3-384 7=SHA3-512 */
     /* CCM/GCM streaming session (buffered model) */
     struct {
         int active;
@@ -1819,6 +2027,7 @@ typedef struct {
         int nonce_len;
         uint8_t aad[512];
         int aad_len;
+        uint32_t total_aad;     /* START-declared total AAD length */
         uint8_t plain[1024];
         int plain_len;
         uint8_t cipher[1024];
@@ -2026,6 +2235,23 @@ static int stsafe_blob_put(stsafe_state_t *s, uint8_t tag,
     s->blob_len[i] = (uint8_t)len;
     return 0;
 }
+/* Subject tags with a defined enum entry but no structured semantics
+ * in STSELib headers (services/stsafea/stsafea_put_query.h
+ * STSAFEA_SUBJECT_TAG_*): these use the generic blob store. Tags with
+ * defined builders (lifecycle 0x08, I2C params 0x0A, password 0x09,
+ * host-key slots, key tables, command AC 0x24/0x2A, provisioning ctrl)
+ * are handled structurally in PUT_ATTRIBUTE/QUERY below. */
+static int stsafe_tag_generic(uint8_t tag) {
+    switch (tag) {
+    case 0x01: case 0x02: case 0x04: case 0x07: case 0x0C: case 0x11:
+    case 0x13: case 0x35: case 0x36: case 0x37: case 0x3C: case 0x3F:
+    case 0x40: case 0x41: case 0x42: case 0x43: case 0x44: case 0x45:
+    case 0x46: case 0x4A:
+        return 1;
+    default:
+        return 0;
+    }
+}
 static const uint8_t *stsafe_blob_get(stsafe_state_t *s, uint8_t tag, int *len) {
     for (int i = 0; i < s->blob_count; i++) {
         if (s->blob_tag[i] == tag) {
@@ -2035,6 +2261,31 @@ static const uint8_t *stsafe_blob_get(stsafe_state_t *s, uint8_t tag, int *len) 
     }
     *len = 0;
     return NULL;
+}
+
+/* Fixed HKDF salt for STSAFE session derivations, per STSELib
+ * STSAFEA_KEK_HKDF_SALT (services/stsafea/stsafea_host_key_slot.h). */
+static const uint8_t stsafe_kek_salt[32] = {
+    0xE4,0x5D,0x4C,0xFD,0x20,0x15,0xDE,0x9E,0x0A,0xA9,0xA9,0xF6,0xA4,0x9F,0x45,0x10,
+    0x0F,0x99,0xD9,0x63,0x3F,0xB1,0xB2,0xDD,0xDB,0xEE,0xE6,0x75,0xD5,0x4D,0xE2,0x5B};
+/* Working KEK per STSELib stse_derive_working_KEK
+ * (api/stse_symmetric_keys_management.c): counter increments first
+ * (starting at 1); info = [0x10 base][0x11 working][counter]. */
+static void stsafe_derive_working_kek(stsafe_state_t *s, uint8_t out[32]) {
+    uint8_t info[3];
+    s->kek_counter++;
+    info[0] = 0x10; info[1] = 0x11; info[2] = s->kek_counter;
+    se_hkdf_sha256(stsafe_kek_salt, 32, s->volatile_kek, 32, info, 3, out, 32);
+}
+/* Ensure the ephemeral ECDHE slot (index 5) exists; returns its pub. */
+static void stsafe_ensure_ephemeral(stsafe_state_t *s) {
+    if (!s->slots[5].valid) {
+        se256_t priv;
+        se256_rand_scalar(&s->rng, &priv);
+        se256_to_be(&priv, s->slots[5].priv);
+        se256_make_pubkey(&priv, s->slots[5].pub);
+        s->slots[5].valid = 1;
+    }
 }
 
 /* Parse + store plaintext symmetric-key provisioning payload:
@@ -2118,7 +2369,7 @@ static uint8_t stsafe_stream_step(stsafe_state_t *s, uint8_t cmd,
         memcpy(s->stream.nonce, pl + o, nlen); o += (int)nlen;
         s->stream.tag_len = sy->tag_len ? sy->tag_len : 16;
         total_aad = rd_be16(pl + o); o += 2;
-        (void)total_aad;
+        s->stream.total_aad = total_aad;
         total_msg = ((uint32_t)pl[o] << 24) | ((uint32_t)pl[o + 1] << 16) |
                     ((uint32_t)pl[o + 2] << 8) | pl[o + 3]; o += 4;
         s->stream.total_msg = total_msg;
@@ -2248,18 +2499,27 @@ static uint8_t stsafe_stream_step(stsafe_state_t *s, uint8_t cmd,
         }
         if (!is_finish) {
             *resp_len = chunk_len;
-            if (sy->counter_present) {
-                resp[(*resp_len)++] = 1;
-                uint32_t cv = sy->counter - 1;
+            /* Counter presence+value are returned only on CCM
+             * START_ENCRYPT (STSELib stsafea_aes_ccm_encrypt_start
+             * response frame); GCM START and all PROCESS/START_DECRYPT
+             * responses carry the chunk alone (stsafea_aes_gcm_*_start/
+             * process, stsafea_aes_ccm_decrypt_start builders). */
+            if (is_start && encrypt && !s->stream.is_gcm) {
+                resp[(*resp_len)++] = sy->counter_present ? 1 : 0;
+                uint32_t cv = sy->counter_present ? sy->counter - 1 : 0;
                 resp[(*resp_len)++] = (uint8_t)(cv >> 24);
                 resp[(*resp_len)++] = (uint8_t)(cv >> 16);
                 resp[(*resp_len)++] = (uint8_t)(cv >> 8);
                 resp[(*resp_len)++] = (uint8_t)cv;
-            } else {
-                resp[(*resp_len)++] = 0;
             }
             return STS_OK;
         }
+        /* START declared stream totals (used by the device to validate
+         * complete stream boundaries, stsafea_aes_ccm_encrypt_start). */
+        if ((uint32_t)s->stream.aad_len != s->stream.total_aad ||
+            (uint32_t)(encrypt ? s->stream.plain_len : s->stream.cipher_len)
+                != s->stream.total_msg)
+            return STS_INCONSISTENT;
         /* finish: tag handling */
         {
             uint8_t tag[16];
@@ -2382,6 +2642,10 @@ static uint8_t stsafe_execute_ext(stsafe_state_t *s, uint8_t cmd,
             static const uint8_t oid_sha256[9] = {0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x01};
             static const uint8_t oid_sha384[9] = {0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x02};
             static const uint8_t oid_sha512[9] = {0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x03};
+            static const uint8_t oid_sha224[9] = {0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x04};
+            static const uint8_t oid_sha3_256[9] = {0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x08};
+            static const uint8_t oid_sha3_384[9] = {0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x09};
+            static const uint8_t oid_sha3_512[9] = {0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x0A};
             if (plen < 11) return STS_INCONSISTENT;
             uint32_t alen = rd_be16(pl);
             int algo;
@@ -2389,7 +2653,11 @@ static uint8_t stsafe_execute_ext(stsafe_state_t *s, uint8_t cmd,
             else if (alen == 9 && memcmp(pl + 2, oid_sha256, 9) == 0) algo = 1;
             else if (alen == 9 && memcmp(pl + 2, oid_sha384, 9) == 0) algo = 2;
             else if (alen == 9 && memcmp(pl + 2, oid_sha512, 9) == 0) algo = 3;
-            else return STS_INCONSISTENT;   /* SHA224/SHA3 etc: unsupported */
+            else if (alen == 9 && memcmp(pl + 2, oid_sha224, 9) == 0) algo = 4;
+            else if (alen == 9 && memcmp(pl + 2, oid_sha3_256, 9) == 0) algo = 5;
+            else if (alen == 9 && memcmp(pl + 2, oid_sha3_384, 9) == 0) algo = 6;
+            else if (alen == 9 && memcmp(pl + 2, oid_sha3_512, 9) == 0) algo = 7;
+            else return STS_INCONSISTENT;
             if (2 + (int)alen > plen) return STS_INCONSISTENT;
             s->hash_algo = algo;
             s->hash_len = 0;
@@ -2412,8 +2680,20 @@ static uint8_t stsafe_execute_ext(stsafe_state_t *s, uint8_t cmd,
             } else if (s->hash_algo == 2) {
                 sha512_oneshot(s->hash_buf, (size_t)s->hash_len, 1, digest);
                 dlen = 48;
-            } else {
+            } else if (s->hash_algo == 3) {
                 sha512_oneshot(s->hash_buf, (size_t)s->hash_len, 0, digest);
+                dlen = 64;
+            } else if (s->hash_algo == 4) {   /* SHA-224 (FIPS 180-4) */
+                sha256fam_oneshot(s->hash_buf, (size_t)s->hash_len, 1, digest);
+                dlen = 28;
+            } else if (s->hash_algo == 5) {   /* SHA3-256 (FIPS 202) */
+                sha3_oneshot(s->hash_buf, (size_t)s->hash_len, 32, digest);
+                dlen = 32;
+            } else if (s->hash_algo == 6) {   /* SHA3-384 */
+                sha3_oneshot(s->hash_buf, (size_t)s->hash_len, 48, digest);
+                dlen = 48;
+            } else {                          /* SHA3-512 */
+                sha3_oneshot(s->hash_buf, (size_t)s->hash_len, 64, digest);
                 dlen = 64;
             }
             resp[0] = (uint8_t)(dlen >> 8);
@@ -2431,54 +2711,131 @@ static uint8_t stsafe_execute_ext(stsafe_state_t *s, uint8_t cmd,
         if (o >= plen) return STS_INCONSISTENT;
         uint8_t alg_id = pl[o++];
         if (o < plen) {
-            /* authenticated variant: [kdf/filler][sigslot][R][S] */
+            /* authenticated variant (model tail): [kdf/filler][sigslot]
+             * [R][S] verified over SHA256(point bytes). The real STSELib
+             * authenticated framing carries a hash-algo id and signs a
+             * TBS of both formatted public keys (api layer); that TBS
+             * verification is not implemented here. */
             uint8_t vst;
             if (cmd == 3) o += 1;   /* kdf_algorithm_id byte (volatile kek) */
             vst = stsafe_verify_sig_tail(s, pl, plen, o, pl, o);
             if (vst != STS_OK) return vst;
         }
         {
+            /* Real derivations per STSELib host-side API
+             * (api/stse_symmetric_keys_management.c):
+             *  - volatile KEK base key (stse_start_volatile_KEK_session):
+             *    HKDF-SHA256(salt=STSAFEA_KEK_HKDF_SALT, IKM=shared_x,
+             *    info=device_ephemeral_pub || host_pub, L=32), where the
+             *    device ephemeral is slot 0xFF as set by GENERATE_ECDHE.
+             *  - establish symmetric keys (stse_establish_symmetric_key):
+             *    HKDF-SHA256(same salt, IKM=shared_x, info={0x12,0x13});
+             *    OKM (confirmation key || slot keys) is derived at
+             *    CONFIRM time once the key-info list is known. */
             se256_t priv;
-            uint8_t shared[32], derived[64];
-            if (!s->slots[5].valid) {
-                se256_rand_scalar(&s->rng, &priv);
-                se256_to_be(&priv, s->slots[5].priv);
-                se256_make_pubkey(&priv, s->slots[5].pub);
-                s->slots[5].valid = 1;
-            }
+            uint8_t shared[32];
+            stsafe_ensure_ephemeral(s);
             se256_from_be(&priv, s->slots[5].priv);
             if (!se256_ecdh(&priv, pub, shared)) return STS_INVALID_PUB;
             if (cmd == 3) {
-                uint8_t buf[33];
-                memcpy(buf, shared, 32);
-                buf[32] = alg_id;
-                secureboot_sha256(buf, 33, s->volatile_kek);
+                uint8_t info[128];
+                memcpy(info, s->slots[5].pub, 64);
+                memcpy(info + 64, pub, 64);
+                se_hkdf_sha256(stsafe_kek_salt, 32, shared, 32,
+                               info, 128, s->volatile_kek, 32);
                 s->kek_active = 1;
+                s->kek_counter = 0;
             } else {
-                uint8_t buf[33];
-                uint8_t der[32];
-                memcpy(buf, shared, 32);
-                buf[32] = alg_id;
-                secureboot_sha256(buf, 33, der);
-                memcpy(s->sym[0].key, der, 16);
-                s->sym[0].klen = 16;
-                s->sym[0].mode = 1;         /* CMAC */
-                s->sym[0].tag_len = 16;
-                s->sym[0].valid = 1;
+                memcpy(s->est_shared, shared, 32);
+                s->est_valid = 1;
                 s->est_alg = alg_id;
             }
         }
         return STS_OK;
     }
-    case 0x05: { /* CONFIRM_SYMMETRIC_KEYS: [mac 16B] */
-        uint8_t full[16];
-        if (plen < 16 || !s->sym[0].valid) return STS_KEY_NOT_FOUND;
-        aes_cmac(s->sym[0].key, s->sym[0].klen, &s->est_alg, 1, full);
-        return memcmp(full, pl, 16) == 0 ? STS_OK : STS_INVALID_CMAC;
+    case 0x05: { /* CONFIRM_SYMMETRIC_KEYS: [mac 8B][key-info records]
+                  * Per STSELib stsafea_confirm_symmetric_key
+                  * (services/stsafea/stsafea_symmetric_key_slots.c) and
+                  * stse_establish_symmetric_key (api): OKM =
+                  * HKDF(salt, shared_x, info={0x12,0x13},
+                  * L = 32 + sum(key lens)); mac = AES-CMAC-256(OKM[0:32],
+                  * concatenated record bytes) truncated to 8. On match
+                  * the OKM key segments are installed into the slots
+                  * named by the records.
+                  * Record: [info_len BE16][lock][slot][type][mode]
+                  * [usage0][usage1][mode union], info_len counting the
+                  * bytes after the length field (lib element length =
+                  * info_length + 2). */
+        if (!s->est_valid || plen < 8 + 2) return STS_KEY_NOT_FOUND;
+        {
+            uint8_t okm[32 + 8 * 32];
+            int okm_len = 32, o = 8, bad = 0;
+            /* first pass: validate records, size OKM */
+            while (o < plen && !bad) {
+                uint32_t il = rd_be16(pl + o);
+                uint32_t tl = il + 2;
+                if (il < 6 || o + (int)tl > plen) { bad = 1; break; }
+                if (pl[o + 3] > 7 || pl[o + 4] > 2 || pl[o + 5] > 5) { bad = 1; break; }
+                okm_len += pl[o + 4] == 1 ? 32 : 16;
+                o += (int)tl;
+            }
+            if (bad || o != plen || okm_len > (int)sizeof(okm))
+                return STS_INVALID_CMAC;
+            {
+                static const uint8_t kt_info[2] = {0x12, 0x13};
+                uint8_t full[16];
+                se_hkdf_sha256(stsafe_kek_salt, 32, s->est_shared, 32,
+                               kt_info, 2, okm, okm_len);
+                aes_cmac(okm, 32, pl + 8, plen - 8, full);
+                if (memcmp(full, pl, 8) != 0) return STS_INVALID_CMAC;
+            }
+            /* install keys from OKM segments in record order */
+            {
+                int koff = 32;
+                o = 8;
+                while (o < plen) {
+                    uint32_t tl = rd_be16(pl + o) + 2;
+                    const uint8_t *inf = pl + o + 2; /* lock.. */
+                    uint8_t slot = inf[1], type = inf[2], mode = inf[3];
+                    int klen = type == 1 ? 32 : 16;
+                    int tag_len = 16, ctr_present = 0;
+                    uint32_t ctr = 0;
+                    stsafe_sym_t *sy = &s->sym[slot];
+                    if (mode == 0) {          /* CCM union */
+                        if (tl >= 10) {
+                            tag_len = inf[6] ? inf[6] : 16;
+                            ctr_present = (inf[7] >> 7) & 1;
+                            if (ctr_present && tl >= 14)
+                                ctr = ((uint32_t)inf[8] << 24) | ((uint32_t)inf[9] << 16) |
+                                      ((uint32_t)inf[10] << 8) | inf[11];
+                        }
+                    } else if (mode == 1 || mode == 3) {
+                        if (tl >= 9) tag_len = inf[6];
+                    }
+                    memset(sy, 0, sizeof(*sy));
+                    memcpy(sy->key, okm + koff, (size_t)klen);
+                    koff += klen;
+                    sy->klen = klen;
+                    sy->mode = mode;
+                    sy->tag_len = tag_len;
+                    sy->counter_present = ctr_present;
+                    sy->counter = ctr;
+                    sy->lock_ind = inf[0];
+                    sy->usage[0] = inf[4];
+                    sy->usage[1] = inf[5];
+                    sy->valid = 1;
+                    o += (int)tl;
+                }
+            }
+            memset(s->est_shared, 0, 32);
+            s->est_valid = 0;
+            return STS_OK;
+        }
     }
     case 0x06: { /* STOP_VOLATILE_KEK_SESSION */
         memset(s->volatile_kek, 0, 32);
         s->kek_active = 0;
+        s->kek_counter = 0;
         return STS_OK;
     }
     case 0x07: { /* WRITE_HOST_KEY_V2_PLAINTEXT:
@@ -2497,50 +2854,50 @@ static uint8_t stsafe_execute_ext(stsafe_state_t *s, uint8_t cmd,
         s->cmac_counter = 0;
         return STS_OK;
     }
-    case 0x08: { /* WRITE_HOST_KEY_V2_WRAPPED: [pad3][key_type][envelope] */
-        uint8_t plain[80];
-        int wl;
-        if (!s->kek_active || plen < 4) return STS_SESSION_ERR;
+    case 0x08: { /* WRITE_HOST_KEY_V2_WRAPPED: [envelope] only.
+                  * Per STSELib: host-key envelope plaintext is
+                  * [0,0,0][key_type][mac||cipher keys][0x80][0 pad]
+                  * (40B for AES-128, 72B for AES-256), wrapped with the
+                  * session working KEK via RFC 3394 (stse_KEK_wrap ->
+                  * stse_platform_nist_kw_encrypt), giving 48B/80B
+                  * envelopes (services/stsafea/stsafea_host_key_slot.c
+                  * stsafea_host_key_provisioning_wrapped sends the
+                  * envelope alone, no prefix). */
+        uint8_t plain[512];
+        uint8_t wkek[32];
+        if (!s->kek_active) return STS_SESSION_ERR;
+        stsafe_derive_working_kek(s, wkek);
+        if (!se_aes_kw_unwrap(wkek, 32, pl, plen, plain))
+            return STS_INCONSISTENT;
         {
-            aes_ctx_t ac;
-            uint8_t ctr0[16] = {0};
-            uint8_t full[16];
-            int clen = plen - 4 - 8;
-            if (clen < 0 || aes_key_setup(&ac, s->volatile_kek, 16) < 0) return STS_INCONSISTENT;
-            aes_cmac(s->volatile_kek, 16, pl + 4, clen, full);
-            if (memcmp(full, pl + 4 + clen, 8) != 0) return STS_INCONSISTENT;
-            se_aes_ctr_crypt(&ac, ctr0, pl + 4, clen, plain);
-            wl = clen;
+            int wl = plen - 8;
+            int kl;
+            if (wl < 4 || plain[0] || plain[1] || plain[2]) return STS_INCONSISTENT;
+            if (plain[3] == 0) kl = 32;
+            else if (plain[3] == 1) kl = 64;
+            else return STS_INCONSISTENT;
+            if (wl != 4 + kl + 4 || plain[4 + kl] != 0x80)
+                return STS_INCONSISTENT;
+            s->host_key_len = kl / 2;
+            memcpy(s->host_mac_key, plain + 4, (size_t)(kl / 2));
+            memcpy(s->host_cipher_key, plain + 4 + kl / 2, (size_t)(kl / 2));
         }
-        if (wl < 0) return STS_INCONSISTENT;
-        if (pl[3] == 0 && wl >= 32) {
-            s->host_key_len = 16;
-            memcpy(s->host_mac_key, plain, 16);
-            memcpy(s->host_cipher_key, plain + 16, 16);
-        } else if (pl[3] == 1 && wl >= 64) {
-            s->host_key_len = 32;
-            memcpy(s->host_mac_key, plain, 32);
-            memcpy(s->host_cipher_key, plain + 32, 32);
-        } else return STS_INCONSISTENT;
         s->host_present = 1;
         s->cmac_counter = 0;
         return STS_OK;
     }
-    case 0x09: { /* WRITE_SYMMETRIC_KEY_WRAPPED: [envelope=infokey] */
+    case 0x09: { /* WRITE_SYMMETRIC_KEY_WRAPPED: [envelope] only.
+                  * Plaintext is [key_info][key][0x80][0 pad to 8B]
+                  * wrapped with the working KEK via RFC 3394
+                  * (STSELib stse_write_symmetric_key_wrapped). */
         uint8_t plain[512];
+        uint8_t wkek[32];
         int wl;
         if (!s->kek_active) return STS_SESSION_ERR;
-        {
-            aes_ctx_t ac;
-            uint8_t ctr0[16] = {0};
-            uint8_t full[16];
-            int clen = plen - 8;
-            if (clen < 0 || aes_key_setup(&ac, s->volatile_kek, 16) < 0) return STS_INCONSISTENT;
-            aes_cmac(s->volatile_kek, 16, pl, clen, full);
-            if (memcmp(full, pl + clen, 8) != 0) return STS_INCONSISTENT;
-            se_aes_ctr_crypt(&ac, ctr0, pl, clen, plain);
-            wl = clen;
-        }
+        stsafe_derive_working_kek(s, wkek);
+        if (!se_aes_kw_unwrap(wkek, 32, pl, plen, plain))
+            return STS_INCONSISTENT;
+        wl = stsafe_unpad(plain, plen - 8);
         if (wl < 0) return STS_INCONSISTENT;
         return stsafe_provision_sym(s, plain, wl);
     }
@@ -2772,28 +3129,41 @@ static uint8_t stsafe_execute_ext(stsafe_state_t *s, uint8_t cmd,
         *resp_len = 32;
         return STS_OK;
     }
-    case 0x18: { /* ESTABLISH_HOST_KEY_V2: [curve][repr][X][Y][alg_id] */
+    case 0x18: { /* ESTABLISH_HOST_KEY_V2:
+                  * [curve][repr][X][Y][alg_id=0x03][host_key_type]
+                  * (+ authenticated tail, not verified in this model).
+                  * Derivation per STSELib stse_establish_host_key
+                  * (api/stse_symmetric_keys_management.c): OKM =
+                  * HKDF-SHA256(STSAFEA_KEK_HKDF_SALT, shared_x,
+                  * info=host_pub || device_ephemeral_pub,
+                  * L = maclen+cipherlen); mac key first, cipher second.
+                  * A missing key-type byte (legacy callers) means
+                  * AES-128. */
         uint8_t pub[64];
         int o = 0;
         if (stsafe_parse_point(pl, plen, &o, pub) < 0 || o >= plen)
             return STS_INCONSISTENT;
+        o += 1;                       /* alg_id (0x03 in STSELib builder) */
         {
+            int kt = 0;
             se256_t priv;
-            uint8_t shared[32], buf[33];
-            if (!s->slots[5].valid) {
-                se256_rand_scalar(&s->rng, &priv);
-                se256_to_be(&priv, s->slots[5].priv);
-                se256_make_pubkey(&priv, s->slots[5].pub);
-                s->slots[5].valid = 1;
+            uint8_t shared[32], info[128], okm[64];
+            int klen;
+            if (o < plen) {
+                kt = pl[o];
+                if (kt > 1) return STS_INCONSISTENT;
             }
+            stsafe_ensure_ephemeral(s);
             se256_from_be(&priv, s->slots[5].priv);
             if (!se256_ecdh(&priv, pub, shared)) return STS_INVALID_PUB;
-            memcpy(buf, shared, 32);
-            buf[32] = 0x01;
-            secureboot_sha256(buf, 33, s->host_mac_key);
-            buf[32] = 0x02;
-            secureboot_sha256(buf, 33, s->host_cipher_key);
-            s->host_key_len = 16;
+            memcpy(info, pub, 64);
+            memcpy(info + 64, s->slots[5].pub, 64);
+            klen = kt ? 32 : 16;
+            se_hkdf_sha256(stsafe_kek_salt, 32, shared, 32,
+                           info, 128, okm, 2 * klen);
+            memcpy(s->host_mac_key, okm, (size_t)klen);
+            memcpy(s->host_cipher_key, okm + klen, (size_t)klen);
+            s->host_key_len = klen;
             s->host_present = 1;
             s->cmac_counter = 0;
             return STS_OK;
@@ -2925,12 +3295,16 @@ static uint8_t stsafe_execute(stsafe_state_t *s, int ext, uint8_t cmd,
             s->cmac_counter = 0;
             return STS_OK;
         }
-        if (tag == 0x2A) {        /* perso encryption flags: [cmd][flags]... */
+        if (tag == 0x2A) {        /* perso encryption flags: [cmd][flags]...
+                                   * Flag bits per STSELib command AC table
+                                   * record format (stse_cmd_authorization_
+                                   * record_t host_encryption_flags):
+                                   * bit1 = cmd encryption, bit0 = rsp. */
             for (int i = 1; i + 1 < plen; i += 2) {
                 uint8_t c = pl[i] & 0x1F;
                 if (c < 29) {
-                    s->cmd_enc[c] = pl[i + 1] & 1;
-                    s->rsp_enc[c] = (pl[i + 1] >> 1) & 1;
+                    s->cmd_enc[c] = (pl[i + 1] >> 1) & 1;
+                    s->rsp_enc[c] = pl[i + 1] & 1;
                 }
             }
             return STS_OK;
@@ -2954,8 +3328,32 @@ static uint8_t stsafe_execute(stsafe_state_t *s, int ext, uint8_t cmd,
             memcpy(s->sym_ctrl[pl[1]], pl + 2, 3);
             return STS_OK;
         }
-        if (tag == 0x08 || tag == 0x0A || tag == 0x11) {
-            /* lifecycle / I2C params / product data blobs (model store) */
+        if (tag == 0x08) {        /* life cycle state (STSELib
+                                   * stsafea_put_life_cyle_state: 1-byte
+                                   * enum stsafea_life_cycle_state_t) */
+            uint8_t v;
+            if (plen != 2) return STS_INCONSISTENT;
+            v = pl[1];
+            if (v != 0x01 && v != 0x02 && v != 0x03 && v != 0x04 &&
+                v != 0x81 && v != 0x83)
+                return STS_INCONSISTENT;
+            s->lifecycle_state = v;
+            return STS_OK;
+        }
+        if (tag == 0x0A) {        /* I2C parameters (STSELib
+                                   * stsafea_put_i2c_parameters: packed
+                                   * stsafea_i2c_parameters_t, 2 bytes:
+                                   * [filler|addr<<1][lock|mode|idle]).
+                                   * Once the lock bit (byte1 bit7) is
+                                   * set, further PUTs are rejected. */
+            if (plen != 3) return STS_INCONSISTENT;
+            if (s->i2c_params[1] & 0x80) return STS_AC_NOT_SATISFIED;
+            memcpy(s->i2c_params, pl + 1, 2);
+            return STS_OK;
+        }
+        if (stsafe_tag_generic(tag)) {
+            /* Defined subject tag without structured semantics in
+             * STSELib: generic blob store (model). */
             return stsafe_blob_put(s, tag, pl + 1, plen - 1) == 0
                        ? STS_OK : STS_INCONSISTENT;
         }
@@ -2981,11 +3379,31 @@ static uint8_t stsafe_execute(stsafe_state_t *s, int ext, uint8_t cmd,
             *resp_len = 4;
             return STS_OK;
         }
-        if (pl[0] == 0x08) {      /* life cycle state (blob, default 1) */
-            int bl = 0;
-            const uint8_t *b = stsafe_blob_get(s, 0x08, &bl);
-            resp[0] = b ? b[0] : 0x01;
+        if (pl[0] == 0x08) {      /* life cycle state (default BORN=1) */
+            resp[0] = s->lifecycle_state;
             *resp_len = 1;
+            return STS_OK;
+        }
+        if (pl[0] == 0x0A) {      /* I2C parameters: 2-byte bitfields */
+            memcpy(resp, s->i2c_params, 2);
+            *resp_len = 2;
+            return STS_OK;
+        }
+        if (pl[0] == 0x24) {      /* command authorization config table
+                                   * (STSELib stsafea_get_command_AC_table
+                                   * response: [CR][count][records], each
+                                   * record [header][AC][enc flags with
+                                   * bit1=cmd, bit0=rsp]; extended-command
+                                   * records are not modelled). */
+            int o = 0;
+            resp[o++] = 0x03;     /* change rights: enc-flag + AC both CR */
+            resp[o++] = 29;
+            for (int i = 0; i < 29; i++) {
+                resp[o++] = (uint8_t)i;
+                resp[o++] = s->cmd_ac[i];
+                resp[o++] = (uint8_t)((s->cmd_enc[i] << 1) | s->rsp_enc[i]);
+            }
+            *resp_len = o;
             return STS_OK;
         }
         if (pl[0] == 0x09) {      /* password slot: [present][tries] */
@@ -2994,21 +3412,13 @@ static uint8_t stsafe_execute(stsafe_state_t *s, int ext, uint8_t cmd,
             *resp_len = 2;
             return STS_OK;
         }
-        if (pl[0] == 0x0A || pl[0] == 0x11) {
-            if (pl[0] == 0x11) {  /* product data: [subtag][size][data] */
-                if (plen < 2) return STS_INCONSISTENT;
-                static const uint8_t mask_id[8] = {'S','T','A','1','2','0',0,0};
-                if (pl[1] != 0x01) return STS_ENTRY_NOT_FOUND;
-                resp[0] = 0x01; resp[1] = 8;
-                memcpy(resp + 2, mask_id, 8);
-                *resp_len = 10;
-                return STS_OK;
-            }
-            int bl = 0;
-            const uint8_t *b = stsafe_blob_get(s, 0x0A, &bl);
-            if (!b) return STS_ENTRY_NOT_FOUND;
-            memcpy(resp, b, (size_t)bl);
-            *resp_len = bl;
+        if (pl[0] == 0x11) {      /* product data: [subtag][size][data] */
+            if (plen < 2) return STS_INCONSISTENT;
+            static const uint8_t mask_id[8] = {'S','T','A','1','2','0',0,0};
+            if (pl[1] != 0x01) return STS_ENTRY_NOT_FOUND;
+            resp[0] = 0x01; resp[1] = 8;
+            memcpy(resp + 2, mask_id, 8);
+            *resp_len = 10;
             return STS_OK;
         }
         if (pl[0] == 0x12) {      /* data partition config: 4 zone records */
@@ -3103,6 +3513,15 @@ static uint8_t stsafe_execute(stsafe_state_t *s, int ext, uint8_t cmd,
         if (pl[0] == 0x4D) {      /* generic public key config flags */
             resp[0] = 0; resp[1] = 0;
             *resp_len = 2;
+            return STS_OK;
+        }
+        if (stsafe_tag_generic(pl[0])) {
+            /* defined subject tag, generic blob store (model) */
+            int bl = 0;
+            const uint8_t *b = stsafe_blob_get(s, pl[0], &bl);
+            if (!b) return STS_ENTRY_NOT_FOUND;
+            memcpy(resp, b, (size_t)bl);
+            *resp_len = bl;
             return STS_OK;
         }
         return STS_ENTRY_NOT_FOUND;
@@ -3276,52 +3695,60 @@ static uint8_t stsafe_execute(stsafe_state_t *s, int ext, uint8_t cmd,
         *resp_len = 4;
         return STS_OK;
     }
-    case 0x09: { /* GENERATE_MAC: [dist][slot][maclen][msg] */
+    case 0x09: { /* GENERATE_MAC: [dist][slot][maclen][msg]
+                  * Distinguisher 0x03 (STSELib stsafea_mac.c
+                  * stsafea_cmac_hmac_compute); the slot mode selects
+                  * CMAC (mode 1) vs HMAC-SHA256 (mode 5). */
         if (plen < 3) return STS_INCONSISTENT;
         uint8_t dist = pl[0], slot = pl[1], maclen = pl[2];
         stsafe_sym_t *sy = slot <= 7 ? &s->sym[slot] : NULL;
         if (!sy || !sy->valid) return STS_KEY_NOT_FOUND;
-        if (dist == 0x03) {           /* CMAC */
+        if (dist != 0x03) return STS_INCONSISTENT;
+        if (sy->mode == 1) {          /* CMAC */
             uint8_t full[16];
-            if (sy->mode != 1 || maclen < 1 || maclen > 16) return STS_WRONG_KEY_TYPE;
+            if (maclen < 1 || maclen > 16) return STS_WRONG_KEY_TYPE;
             aes_cmac(sy->key, sy->klen, pl + 3, plen - 3, full);
             memcpy(resp, full, maclen);
             *resp_len = maclen;
             return STS_OK;
         }
-        if (dist == 0x01) {           /* HMAC-SHA256 (model mapping) */
+        if (sy->mode == 5) {          /* HMAC-SHA256 */
             uint8_t full[32];
-            if (sy->mode != 5 || maclen < 1 || maclen > 32) return STS_WRONG_KEY_TYPE;
+            if (maclen < 1 || maclen > 32) return STS_WRONG_KEY_TYPE;
             se_hmac_sha256(sy->key, sy->klen, pl + 3, plen - 3, full);
             memcpy(resp, full, maclen);
             *resp_len = maclen;
             return STS_OK;
         }
-        return STS_INCONSISTENT;
+        return STS_WRONG_KEY_TYPE;
     }
-    case 0x0A: { /* VERIFY_MAC: [dist][slot][maclen][mac][msg] */
+    case 0x0A: { /* VERIFY_MAC: [dist][slot][maclen][mac][msg]
+                  * Distinguisher 0x02 (STSELib stsafea_mac.c
+                  * stsafea_cmac_hmac_verify); slot mode selects
+                  * CMAC (mode 1) vs HMAC-SHA256 (mode 5). */
         if (plen < 3) return STS_INCONSISTENT;
         uint8_t dist = pl[0], slot = pl[1], maclen = pl[2];
         stsafe_sym_t *sy = slot <= 7 ? &s->sym[slot] : NULL;
         if (!sy || !sy->valid) return STS_KEY_NOT_FOUND;
         if (plen < 3 + maclen) return STS_INCONSISTENT;
-        if (dist == 0x02) {           /* CMAC verify */
+        if (dist != 0x02) return STS_INCONSISTENT;
+        if (sy->mode == 1) {          /* CMAC verify */
             uint8_t full[16];
-            if (sy->mode != 1 || maclen < 1 || maclen > 16) return STS_WRONG_KEY_TYPE;
+            if (maclen < 1 || maclen > 16) return STS_WRONG_KEY_TYPE;
             aes_cmac(sy->key, sy->klen, pl + 3 + maclen, plen - 3 - maclen, full);
             resp[0] = memcmp(full, pl + 3, maclen) == 0 ? 1 : 0;
             *resp_len = 1;
             return STS_OK;
         }
-        if (dist == 0x04) {           /* HMAC verify (model mapping) */
+        if (sy->mode == 5) {          /* HMAC verify */
             uint8_t full[32];
-            if (sy->mode != 5 || maclen < 1 || maclen > 32) return STS_WRONG_KEY_TYPE;
+            if (maclen < 1 || maclen > 32) return STS_WRONG_KEY_TYPE;
             se_hmac_sha256(sy->key, sy->klen, pl + 3 + maclen, plen - 3 - maclen, full);
             resp[0] = memcmp(full, pl + 3, maclen) == 0 ? 1 : 0;
             *resp_len = 1;
             return STS_OK;
         }
-        return STS_INCONSISTENT;
+        return STS_WRONG_KEY_TYPE;
     }
     case 0x0C: { /* DELETE: [tag] */
         if (plen < 1) return STS_INCONSISTENT;
@@ -3337,7 +3764,15 @@ static uint8_t stsafe_execute(stsafe_state_t *s, int ext, uint8_t cmd,
                   * -> AES-CTR-XOR under the slot key (zero IV,
                   * BE128 counter from 0) || CMAC8(ciphertext).
                   * Overhead is exactly 8 for every payload size,
-                  * matching STSAFEA_WRAP_OVERHEAD_SIZE. */
+                  * matching STSAFEA_WRAP_OVERHEAD_SIZE.
+                  * Model format (kept): STSELib searched (full repo,
+                  * Middleware/STSELib api/ + services/stsafea/
+                  * stsafea_wrap_unwrap.c) — the only wrap builder is
+                  * the frame sender stsafea_wrap_payload, which sends
+                  * the plaintext to the device and offers no host-side
+                  * envelope construction; no public silicon encoding
+                  * was found. The constant +8 overhead for all sizes
+                  * also rules out RFC 5649/3394 padding schemes. */
         if (plen < 2) return STS_INCONSISTENT;
         stsafe_sym_t *sy = pl[0] <= 7 ? &s->sym[pl[0]] : NULL;
         if (!sy || !sy->valid) return STS_KEY_NOT_FOUND;
@@ -3373,7 +3808,12 @@ static uint8_t stsafe_execute(stsafe_state_t *s, int ext, uint8_t cmd,
     }
     case 0x08: { /* DERIVE_LORA_KEY (model): [slot][16B derivation block]
                   * -> AES-128-ECB encrypt block under the slot key
-                  * (the LoRaWAN AppSKey/NwkSKey derivation primitive). */
+                  * (the LoRaWAN AppSKey/NwkSKey derivation primitive).
+                  * Model format (kept): STSELib searched (full repo:
+                  * api/, services/stsafea/ incl. stsafea_timings.c and
+                  * stsafea_commands.h) — the command code exists but no
+                  * host-side derivation builder or AppNote format was
+                  * found in the SDK tree. */
         if (plen != 17) return STS_INCONSISTENT;
         stsafe_sym_t *sy = pl[0] <= 7 ? &s->sym[pl[0]] : NULL;
         if (!sy || !sy->valid) return STS_KEY_NOT_FOUND;
@@ -3388,8 +3828,12 @@ static uint8_t stsafe_execute(stsafe_state_t *s, int ext, uint8_t cmd,
     }
     case 0x0B: { /* UNWRAP_ISSUER_ENVELOPE (model): [repr][Xlen][X]
                   * [Ylen][Y][wrapped] -> ECDH with the ephemeral ECC
-                  * slot, SHA256(shared.x) as wrap key, RFC 5649/3394
-                  * unwrap. */
+                  * slot, SHA256(shared.x) as wrap key, CTR+CMAC8 unwrap
+                  * (same envelope shape as WRAP_LOCAL_ENVELOPE).
+                  * Model format (kept): STSELib searched (full repo:
+                  * api/, services/stsafea/) — no issuer-envelope builder
+                  * or format definition exists in the SDK; only the
+                  * command code in stsafea_commands.h. */
         if (plen < 1 + 2 + 32 + 2 + 32 + 16) return STS_INCONSISTENT;
         {
             int o = 1;      /* repr */
@@ -3700,10 +4144,9 @@ int sdd_create_stsafe(int i2c_bus, int i2c_addr) {
     if (!s) return -1;
     se_rng_seed(&s->rng);
     s->pw_tries = 3;
-    {
-        uint8_t i2cp[2] = {(uint8_t)((i2c_addr << 1) & 0xFE), 0x01};
-        stsafe_blob_put(s, 0x0A, i2cp, 2);
-    }
+    s->lifecycle_state = 0x01;  /* BORN */
+    s->i2c_params[0] = (uint8_t)((i2c_addr << 1) & 0xFE);
+    s->i2c_params[1] = 0x01;
     /* Slot 0 provisioned with a leaf-like P-256 keypair at create. */
     {
         se256_t priv;
@@ -3853,7 +4296,12 @@ static uint16_t tpm_get16(const uint8_t *b) {
  * Part 1 formats (verified against the Microsoft reference
  * implementation): hierarchy seeds are KDFa-derived from the device
  * proof; primary keypairs are derived from a KDFa stream seeded by
- * the hierarchy seed (vendor DRBG choice, as in real TPMs);
+ * the hierarchy seed (vendor DRBG choice, as in real TPMs; verified
+ * against ms-tpm-20-ref command/Hierarchy/CreatePrimary.c, which
+ * instantiates a seeded DRBG with PRIMARY_OBJECT_CREATION =
+ * "Primary Object Creation" (support/Global.c), the object name and
+ * sensitive data — the same contexts used by the KDFa call in
+ * TPM2_CreatePrimary below);
  * private blobs use the real outer wrap: TPM2B integrity HMAC ||
  * TPM2B IV || AES-CFB128-encrypted marshalled TPMT_SENSITIVE, with
  * KDFa "STORAGE"/"INTEGRITY" keys from the parent seedValue.
@@ -4836,7 +5284,22 @@ static void tpm_process(tpm_state_t *t) {
             }
             break;
         }
-        case 0x00000164u: { /* TPM2_EncryptDecrypt (XOR scheme, keyedhash) */
+        case 0x00000164u: { /* TPM2_EncryptDecrypt (XOR scheme, keyedhash)
+                             * Mask construction per ms-tpm-20-ref:
+                             * CryptXORObfuscation (crypt/CryptUtil.c)
+                             * XORs data with successive KDFa blocks
+                             * (CryptKDFa, crypt/CryptHash.c) under label
+                             * XOR_KEY = "XOR" (support/Global.c), key =
+                             * object secret, contexts = the command's
+                             * nonce pair (empty here: this modelled
+                             * command form carries no nonces), sizeInBits
+                             * = data bits. Note the reference
+                             * TPM2_EncryptDecrypt itself is SYMCIPHER-
+                             * only (command/Symmetric/EncryptDecrypt.c);
+                             * keyedhash XOR objects use this same
+                             * obfuscation in the reference for seed
+                             * recovery (CryptUtil.c CryptSecretDecrypt
+                             * keyedhash case). Only SHA-256 is modelled. */
             int slot = parlen >= 4 ? tpm_obj_slot(tpm_get32(par)) : -1;
             if (slot < 0 || !t->objs[slot].valid || t->objs[slot].type != 0x0008) {
                 rc = TPM_RC_MODEL_FAILURE;
@@ -4846,6 +5309,7 @@ static void tpm_process(tpm_state_t *t) {
                 int o = 4;
                 uint16_t scheme = tpm_get16(par + o); o += 2;
                 if (scheme != 0x000A) { rc = TPM_RC_MODEL_FAILURE; break; } /* XOR only */
+                if (tpm_get16(par + o) != 0x000B) { rc = TPM_RC_MODEL_FAILURE; break; } /* SHA256 */
                 o += 2;                 /* hashAlg */
                 o += 2;                 /* inSize */
                 if (o + 2 > parlen) { rc = TPM_RC_MODEL_FAILURE; break; }
@@ -4853,19 +5317,12 @@ static void tpm_process(tpm_state_t *t) {
                 if (o + dlen > parlen) { rc = TPM_RC_MODEL_FAILURE; break; }
                 uint8_t outbuf[512];
                 if (dlen > 512) { rc = TPM_RC_MODEL_FAILURE; break; }
-                for (int off = 0; off < dlen; off += 32) {
-                    uint8_t streamin[64], stream[32];
-                    int m = dlen - off < 32 ? dlen - off : 32;
-                    memcpy(streamin, t->objs[slot].keymat,
-                           (size_t)t->objs[slot].keymat_len);
-                    uint32_t ctr32 = (uint32_t)(off / 32);
-                    streamin[t->objs[slot].keymat_len] = (uint8_t)(ctr32 >> 24);
-                    streamin[t->objs[slot].keymat_len + 1] = (uint8_t)(ctr32 >> 16);
-                    streamin[t->objs[slot].keymat_len + 2] = (uint8_t)(ctr32 >> 8);
-                    streamin[t->objs[slot].keymat_len + 3] = (uint8_t)ctr32;
-                    secureboot_sha256(streamin, (size_t)t->objs[slot].keymat_len + 4, stream);
-                    for (int i = 0; i < m; i++)
-                        outbuf[off + i] = par[o + off + i] ^ stream[i];
+                if (dlen > 0) {
+                    uint8_t mask[512];
+                    se_kdfa(t->objs[slot].keymat, t->objs[slot].keymat_len,
+                            "XOR", NULL, 0, NULL, 0, dlen * 8, mask);
+                    for (int i = 0; i < dlen; i++)
+                        outbuf[i] = par[o + i] ^ mask[i];
                 }
                 tpm_put_tpm2b(t->resp, &pos, outbuf, dlen);
                 rc = 0;

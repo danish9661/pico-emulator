@@ -421,7 +421,8 @@ uint8_t mem_read8_dual(int core_id, uint32_t addr);
 void mem_write8_dual(int core_id, uint32_t addr, uint8_t val);
 
 /* Context-aware memory access */
-int get_active_core(void);
+extern int cpu_active_core_id;
+static inline int get_active_core(void) { return cpu_active_core_id; }
 void set_active_core(int core_id);
 
 /* ========================================================================

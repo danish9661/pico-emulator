@@ -1030,6 +1030,31 @@ void pio_step(void) {
     int nblocks = num_pio_blocks_active();
     for (int b = 0; b < nblocks; b++) {
         pio_block_t *p = &pio_state[b];
+        /* Idle-block fast path: no SM enabled, no EXEC/SM_INSTR latch
+         * pending in any SM, and no IRQ armed (INTE==0 makes
+         * pio_check_irq a no-op by construction). The only state that
+         * must still advance is the free-running clock divider
+         * accumulator (its due pulses are dropped while disabled);
+         * FIFO-join sync stays on the register-access paths that
+         * already perform it, and the IRQ check resumes the cycle
+         * the guest arms INTE via the normal path below. */
+        if (p->ctrl == 0 && p->irq0_inte == 0 && p->irq1_inte == 0 &&
+            !p->sm[0].exec_latch_kind && !p->sm[1].exec_latch_kind &&
+            !p->sm[2].exec_latch_kind && !p->sm[3].exec_latch_kind) {
+            for (int sm = 0; sm < PIO_NUM_SM; sm++) {
+                pio_sm_t *s = &p->sm[sm];
+                uint16_t clk_int = (s->clkdiv >> 16) & 0xFFFF;
+                uint8_t clk_frac = (s->clkdiv >> 8) & 0xFF;
+                if (clk_int != 1 || clk_frac != 0) {
+                    uint32_t effective_int = (clk_int == 0) ? 65536u : clk_int;
+                    uint32_t divisor_fp = (effective_int << 8) | clk_frac;
+                    s->clk_frac_acc += 256;
+                    if (s->clk_frac_acc >= divisor_fp)
+                        s->clk_frac_acc -= divisor_fp;
+                }
+            }
+            continue;
+        }
         for (int sm = 0; sm < PIO_NUM_SM; sm++) {
             pio_sm_t *s = &p->sm[sm];
             sm_sync_fifo_joins(s);
