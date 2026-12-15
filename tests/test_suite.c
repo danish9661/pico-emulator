@@ -6886,21 +6886,30 @@ TEST(test_sdd_secelem_aes_cmac_vectors) {
                                       0xea,0xfc,0x49,0x90,0x4b,0x49,0x60,0x89};
     ASSERT_TRUE(sdd_secelem_test_aes_ecb(k256, 32, pt, out, 0), "aes256 enc");
     ASSERT_EQ(0, memcmp(out, ct256, 16), "AES-256 FIPS-197 vector");
-    /* NIST SP 800-38B CMAC examples 1 (empty) and 4 (40 bytes),
-     * cross-checked against openssl AES-ECB. */
+    /* NIST SP 800-38B / RFC 4493 CMAC examples 1 (empty), 2 (16B)
+     * and 4 (40 bytes), cross-checked against python cryptography.
+     * (The previous expected values here encoded a left-shift bug
+     * in aes_shift_left128; corrected with the fix — see
+     * sdd_secelem.c. The 16B complete-block case pins the K1 path.) */
     static const uint8_t ckey[16] = {0x2b,0x7e,0x15,0x16,0x28,0xae,0xd2,0xa6,
                                      0xab,0xf7,0x15,0x88,0x09,0xcf,0x4f,0x3c};
-    static const uint8_t cmac0[16] = {0x36,0x8f,0x9e,0x74,0x24,0x0b,0x06,0xce,
-                                     0x78,0x9e,0x1b,0x4f,0x4a,0xa0,0xfc,0x45};
+    static const uint8_t cmac0[16] = {0xbb,0x1d,0x69,0x29,0xe9,0x59,0x37,0x28,
+                                     0x7f,0xa3,0x7d,0x12,0x9b,0x75,0x67,0x46};
     ASSERT_TRUE(sdd_secelem_test_aes_cmac(ckey, 16, pt, 0, out), "cmac empty");
     ASSERT_EQ(0, memcmp(out, cmac0, 16), "CMAC example 1 (empty)");
+    static const uint8_t cmac16[16] = {0x07,0x0a,0x16,0xb4,0x6b,0x4d,0x41,0x44,
+                                       0xf7,0x9b,0xdd,0x9d,0xd0,0x4a,0x28,0x7c};
+    static const uint8_t m1_16[16] = {
+        0x6b,0xc1,0xbe,0xe2,0x2e,0x40,0x9f,0x96,0xe9,0x3d,0x7e,0x11,0x73,0x93,0x17,0x2a};
+    ASSERT_TRUE(sdd_secelem_test_aes_cmac(ckey, 16, m1_16, 16, out), "cmac 16B");
+    ASSERT_EQ(0, memcmp(out, cmac16, 16), "CMAC example 2 (16B complete block)");
     static const uint8_t m4[40] = {
         0x6b,0xc1,0xbe,0xe2,0x2e,0x40,0x9f,0x96,0xe9,0x3d,0x7e,0x11,0x73,0x93,0x17,0x2a,
         0xae,0x2d,0x8a,0x57,0x1e,0x03,0xac,0x9c,0x9e,0xb7,0x6f,0xac,0x45,0xaf,0x8e,0x51,
         0x30,0xc8,0x1c,0x46,0xa3,0x5c,0xe4,0x11
     };
-    static const uint8_t cmac4[16] = {0x54,0xf2,0xea,0x4b,0xcb,0x4a,0x03,0x1e,
-                                     0xf3,0x0e,0x2d,0xfd,0x68,0xaa,0xee,0x3b};
+    static const uint8_t cmac4[16] = {0xdf,0xa6,0x67,0x47,0xde,0x9a,0xe6,0x30,
+                                     0x30,0xca,0x32,0x61,0x14,0x97,0xc8,0x27};
     ASSERT_TRUE(sdd_secelem_test_aes_cmac(ckey, 16, m4, 40, out), "cmac 40B");
     ASSERT_EQ(0, memcmp(out, cmac4, 16), "CMAC example 4 (40 bytes)");
     PASS();
@@ -19839,6 +19848,69 @@ TEST(test_rcp_delay_sampling) {
     ASSERT_EQ(0u, rcp_delay_cycles, "random_byte itself never delays");
     PASS();
 }
+
+TEST(test_rcp_delay_abandonment) {
+    /* Datasheet SS3.6.3.6 abandonment: the delay counter keeps
+     * counting after the Cortex-M33 abandons a stalled instruction
+     * for an interrupt; an RCP instruction issued whilst it is
+     * still running (handler or re-presented insn) waits out the
+     * remainder with NO new sample/PRNG advance; only after expiry
+     * does the next delayed form sample again. Modelled at the
+     * thumb32_step level with explicit cycle advances standing in
+     * for cycles executed by the interrupting handler. */
+    reset_cpu();
+    uint32_t pc = RAM_BASE + 0x1000;
+    rcp_test_init_salt(pc);
+    timing_advance_cycles(1000);   /* expire salt-write countdowns */
+    ASSERT_EQ(0u, rcp_delay_remaining(0), "countdown expired after advance");
+    uint32_t st = (uint32_t)(0x1122334455667788ULL >> 40) & 0xFFFFFFu;
+    uint8_t e0 = rcp_test_prng_byte(&st);
+    uint8_t e1 = rcp_test_prng_byte(&st);
+    uint8_t e2 = rcp_test_prng_byte(&st);
+    uint32_t d0 = e0 & 0x7Fu;
+    ASSERT_TRUE(d0 >= 2, "test vector delay nonzero (salt chosen accordingly)");
+
+    /* 1: delayed insn samples e0 and starts the countdown. */
+    cpu.r[1] = 0xA500A500u;
+    thumb32_step(pc, 0xEE20, 0x1710);
+    ASSERT_EQ(d0, rcp_delay_cycles, "first delayed insn samples PRNG delay");
+    ASSERT_EQ(d0, rcp_delay_remaining(0), "countdown running with full sample");
+    ASSERT_EQ(0u, rcp_delay_remaining(1), "countdown is per-core (core1 idle)");
+
+    /* 2: abandoned — next delayed insn (no cycles elapsed, as when
+     * issued from the handler that preempted the stall) waits out
+     * the full remaining countdown and does not resample. */
+    thumb32_step(pc, 0xEE20, 0x1710);
+    ASSERT_EQ(d0, rcp_delay_cycles, "pending countdown: waits remainder, no resample");
+
+    /* 3: partial advance (handler ran d0/2 cycles): remainder only. */
+    timing_advance_cycles(d0 / 2);
+    ASSERT_EQ(d0 - d0 / 2, rcp_delay_remaining(0), "countdown decremented by elapsed cycles");
+    thumb32_step(pc, 0xEE20, 0x1710);
+    ASSERT_EQ(d0 - d0 / 2, rcp_delay_cycles, "partial: charges remaining only");
+
+    /* 4: *2 form bypasses the pending countdown entirely. */
+    thumb32_step(pc, 0xFE20, 0x1710);
+    ASSERT_EQ(0u, rcp_delay_cycles, "*2 form: no delay sampled or charged");
+    ASSERT_EQ(d0 - d0 / 2, rcp_delay_remaining(0), "*2 leaves countdown running");
+
+    /* 5: PRNG advanced exactly once so far (step 1): random_byte
+     * returns e1 and advances to e2. */
+    cpu.r[1] = 0xFFu;
+    thumb32_step(pc, 0xFE50, 0x1710); /* mrc2 random_byte */
+    ASSERT_EQ((uint32_t)e1, cpu.r[1] & 0xFFu,
+              "abandoned countdown did not advance PRNG");
+
+    /* 6: after expiry the next delayed form resamples (e2 in this
+     * sequence: e0 sampled step1, e1 consumed by random_byte). */
+    timing_advance_cycles(1000);
+    ASSERT_EQ(0u, rcp_delay_remaining(0), "countdown expired before resample");
+    cpu.r[1] = 0xA500A500u;
+    thumb32_step(pc, 0xEE20, 0x1710);
+    ASSERT_EQ((uint32_t)(e2 & 0x7Fu), rcp_delay_cycles,
+              "expired countdown: next delayed insn resamples PRNG");
+    PASS();
+}
 TEST(test_dcp_fma_softfp) {
     uint32_t code_pc = RAM_BASE + 0x1000;
     uint32_t ret_pc = RAM_BASE + 0x8000;
@@ -20936,11 +21008,13 @@ TEST(test_rv_block_csr_imm) {
     PASS();
 }
 TEST(test_rv_accessctrl_endpoints) {
-    /* RV32 ACCESSCTRL gate: Hazard3 accesses present as Non-secure
-     * Privileged masters. Defaults in the RV bus storage are open
-     * (0xFF), so unprogrammed accesses work; programming an endpoint
-     * NSP=0 (Secure-only, e.g. 0xFC) suppresses RV reads (0) and
-     * writes (dropped) at all widths; re-opening (0xFF) restores. */
+    /* RV32 ACCESSCTRL gate, datasheet SS10.6.2 privilege mapping:
+     * Machine-mode RISC-V is the SP security level; User-mode
+     * RISC-V is NSU (needs NSP+NSU); Machine on hart 1 under
+     * FORCE_CORE_NS.CORE1 is NSP. Defaults in the RV bus storage
+     * are open (0xFF), so unprogrammed accesses work in both modes.
+     * (This replaces the earlier NSP-only RV model, which
+     * contradicted SS10.6.2: 0xFC = SP|SU|masters, NSP=NSU=0.) */
     reset_cpu();
     int saved_mode = membus_rp2350_mode;
     membus_rp2350_mode = 1;
@@ -20949,34 +21023,201 @@ TEST(test_rv_accessctrl_endpoints) {
     /* Default-open: UART0 LCR_H round-trips through the RV bus */
     rv_mem_write32(&bus, 0x4007002C, 0x5A);
     ASSERT_TRUE(rv_mem_read32(&bus, 0x4007002C) & 0x5Au, "RV default-open UART0 works");
-    /* Program UART0 endpoint Secure-only via the RV ACCESSCTRL window */
+    /* Program UART0 endpoint 0xFC (SP set, NSP/NSU clear) */
     rv_mem_write32(&bus, ACCESSCTRL_BASE_AC + ACCESSCTRL_UART0_OFF, 0xFC);
     ASSERT_EQ(0xFC, rv_mem_read32(&bus, ACCESSCTRL_BASE_AC + ACCESSCTRL_UART0_OFF),
               "RV endpoint programming readback");
-    ASSERT_EQ(0, rv_mem_read32(&bus, 0x4007002C), "RV read of Secure-only UART0 suppressed");
-    ASSERT_EQ(0, rv_mem_read16(&bus, 0x4007002C), "RV halfword read suppressed");
-    ASSERT_EQ(0, rv_mem_read8(&bus, 0x4007002C), "RV byte read suppressed");
+    /* Machine mode: SP set -> allowed (unchanged from silicon) */
+    ASSERT_TRUE(rv_mem_read32(&bus, 0x4007002C) & 0x5Au,
+                "M-mode UART0 allowed by SP bit (SS10.6.2)");
+    /* User mode: NSP/NSU clear -> suppressed at all widths */
+    bus.current_privilege = 0;
+    ASSERT_EQ(0, rv_mem_read32(&bus, 0x4007002C), "U-mode read of SP-only UART0 suppressed");
+    ASSERT_EQ(0, rv_mem_read16(&bus, 0x4007002C), "U-mode halfword read suppressed");
+    ASSERT_EQ(0, rv_mem_read8(&bus, 0x4007002C), "U-mode byte read suppressed");
     rv_mem_write32(&bus, 0x4007002C, 0x00);
     rv_mem_write16(&bus, 0x4007002C, 0x0000);
-    /* Re-open: blocked writes must not have landed */
+    /* NSP|NSU only (0x03): U allowed, M blocked (SP clear) */
+    rv_mem_write32(&bus, ACCESSCTRL_BASE_AC + ACCESSCTRL_UART0_OFF, 0x03);
+    ASSERT_TRUE(rv_mem_read32(&bus, 0x4007002C) & 0x5Au,
+                "U-mode UART0 allowed by NSP+NSU (SS10.6.2)");
+    bus.current_privilege = 3;
+    ASSERT_EQ(0, rv_mem_read32(&bus, 0x4007002C), "M-mode read blocked when SP clear");
+    /* Re-open: blocked writes above must not have landed */
     rv_mem_write32(&bus, ACCESSCTRL_BASE_AC + ACCESSCTRL_UART0_OFF, 0xFF);
     ASSERT_TRUE(rv_mem_read32(&bus, 0x4007002C) & 0x5Au,
                 "re-opened UART0: value intact (blocked writes dropped)");
-    /* SRAM0 endpoint: default open, then Secure-only, then open */
+    /* FORCE_CORE_NS.CORE1: hart1 Machine becomes NSP-gated */
+    rv_mem_write32(&bus, ACCESSCTRL_BASE_AC + 0x04, 2u);
+    rv_mem_write32(&bus, ACCESSCTRL_BASE_AC + ACCESSCTRL_UART0_OFF, 0xFC);
+    bus.current_hart = 1;
+    ASSERT_EQ(0, rv_mem_read32(&bus, 0x4007002C),
+              "hart1 M-mode forced NS: NSP clear blocks despite SP");
+    rv_mem_write32(&bus, ACCESSCTRL_BASE_AC + ACCESSCTRL_UART0_OFF, 0x03);
+    ASSERT_TRUE(rv_mem_read32(&bus, 0x4007002C) & 0x5Au,
+                "hart1 M-mode forced NS: NSP set allows despite SP clear");
+    bus.current_hart = 0;
+    rv_mem_write32(&bus, ACCESSCTRL_BASE_AC + 0x04, 0u);
+    rv_mem_write32(&bus, ACCESSCTRL_BASE_AC + ACCESSCTRL_UART0_OFF, 0xFF);
+    /* SRAM0 endpoint: default open, then SP-only, then open */
+    bus.current_privilege = 3;
     rv_mem_write32(&bus, 0x20000000, 0xCAFEBABEu);
     ASSERT_EQ(0xCAFEBABEu, rv_mem_read32(&bus, 0x20000000), "RV default-open SRAM0 works");
     rv_mem_write32(&bus, ACCESSCTRL_BASE_AC + ACCESSCTRL_SRAM0_OFF, 0xFC);
-    ASSERT_EQ(0, rv_mem_read32(&bus, 0x20000000), "RV read of Secure-only SRAM0 suppressed");
-    ASSERT_EQ(0, rv_mem_read8(&bus, 0x20000000), "RV byte read of SRAM0 suppressed");
+    bus.current_privilege = 0;
+    ASSERT_EQ(0, rv_mem_read32(&bus, 0x20000000), "U-mode read of SP-only SRAM0 suppressed");
+    ASSERT_EQ(0, rv_mem_read8(&bus, 0x20000000), "U-mode byte read of SRAM0 suppressed");
     rv_mem_write32(&bus, 0x20000000, 0xDEADBEEFu);
     rv_mem_write8(&bus, 0x20000000, 0xEE);
+    bus.current_privilege = 3;
     rv_mem_write32(&bus, ACCESSCTRL_BASE_AC + ACCESSCTRL_SRAM0_OFF, 0xFF);
     ASSERT_EQ(0xCAFEBABEu, rv_mem_read32(&bus, 0x20000000),
               "re-opened SRAM0: blocked writes did not land");
     /* Endpoints without an ACCESSCTRL register are never gated:
-     * SIO (0xD0000000) CPUID still reads through */
+     * SIO (0xD0000000) CPUID still reads through in both modes */
     ASSERT_EQ(0x00000000u, rv_mem_read32(&bus, 0xD0000000),
               "SIO (no endpoint) unaffected by gate: hart0 CPUID reads through");
+    bus.current_privilege = 0;
+    ASSERT_EQ(0x00000000u, rv_mem_read32(&bus, 0xD0000000),
+              "SIO CPUID reads through in U-mode too (shared, not banked)");
+    membus_rp2350_mode = saved_mode;
+    PASS();
+}
+
+TEST(test_rv_user_mode_sio_banking) {
+    /* RV User-mode SIO banking (datasheet SS3.1.1): Machine-mode
+     * accesses the Secure SIO bank, User mode the Non-secure bank.
+     * Duplicated windows (FIFO/doorbell/spinlocks) are independent;
+     * PERI_NONSEC-attached INTERP0 follows its attachment and
+     * PERI_NONSEC itself is Secure-only; MTIME block is Secure-only;
+     * the 0xD0020000 mirror is Machine-only. Privilege is driven
+     * through bus.current_privilege (rv_cpu sets it from
+     * cpu->privilege on every access; defaults Machine here). */
+    reset_cpu();
+    int saved_mode = membus_rp2350_mode;
+    membus_rp2350_mode = 1;
+    rv_membus_state_t bus;
+    rv_membus_init(&bus, cpu.flash, FLASH_SIZE, 1);
+    const uint32_t SIO = 0xD0000000u, SIO_NS = 0xD0020000u;
+    /* Clean shared FIFO/spinlock state (both banks, both cores). */
+    memset(spinlocks, 0, sizeof(spinlocks));
+    memset(spinlocks_ns, 0, sizeof(spinlocks_ns));
+    memset(fifo, 0, sizeof(fifo));
+    memset(fifo_ns, 0, sizeof(fifo_ns));
+    for (int c = 0; c < 2; c++) {
+        set_active_core(c);
+        mem_write32(SIO + 0x18C, 0xFF);
+        mem_write32(SIO_NS + 0x18C, 0xFF);
+        mem_write32(SIO + 0x190, 0);
+    }
+    bus.current_hart = 0;
+    bus.current_privilege = 3;
+    /* Spinlock3 (SIO+0x10C) isolation. */
+    ASSERT_NEQ(0u, rv_mem_read32(&bus, SIO + 0x10C), "M: claim Secure lock3");
+    ASSERT_EQ(0u, rv_mem_read32(&bus, SIO + 0x10C), "M: Secure lock3 held");
+    ASSERT_TRUE(rv_mem_read32(&bus, SIO + 0x5C) & (1u << 3), "M: SPINLOCK_ST(S) lock3");
+    bus.current_privilege = 0;
+    ASSERT_NEQ(0u, rv_mem_read32(&bus, SIO + 0x10C), "U: claim NS lock3 independently");
+    ASSERT_EQ(0u, rv_mem_read32(&bus, SIO + 0x10C), "U: NS lock3 held");
+    ASSERT_TRUE(rv_mem_read32(&bus, SIO + 0x5C) & (1u << 3), "U: SPINLOCK_ST(N) lock3");
+    bus.current_privilege = 3;
+    ASSERT_TRUE(rv_mem_read32(&bus, SIO + 0x5C) & (1u << 3), "M: Secure lock3 still held");
+    rv_mem_write32(&bus, SIO + 0x10C, 0);
+    bus.current_privilege = 0;
+    rv_mem_write32(&bus, SIO + 0x10C, 0);
+    bus.current_privilege = 3;
+    ASSERT_NEQ(0u, rv_mem_read32(&bus, SIO + 0x10C), "M: lock3 reclaimable after release");
+    rv_mem_write32(&bus, SIO + 0x10C, 0);
+
+    /* Mailbox FIFO isolation (FIFO_WR 0x54, FIFO_ST 0x50, FIFO_RD 0x58). */
+    bus.current_privilege = 3;
+    bus.current_hart = 0;
+    rv_mem_write32(&bus, SIO + 0x54, 0x2222u);
+    bus.current_hart = 1;
+    ASSERT_TRUE(rv_mem_read32(&bus, SIO + 0x50) & 1u, "M: hart1 Secure VLD");
+    ASSERT_EQ(0x2222u, rv_mem_read32(&bus, SIO + 0x58), "M: hart1 pops Secure word");
+    bus.current_privilege = 0;
+    bus.current_hart = 0;
+    rv_mem_write32(&bus, SIO + 0x54, 0x1111u);
+    bus.current_hart = 1;
+    ASSERT_TRUE(rv_mem_read32(&bus, SIO + 0x50) & 1u, "U: hart1 NS VLD");
+    bus.current_privilege = 3;
+    ASSERT_EQ(0u, rv_mem_read32(&bus, SIO + 0x50) & 1u, "M: NS word invisible in Secure bank");
+    bus.current_privilege = 0;
+    ASSERT_EQ(0x1111u, rv_mem_read32(&bus, SIO + 0x58), "U: hart1 pops NS word");
+
+    /* Doorbell isolation (OUT_SET 0x180, DOORBELL_IN 0x188). */
+    bus.current_privilege = 0;
+    bus.current_hart = 0;
+    rv_mem_write32(&bus, SIO + 0x180, 0x02);
+    bus.current_hart = 1;
+    ASSERT_EQ(0x02u, rv_mem_read32(&bus, SIO + 0x188) & 0xFFu, "U: hart1 NS doorbell bit1");
+    bus.current_privilege = 3;
+    ASSERT_EQ(0u, rv_mem_read32(&bus, SIO + 0x188) & 0xFFu, "M: NS doorbell invisible");
+    rv_mem_write32(&bus, SIO + 0x18C, 0xFF);
+    bus.current_privilege = 0;
+    rv_mem_write32(&bus, SIO + 0x18C, 0xFF);
+    bus.current_privilege = 3;
+
+    /* PERI_NONSEC attach INTERP0 (bit0) to NS (hart0, M-mode write). */
+    bus.current_hart = 0;
+    rv_mem_write32(&bus, SIO + 0x190, 0x01);
+    ASSERT_EQ(1u, rv_mem_read32(&bus, SIO + 0x190), "M: PERI_NONSEC readback bit0");
+    bus.current_privilege = 0;
+    ASSERT_EQ(0u, rv_mem_read32(&bus, SIO + 0x190), "U: PERI_NONSEC reads 0 (Secure-only)");
+    rv_mem_write32(&bus, SIO + 0x190, 0x00);   /* dropped in NS bank */
+    /* INTERP0 ACCUM0 (SIO+0x80): NS-attached now. */
+    rv_mem_write32(&bus, SIO + 0x80, 0x12345678u);
+    ASSERT_EQ(0x12345678u, rv_mem_read32(&bus, SIO + 0x80), "U: INTERP0 accum0 via NS bank");
+    bus.current_privilege = 3;
+    ASSERT_EQ(0u, rv_mem_read32(&bus, SIO + 0x80), "M: INTERP0 wrong-bank reads 0");
+    ASSERT_EQ(1u, rv_mem_read32(&bus, SIO + 0x190), "M: PERI_NONSEC unchanged by U write");
+    rv_mem_write32(&bus, SIO + 0x190, 0x00);   /* detach back to Secure */
+    bus.current_privilege = 0;
+    ASSERT_EQ(0u, rv_mem_read32(&bus, SIO + 0x80), "U: INTERP0 wrong-bank reads 0 after detach");
+    bus.current_privilege = 3;
+    ASSERT_EQ(0x12345678u, rv_mem_read32(&bus, SIO + 0x80), "M: INTERP0 accum0 via Secure bank");
+
+    /* MTIME block Secure-only: M rw works, U reads 0 / writes dropped. */
+    rv_mem_write32(&bus, SIO + 0x1A4, 0x5u);
+    ASSERT_EQ(0x5u, rv_mem_read32(&bus, SIO + 0x1A4), "M: MTIME_CTRL rw");
+    rv_mem_write32(&bus, SIO + 0x1B8, 0x1234u);
+    ASSERT_EQ(0x1234u, rv_mem_read32(&bus, SIO + 0x1B8), "M: MTIMECMP0 rw");
+    bus.current_privilege = 0;
+    ASSERT_EQ(0u, rv_mem_read32(&bus, SIO + 0x1A4), "U: MTIME_CTRL reads 0");
+    ASSERT_EQ(0u, rv_mem_read32(&bus, SIO + 0x1B8), "U: MTIMECMP0 reads 0");
+    rv_mem_write32(&bus, SIO + 0x1A4, 0xA);
+    rv_mem_write32(&bus, SIO + 0x1B8, 0x9999u);
+    bus.current_privilege = 3;
+    ASSERT_EQ(0x5u, rv_mem_read32(&bus, SIO + 0x1A4), "M: MTIME_CTRL unchanged by U writes");
+    ASSERT_EQ(0x1234u, rv_mem_read32(&bus, SIO + 0x1B8), "M: MTIMECMP0 unchanged by U writes");
+
+    /* NS mirror window: U-mode accesses fault (dropped/0); M-mode
+     * reaches the NS bank through it (SS3.1.1). */
+    bus.current_privilege = 0;
+    bus.current_hart = 0;
+    rv_mem_write32(&bus, SIO_NS + 0x54, 0x3333u);
+    bus.current_hart = 1;
+    ASSERT_EQ(0u, rv_mem_read32(&bus, SIO + 0x50) & 1u, "U: mirror write dropped (NS empty)");
+    bus.current_privilege = 3;
+    ASSERT_EQ(0u, rv_mem_read32(&bus, SIO + 0x50) & 1u, "M: mirror U-write invisible in Secure too");
+    bus.current_hart = 0;
+    rv_mem_write32(&bus, SIO_NS + 0x54, 0x4444u);
+    bus.current_hart = 1;
+    bus.current_privilege = 0;
+    ASSERT_EQ(0x4444u, rv_mem_read32(&bus, SIO + 0x58), "M mirror write lands in NS bank");
+    ASSERT_EQ(0u, rv_mem_read32(&bus, SIO_NS + 0x50), "U: mirror read faults (0)");
+
+    /* Cleanup shared state for later tests. */
+    bus.current_privilege = 3;
+    bus.current_hart = 0;
+    for (int c = 0; c < 2; c++) {
+        set_active_core(c);
+        mem_write32(SIO + 0x18C, 0xFF);
+        mem_write32(SIO_NS + 0x18C, 0xFF);
+        mem_write32(SIO + 0x190, 0);
+    }
+    set_active_core(0);
     membus_rp2350_mode = saved_mode;
     PASS();
 }
@@ -26627,6 +26868,75 @@ TEST(test_etm2_rom_intercept_and_wfi) {
     PASS();
 }
 
+/* Cooperative quantum regression (pico-linux nested-boot stall): the
+ * main loop used to bind/unbind the core context around EVERY single
+ * instruction (dual_core_step quantum=1), capping throughput at ~6M
+ * guest instr/s. pico-linux (ARM mini-rv32ima interpreter) needs
+ * ~500 ARM instructions per nested instruction, so the nested kernel
+ * advanced only ~2k instructions per million dual steps and looked
+ * hung after devtmpfs even though its CLINT timer/MTIP path was
+ * intact (mtimecmp programmed ~10ms ahead, handler reprogramming).
+ * dual_core_step_q() runs a quantum under one bind; it must execute
+ * exactly `quantum` instructions, break the quantum on WFI entry,
+ * and the quantum=1 wrapper must remain one instruction. */
+TEST(test_dual_core_step_quantum) {
+    const uint32_t CB = RAM_BASE + 0x700;
+    int saved_cores = num_active_cores;
+    reset_cpu();
+    membus_rp2350_mode = 0;
+    num_active_cores = 1;
+    /* MOVS r0,#0; 16x ADDS r0,#1; B . */
+    mem_write16(CB + 0x00, 0x2000);
+    for (int i = 0; i < 16; i++)
+        mem_write16(CB + 0x02 + i * 2, 0x3001);
+    mem_write16(CB + 0x22, 0xE7FE);
+    memset(&cores[CORE0], 0, sizeof(cores[CORE0]));
+    cores[CORE0].r[13] = RAM_BASE + RAM_SIZE - 0x100;
+    cores[CORE0].r[15] = CB;
+    cores[CORE0].xpsr = 0x01000000;
+    cores[CORE0].vtor = RAM_BASE;
+    cores[CORE0].current_irq = 0xFFFFFFFF;
+    cores[CORE0].is_halted = 0;
+    cores[CORE0].is_wfi = 0;
+    /* Wrapper remains exactly one instruction. */
+    dual_core_step();
+    ASSERT_EQ(1, cores[CORE0].step_count, "quantum wrapper: 1 instr");
+    ASSERT_EQ(0, cores[CORE0].r[0], "quantum wrapper: MOVS executed");
+    /* Batched quantum executes exactly N instructions under one call. */
+    dual_core_step_q(9);
+    ASSERT_EQ(10, cores[CORE0].step_count, "quantum: 10 instr total");
+    ASSERT_EQ(9, cores[CORE0].r[0], "quantum: 9 ADDS executed");
+    dual_core_step_q(7);
+    ASSERT_EQ(17, cores[CORE0].step_count, "quantum: 17 instr total");
+    ASSERT_EQ(16, cores[CORE0].r[0], "quantum: 16 ADDS executed");
+
+    /* WFI must break the quantum: the instruction after WFI must not
+     * execute in the same call, and the core must park asleep. */
+    mem_write16(CB + 0x00, 0xBF30); /* WFI */
+    mem_write16(CB + 0x02, 0x2042); /* MOVS r0,#0x42 */
+    memset(&cores[CORE0], 0, sizeof(cores[CORE0]));
+    cores[CORE0].r[13] = RAM_BASE + RAM_SIZE - 0x100;
+    cores[CORE0].r[15] = CB;
+    cores[CORE0].xpsr = 0x01000000;
+    cores[CORE0].vtor = RAM_BASE;
+    cores[CORE0].current_irq = 0xFFFFFFFF;
+    cores[CORE0].is_halted = 0;
+    cores[CORE0].is_wfi = 0;
+    cores[CORE0].r[0] = 0;
+    dual_core_step_q(16);
+    ASSERT_TRUE(cores[CORE0].is_wfi, "quantum: WFI parks the core");
+    ASSERT_EQ(1, cores[CORE0].step_count, "quantum: WFI breaks quantum");
+    ASSERT_EQ(0, cores[CORE0].r[0], "quantum: MOVS after WFI not executed");
+    /* Fast-forward spurious wake (no IRQ programmed) eventually wakes
+     * the core and the following instruction executes. */
+    for (int s = 0; s < 50 && cores[CORE0].is_wfi; s++)
+        dual_core_step();
+    ASSERT_TRUE(!cores[CORE0].is_wfi, "quantum: WFI core woke");
+    ASSERT_EQ(0x42, cores[CORE0].r[0], "quantum: MOVS executed after wake");
+    num_active_cores = saved_cores;
+    PASS();
+}
+
 /* ========================================================================
  * wt-pico-misc2 residuals: FORCE_CORE_NS coproc worlds, non-2
  * LDC/STC (EC/ED area), RV32 GP32-47 OE edges, SWD multidrop,
@@ -30199,6 +30509,143 @@ TEST(test_bt54_clk_offset_update_and_day_wrap) {
     PASS();
 }
 
+TEST(test_bt54_fhs_offset_and_drift) {
+    /* (a) FHS-reception-slot derivation (Vol 2 Part B 2.2.4/6.5.1.4):
+     * a Peripheral link created from a scripted FHS at a known
+     * reception slot anchors at the spec-derived offset, not the
+     * registry clock_offset stand-in (which remains the fallback
+     * for synthetic links without an FHS reception).
+     * (b) Per-link drift: a drifted Peripheral's sniff anchors land
+     * on the drifted CLK schedule (residue preserved in CLK space,
+     * slot spacing shortened/lengthened by the rate error). */
+    uint8_t ev[512];
+    int handle, n;
+    bt_classic_power_info_t pinfo;
+    static const uint8_t peer_fhs[6] = {0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x21};
+    static const uint8_t peer_syn[6] = {0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x22};
+    static const uint8_t peer_drift[6] = {0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x23};
+    /* (a) Scripted FHS at slot 100000 (native CLK27-1 = 100000):
+     * Central CLK27-1 at reception = 223456 (even, CLK1=0), so the
+     * FHS CLK27-2 field is 111728 and the derived
+     * peripheral_clock_offset is 223456 - 100000 = 123456 slots.
+     * A registry clock_offset of 500 (1000 slots) is present and
+     * must NOT win over the FHS derivation. */
+    cyw43_init();
+    gpio_init();
+    bt_classic_test_set_peer_clock_offset(peer_fhs, 500);
+    bt_classic_test_tick_slots(100000);
+    { uint64_t now0 = bt_classic_test_slot_counter();
+      ASSERT_EQ(100000, (uint64_t)(now0 & 0x7FFFFFFu),
+                "fhs: reception slot is the scripted slot");
+      handle = bt_classic_test_fhs_reception(peer_fhs, 111728u);
+      ASSERT_TRUE(handle >= 0, "fhs: link created from FHS reception"); }
+    ASSERT_EQ(0, bt_classic_test_power_info(handle, &pinfo), "fhs: info");
+    ASSERT_EQ(123456, pinfo.master_clk_offset,
+              "fhs: offset = FHS CLK27-1 at reception - native CLK27-1");
+    ASSERT_EQ(1, pinfo.clk_fhs_derived, "fhs: offset provenance is FHS");
+    { uint64_t now = bt_classic_test_slot_counter();
+      ASSERT_EQ((uint32_t)(now + 123456) & 0x7FFFFFFu, pinfo.master_clk27_1,
+                "fhs: master CLK = slots + derived offset"); }
+    /* Synthetic fallback: no FHS reception -> registry stand-in. */
+    bt_classic_test_set_peer_clock_offset(peer_syn, 500);
+    { int h2 = bt_classic_test_remote_connect(peer_syn);
+      ASSERT_TRUE(h2 >= 0, "fhs-syn: synthetic link up");
+      n = bt_gatt_test_b2h_pop(ev, sizeof(ev));
+      ASSERT_TRUE(n >= 13 && ev[0] == 0x03, "fhs-syn: connection complete");
+      ASSERT_EQ(0, bt_classic_test_power_info(h2, &pinfo), "fhs-syn: info");
+      ASSERT_EQ(1000, pinfo.master_clk_offset,
+                "fhs-syn: registry 500<<1 fallback without FHS");
+      ASSERT_EQ(0, pinfo.clk_fhs_derived, "fhs-syn: not FHS-derived");
+      btlink2_disconnect(h2, ev, sizeof(ev)); }
+    /* The FHS-derived link anchors on the derived CLK residue. */
+    bt_classic_test_tick_slots(1000);
+    { uint8_t c[13];
+      c[0] = 0x03; c[1] = 0x08; c[2] = 10;
+      c[3] = (uint8_t)(handle & 0xFF); c[4] = (uint8_t)(handle >> 8);
+      c[5] = 0xA0; c[6] = 0x0F; c[7] = 0xD0; c[8] = 0x07;
+      c[9] = 0x04; c[10] = 0; c[11] = 0; c[12] = 0;
+      ASSERT_EQ(13, bt_gatt_test_hci_cmd(c, 13), "fhs: sniff queued");
+      ASSERT_TRUE(btlink2_expect_cc(ev, sizeof(ev), 0x0803, 0x00) >= 0,
+                  "fhs: sniff CC ok");
+      n = bt_gatt_test_b2h_pop(ev, sizeof(ev));
+      ASSERT_TRUE(n == 8 && ev[0] == 0x14 && ev[5] == 0x02,
+                  "fhs: mode change sniff"); }
+    ASSERT_EQ(0, bt_classic_test_power_info(handle, &pinfo), "fhs: sniff info");
+    ASSERT_EQ(0, pinfo.sniff_init2, "fhs: init 1 region");
+    { uint64_t now = bt_classic_test_slot_counter();
+      uint32_t a_anchor = (pinfo.master_clk27_1 +
+                           (uint32_t)(pinfo.sniff_next_anchor - now)) & 0x7FFFFFFu;
+      ASSERT_EQ(pinfo.sniff_anchor_phase, a_anchor % 2000,
+                "fhs: anchor lands on derived-offset CLK residue");
+      bt_classic_test_tick_slots((uint32_t)(pinfo.sniff_next_anchor - now));
+      ASSERT_EQ(0, bt_classic_test_power_info(handle, &pinfo), "fhs: info 2");
+      ASSERT_TRUE(pinfo.sniff_anchors >= 1, "fhs: anchor fired"); }
+    btlink2_disconnect(handle, ev, sizeof(ev));
+    /* (b) Drifted Peripheral: registry offset 500 (1000 slots),
+     * drift +5000 ppm (exaggerated test-hook value; spec-average
+     * drift is <=20 ppm). Over each 2000-slot sniff interval the
+     * master CLK gains 10 slots, so anchors recur ~1990 slots
+     * apart in slot space while the CLK residue stays Dsniff. */
+    cyw43_init();
+    gpio_init();
+    bt_classic_test_set_peer_clock_offset(peer_drift, 500);
+    bt_classic_test_set_peer_clock_drift_ppm(peer_drift, 5000);
+    handle = bt_classic_test_remote_connect(peer_drift);
+    ASSERT_TRUE(handle >= 0, "drift: incoming link up");
+    n = bt_gatt_test_b2h_pop(ev, sizeof(ev));
+    ASSERT_TRUE(n >= 13 && ev[0] == 0x03, "drift: connection complete");
+    bt_classic_test_tick_slots(1000);
+    { uint8_t c[13];
+      c[0] = 0x03; c[1] = 0x08; c[2] = 10;
+      c[3] = (uint8_t)(handle & 0xFF); c[4] = (uint8_t)(handle >> 8);
+      c[5] = 0xA0; c[6] = 0x0F; c[7] = 0xD0; c[8] = 0x07;
+      c[9] = 0x04; c[10] = 0; c[11] = 0; c[12] = 0;
+      ASSERT_EQ(13, bt_gatt_test_hci_cmd(c, 13), "drift: sniff queued");
+      ASSERT_TRUE(btlink2_expect_cc(ev, sizeof(ev), 0x0803, 0x00) >= 0,
+                  "drift: sniff CC ok");
+      n = bt_gatt_test_b2h_pop(ev, sizeof(ev));
+      ASSERT_TRUE(n == 8 && ev[0] == 0x14 && ev[5] == 0x02,
+                  "drift: mode change sniff"); }
+    ASSERT_EQ(0, bt_classic_test_power_info(handle, &pinfo), "drift: info");
+    ASSERT_EQ(5000, pinfo.clk_drift_ppm, "drift: ppm snapshot at alloc");
+    ASSERT_EQ(1000, pinfo.master_clk_offset, "drift: base offset 500<<1");
+    { uint64_t now = bt_classic_test_slot_counter();
+      uint64_t a1 = pinfo.sniff_next_anchor;
+      uint32_t dsniff = pinfo.sniff_dsniff;
+      ASSERT_TRUE(a1 > now, "drift: first anchor in future");
+      /* Tick exactly to the first anchor, then to the second: the
+       * slot spacing must be the drift-shortened ~1990 (2000 clk
+       * slots at +5000ppm), and at the second anchor slot the
+       * drifted master CLK residue must equal the preserved
+       * Dsniff (the drifted schedule, not the undrifted one). */
+      bt_classic_test_tick_slots((uint32_t)(a1 - now));
+      ASSERT_EQ(0, bt_classic_test_power_info(handle, &pinfo), "drift: info 2");
+      ASSERT_TRUE(pinfo.sniff_anchors >= 1, "drift: first anchor fired");
+      { uint64_t a2 = pinfo.sniff_next_anchor;
+        uint64_t spacing = a2 - a1;
+        ASSERT_TRUE(spacing < 2000 && spacing >= 1980,
+                    "drift: anchor spacing shortened by +5000ppm");
+        bt_classic_test_tick_slots((uint32_t)(a2 - a1));
+        ASSERT_EQ(0, bt_classic_test_power_info(handle, &pinfo), "drift: info 3");
+        ASSERT_TRUE(pinfo.sniff_anchors >= 2, "drift: second anchor fired");
+        ASSERT_EQ(0, pinfo.sniff_init2, "drift: init 1 region");
+        ASSERT_EQ(dsniff, pinfo.master_clk27_1 % 2000,
+                  "drift: CLK residue == preserved Dsniff at anchor");
+        /* Live drift application on a sniffing link: clearing the
+         * drift re-anchors on the undrifted schedule (spacing back
+         * to eff) with the accumulated residue folded in. */
+        bt_classic_test_set_peer_clock_drift_ppm(peer_drift, 0);
+        ASSERT_EQ(0, bt_classic_test_power_info(handle, &pinfo), "drift: info 4");
+        ASSERT_EQ(0, pinfo.clk_drift_ppm, "drift: ppm cleared live");
+        { uint64_t now2 = bt_classic_test_slot_counter();
+          uint32_t a_anchor = (pinfo.master_clk27_1 +
+                               (uint32_t)(pinfo.sniff_next_anchor - now2)) & 0x7FFFFFFu;
+          ASSERT_EQ(pinfo.sniff_anchor_phase, a_anchor % 2000,
+                    "drift: re-anchored on undrifted CLK after clear"); } } }
+    btlink2_disconnect(handle, ev, sizeof(ev));
+    PASS();
+}
+
 TEST(test_btlink2_sync_cmd_status_bytes) {
     /* Command Status bytes (0x0F) for the sync-setup family on the
      * immediate-rejection paths: [0F][04][status][01][opcode LE]. */
@@ -33016,6 +33463,119 @@ TEST(test_etm6_itm_stimulus_and_dwt_itm) {
     PASS();
 }
 
+TEST(test_etm6_dwt_action11_pc_value) {
+    /* ACTION=0b11 sampled forms (Armv8-M ARM F1.2.2/F1.2.4): the
+     * membus entry hooks sample the executing instruction's PC
+     * (cpu.r[15]) and the transferred value, so a scripted guest
+     * STR/LDRB emits Data Trace PC Value (+ Data Value) packets
+     * with the sampled bytes asserted exactly. Guest code:
+     *   +0 ldr  r0,[pc,#4]   ; r0 = WATCH (literal at +8)
+     *   +2 movs r1,#0xAB
+     *   +4 str  r1,[r0]      ; sampled store PC
+     *   +6 ldrb r2,[r0]      ; sampled load PC
+     *   +8 .word WATCH */
+    static uint8_t stream[256];
+    const uint32_t CODE = RAM_BASE + 0x3000u;
+    const uint32_t WATCH = RAM_BASE + 0x400u;
+    const uint32_t STORE_PC = CODE + 4u;
+    const uint32_t LOAD_PC = CODE + 6u;
+    reset_cpu();
+    membus_rp2350_mode = 0;
+    coresight_init();
+    set_active_core(0);
+    mem_write32(0x50700000u, 0); /* clear FLUSH */
+    mem_write16(CODE + 0u, 0x4801u);
+    mem_write16(CODE + 2u, 0x21ABu);
+    mem_write16(CODE + 4u, 0x6001u);
+    mem_write16(CODE + 6u, 0x7802u);
+    mem_write32(CODE + 8u, WATCH);
+    mem_write32(WATCH, 0u);
+    mem_write32(0xE0001020u, WATCH); /* COMP0 */
+    mem_write32(0xE0001024u, 0u);    /* MASK0 */
+
+    /* Phase 1: data-address MATCH=0100 ACTION=11 -> PC Value pkt. */
+    mem_write32(0xE0001028u, (2u << 10) | (3u << 4) | 4u); /* DATAVSIZE=4B */
+    mem_write32(0xE0000E80u, 1u | (1u << 3)); /* ITMENA|TXENA */
+    cpu.r[15] = CODE; cpu_step(); cpu_step(); cpu_step(); /* through STR */
+    { uint32_t f0 = mem_read32(0xE0001028u);
+      ASSERT_TRUE(f0 & (1u << 24), "etm6 a11: FUNCTION0.MATCHED set"); }
+    mem_write32(0xE0000E80u, 0u); /* flush */
+    { int slen = etm3_drain_fifo(stream, (int)sizeof(stream));
+      static const uint8_t want[5] = {0x47, 0x04, 0x30, 0x00, 0x20};
+      /* FIFO drains whole words (flush zero-pads the partial word):
+       * assert the packet bytes at stream head, not the padded len. */
+      ASSERT_TRUE(slen >= (int)sizeof(want),
+                  "etm6 a11: PC Value packet present (CMPN0 hdr 0x47)");
+      ASSERT_EQ(0, memcmp(stream, want, sizeof(want)),
+                "etm6 a11: sampled store PC bytes (CODE+4, MATCH=0)");
+      ASSERT_EQ(0xABu, mem_read32(WATCH) & 0xFFu,
+                "etm6 a11: guest STR executed"); }
+
+    /* Phase 2: data-addr-with-value MATCH=1100 ACTION=11 ->
+     * PC Value packet then Data Value packet (write, word). */
+    mem_write32(0xE0001028u, (2u << 10) | (3u << 4) | 0xCu);
+    mem_write32(0xE0000E80u, 1u | (1u << 3));
+    cpu.r[15] = CODE; cpu_step(); cpu_step(); cpu_step();
+    mem_write32(0xE0000E80u, 0u);
+    { int slen = etm3_drain_fifo(stream, (int)sizeof(stream));
+      static const uint8_t want[10] = {0x47, 0x04, 0x30, 0x00, 0x20,
+                                       0x8F, 0xAB, 0x00, 0x00, 0x00};
+      ASSERT_TRUE(slen >= (int)sizeof(want),
+                  "etm6 a11: PC Value + Data Value packets");
+      ASSERT_EQ(0, memcmp(stream, want, sizeof(want)),
+                "etm6 a11: sampled PC then stored value 0xAB word"); }
+
+    /* Phase 3: data-addr-with-value ACTION=10 -> Data Value only. */
+    mem_write32(0xE0001028u, (2u << 10) | (2u << 4) | 0xCu);
+    mem_write32(0xE0000E80u, 1u | (1u << 3));
+    cpu.r[15] = CODE; cpu_step(); cpu_step(); cpu_step();
+    mem_write32(0xE0000E80u, 0u);
+    { int slen = etm3_drain_fifo(stream, (int)sizeof(stream));
+      static const uint8_t want[5] = {0x8F, 0xAB, 0x00, 0x00, 0x00};
+      ASSERT_TRUE(slen >= (int)sizeof(want),
+                  "etm6 a11: ACTION=10 addr-with-value emits Data Value only");
+      ASSERT_EQ(0, memcmp(stream, want, sizeof(want)),
+                "etm6 a11: Data Value hdr 0x8F + value bytes"); }
+
+    /* Phase 4: read side — MATCH=0110 (reads) ACTION=11: the STR is
+     * filtered, the LDRB emits the PC Value packet sampled at the
+     * load instruction (read wrapper samples PC at entry). */
+    mem_write32(0xE0001028u, (2u << 10) | (3u << 4) | 6u);
+    mem_write32(0xE0000E80u, 1u | (1u << 3));
+    cpu.r[15] = CODE; cpu_step(); cpu_step(); cpu_step(); cpu_step();
+    ASSERT_EQ(0xABu, cpu.r[2] & 0xFFu, "etm6 a11: guest LDRB executed");
+    mem_write32(0xE0000E80u, 0u);
+    { int slen = etm3_drain_fifo(stream, (int)sizeof(stream));
+      static const uint8_t want[5] = {0x47, 0x06, 0x30, 0x00, 0x20};
+      ASSERT_TRUE(slen >= (int)sizeof(want),
+                  "etm6 a11: read match emits one PC Value packet");
+      ASSERT_EQ(0, memcmp(stream, want, sizeof(want)),
+                "etm6 a11: sampled load PC bytes (CODE+6)"); }
+
+    /* Phase 5: instruction-address ACTION=11 -> PC Value packet
+     * (CMPN1) via the retire observe, searched in the ETM stream. */
+    mem_write32(0xE0001028u, 0u); /* COMP0 off */
+    mem_write32(0xE0001030u, STORE_PC); /* COMP1 */
+    mem_write32(0xE0001034u, 0u);       /* MASK1 */
+    mem_write32(0xE0001038u, (1u << 10) | (3u << 4) | 2u); /* MATCH=0010 ACTION=11 */
+    etm_write(0xE0041010u, 0u);
+    etm_write(0xE0041004u, 1u); /* ETM on */
+    mem_write32(0xE0000E80u, 1u | (1u << 3));
+    (void)etm3_drain_fifo(stream, (int)sizeof(stream)); /* discard sync */
+    cpu.r[15] = CODE; cpu_step(); cpu_step(); cpu_step();
+    etm_write(0xE0041004u, 0u);
+    mem_write32(0xE0000E80u, 0u);
+    { int slen = etm3_drain_fifo(stream, (int)sizeof(stream));
+      static const uint8_t want[5] = {0x57, 0x04, 0x30, 0x00, 0x20};
+      int found = 0;
+      for (int k = 0; k + 4 < slen; k++)
+          if (!memcmp(stream + k, want, sizeof(want))) found = 1;
+      ASSERT_TRUE(found,
+                  "etm6 a11: inst-addr ACTION=11 PC Value packet (CMPN1) in stream");
+      (void)LOAD_PC; }
+    PASS();
+}
+
 TEST(test_rv_hi_in_qspi_bits) {
     /* RP2350 SIO GPIO_HI_IN top bits carry QSPI/USB pads (SDK
      * sio.h): [27] QSPI_CSN, [26] QSPI_SCK, [31:28] QSPI_SD0-3 —
@@ -34884,6 +35444,499 @@ TEST(test_sdd_stsafe_wrap_lora_issuer_models) {
     PASS();
 }
 
+/* ---- Authenticated-establish TBS framing (STSELib api layer) ---- */
+static const uint8_t test_p256_curve_id[10] = {
+    0x00,0x08,0x2A,0x86,0x48,0xCE,0x3D,0x03,0x01,0x07};
+static const uint8_t test_oid_sha256[9] = {
+    0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x01};
+static const uint8_t test_oid_sha384[9] = {
+    0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x02};
+/* Real STSELib point framing: [curve_id][0x04][Xlen][X][Ylen][Y]. */
+static int test_stsafe_real_point(uint8_t *out, const uint8_t pub[64]) {
+    int o = 0;
+    memcpy(out + o, test_p256_curve_id, 10); o += 10;
+    out[o++] = 0x04;
+    out[o++] = 0; out[o++] = 32; memcpy(out + o, pub, 32); o += 32;
+    out[o++] = 0; out[o++] = 32; memcpy(out + o, pub + 32, 32); o += 32;
+    return o;
+}
+/* Host signer per api/stse_asymmetric_keys_management.c
+ * stse_sign_for_generic_public_key_slot: SHA256(TBS) then ECDSA-sign,
+ * TBS = curve_id || host point || device point (formatted). */
+static void test_stsafe_sign_tbs(const uint8_t devpub[64],
+                                 const uint8_t sign_priv[32],
+                                 uint8_t sig[64]) {
+    uint8_t tbs[10 + 69 + 69];
+    uint8_t hostpub[64];
+    int o = 0;
+    memcpy(hostpub, test_gx, 32);
+    memcpy(hostpub + 32, test_gy, 32);
+    memcpy(tbs + o, test_p256_curve_id, 10); o += 10;
+    tbs[o++] = 0x04; tbs[o++] = 0; tbs[o++] = 32;
+    memcpy(tbs + o, hostpub, 32); o += 32;
+    tbs[o++] = 0; tbs[o++] = 32;
+    memcpy(tbs + o, hostpub + 32, 32); o += 32;
+    tbs[o++] = 0x04; tbs[o++] = 0; tbs[o++] = 32;
+    memcpy(tbs + o, devpub, 32); o += 32;
+    tbs[o++] = 0; tbs[o++] = 32;
+    memcpy(tbs + o, devpub + 32, 32); o += 32;
+    uint8_t digest[32];
+    secureboot_sha256(tbs, (size_t)o, digest);
+    ASSERT_TRUE(sdd_secelem_test_p256_sign(sign_priv, digest, sig),
+                "host TBS signer runs");
+}
+/* Auth tail: [filler][slot][hash_id][Rlen][R][Slen][S]. */
+static int test_stsafe_auth_tail(uint8_t *out, uint8_t slot,
+                                 const uint8_t *oid, int oidlen,
+                                 const uint8_t sig[64]) {
+    int o = 0;
+    out[o++] = 0x00;                        /* filler */
+    out[o++] = slot;
+    out[o++] = (uint8_t)(oidlen >> 8); out[o++] = (uint8_t)oidlen;
+    if (oidlen > 0) { memcpy(out + o, oid, (size_t)oidlen); o += oidlen; }
+    out[o++] = 0; out[o++] = 32; memcpy(out + o, sig, 32); o += 32;
+    out[o++] = 0; out[o++] = 32; memcpy(out + o, sig + 32, 32); o += 32;
+    return o;
+}
+
+TEST(test_sdd_stsafe_auth_establish_tbs) {
+    sdd_init();
+    int idx = sdd_create_stsafe(0, 0x34);
+    ASSERT_TRUE(idx >= 0, "stsafe created");
+    sdd_device_t *d = &sdd_registry.devices[idx];
+    uint8_t resp[300];
+    uint8_t st = 0xFF;
+    int n;
+    uint8_t priv1[32] = {0}, priv2[32] = {0};
+    priv1[31] = 1; priv2[31] = 2;
+    uint8_t hostpub[64];
+    memcpy(hostpub, test_gx, 32);
+    memcpy(hostpub + 32, test_gy, 32);
+    ASSERT_TRUE(sdd_secelem_test_p256_pubkey(priv1, resp), "pubkey(1) runs");
+    ASSERT_EQ(0, memcmp(resp, hostpub, 64), "pubkey(1) == G");
+
+    /* WRITE_PUBLIC_KEY slot0 = G (signer key), real framing. */
+    {
+        uint8_t wp[1 + 79];
+        int o = 0;
+        wp[o++] = 0;
+        o += test_stsafe_real_point(wp + o, hostpub);
+        n = test_stsafe_ext(d, 0x0A, wp, o, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x00, st, "WRITE_PUBLIC_KEY signer slot ok");
+    }
+
+    /* Volatile KEK (ext 0x03): bad-sig rejected before any KEK. */
+    uint8_t devpub[64];
+    test_stsafe_gen_ecdhe(d, devpub, resp, &st);
+    uint8_t sig[64];
+    test_stsafe_sign_tbs(devpub, priv2, sig);     /* wrong signer key */
+    {
+        uint8_t fr[220];
+        int o = test_stsafe_real_point(fr, hostpub);
+        fr[o++] = 0x01;                            /* kdf alg */
+        o += test_stsafe_auth_tail(fr + o, 0, test_oid_sha256, 9, sig);
+        n = test_stsafe_ext(d, 0x03, fr, o, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x02, st, "volatile auth: wrong-signer sig -> INCONSISTENT");
+        uint8_t envz[48] = {0};
+        n = test_stsafe_ext(d, 0x08, envz, 48, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x07, st, "no KEK after rejected auth start -> SESSION_ERR");
+    }
+    /* Good signature: KEK derived, wrapped host-key write succeeds. */
+    test_stsafe_sign_tbs(devpub, priv1, sig);
+    {
+        uint8_t fr[220];
+        int o = test_stsafe_real_point(fr, hostpub);
+        fr[o++] = 0x01;
+        o += test_stsafe_auth_tail(fr + o, 0, test_oid_sha256, 9, sig);
+        n = test_stsafe_ext(d, 0x03, fr, o, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x00, st, "volatile auth START ok (real TBS)");
+        uint8_t shared[32];
+        ASSERT_TRUE(sdd_secelem_test_p256_ecdh(priv1, devpub, shared), "host ecdh");
+        ASSERT_EQ(0, memcmp(shared, devpub, 32), "ECDH(1,dev) x == dev X");
+        uint8_t base[32], wkek[32], info[128];
+        memcpy(info, devpub, 64); memcpy(info + 64, hostpub, 64);
+        test_hkdf_sha256(test_kek_salt, 32, shared, 32, info, 128, base, 32);
+        uint8_t wi[3] = {0x10, 0x11, 0x01};
+        test_hkdf_sha256(test_kek_salt, 32, base, 32, wi, 3, wkek, 32);
+        uint8_t plain[40];
+        memset(plain, 0, sizeof(plain));
+        for (int i = 0; i < 16; i++) plain[4 + i] = (uint8_t)(0x10 + i);
+        for (int i = 0; i < 16; i++) plain[20 + i] = (uint8_t)(0x20 + i);
+        plain[36] = 0x80;
+        uint8_t env2[48];
+        ASSERT_TRUE(sdd_secelem_test_aes_kw_wrap(wkek, 32, plain, 40, env2),
+                    "hostkey kw wrap");
+        n = test_stsafe_ext(d, 0x08, env2, 48, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x00, st, "wrapped host key under TBS-auth KEK ok");
+        n = test_stsafe_ext(d, 0x06, NULL, 0, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x00, st, "STOP_VOLATILE_KEK ok");
+    }
+    /* Hash-id enforcement: SHA-384 claim with SHA-256-signed TBS. */
+    {
+        uint8_t fr[220];
+        int o = test_stsafe_real_point(fr, hostpub);
+        fr[o++] = 0x01;
+        o += test_stsafe_auth_tail(fr + o, 0, test_oid_sha384, 9, sig);
+        n = test_stsafe_ext(d, 0x03, fr, o, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x02, st, "hash-id mismatch (384 claim, 256 sig) rejected");
+    }
+    /* Empty hash-id (Ed25519 form) rejected on P-256 slots. */
+    {
+        uint8_t fr[220];
+        int o = test_stsafe_real_point(fr, hostpub);
+        fr[o++] = 0x01;
+        o += test_stsafe_auth_tail(fr + o, 0, NULL, 0, sig);
+        n = test_stsafe_ext(d, 0x03, fr, o, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x0C, st, "empty hash-id -> WRONG_KEY_TYPE");
+    }
+    /* Trailing byte after S rejected. */
+    {
+        uint8_t fr[220];
+        int o = test_stsafe_real_point(fr, hostpub);
+        fr[o++] = 0x01;
+        o += test_stsafe_auth_tail(fr + o, 0, test_oid_sha256, 9, sig);
+        fr[o++] = 0xFF;
+        n = test_stsafe_ext(d, 0x03, fr, o, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x02, st, "trailing byte after signature rejected");
+    }
+    /* Unknown signer slot rejected. */
+    {
+        uint8_t fr[220];
+        int o = test_stsafe_real_point(fr, hostpub);
+        fr[o++] = 0x01;
+        o += test_stsafe_auth_tail(fr + o, 5, test_oid_sha256, 9, sig);
+        n = test_stsafe_ext(d, 0x03, fr, o, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x0A, st, "empty signer slot -> KEY_NOT_FOUND");
+    }
+
+    /* ESTABLISH_SYMMETRIC_KEYS (ext 0x04) authenticated + CONFIRM. */
+    test_stsafe_gen_ecdhe(d, devpub, resp, &st);
+    test_stsafe_sign_tbs(devpub, priv1, sig);
+    {
+        uint8_t fr[220];
+        int o = test_stsafe_real_point(fr, hostpub);
+        fr[o++] = 0x02;                            /* alg establish-sym */
+        o += test_stsafe_auth_tail(fr + o, 0, test_oid_sha256, 9, sig);
+        n = test_stsafe_ext(d, 0x04, fr, o, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x00, st, "establish-sym auth ok (real TBS)");
+        uint8_t shared[32], okm[48];
+        ASSERT_TRUE(sdd_secelem_test_p256_ecdh(priv1, devpub, shared), "est ecdh");
+        static const uint8_t kt_info[2] = {0x12, 0x13};
+        test_hkdf_sha256(test_kek_salt, 32, shared, 32, kt_info, 2, okm, 48);
+        uint8_t rec[8] = {0, 6, 0, 3, 0, 2, 0, 0};  /* len6 lock0 slot3 AES128 mode2 */
+        uint8_t full[16], cf[16];
+        ASSERT_TRUE(sdd_secelem_test_aes_cmac(okm, 32, rec, 8, full), "confirm cmac");
+        memcpy(cf, full, 8); memcpy(cf + 8, rec, 8);
+        n = test_stsafe_ext(d, 0x05, cf, 16, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x00, st, "CONFIRM after auth establish ok");
+        /* Installed key = OKM[32:48]: ECB FIPS plaintext check. */
+        static const uint8_t pt16[16] = {0x00,0x11,0x22,0x33,0x44,0x55,0x66,0x77,
+                                         0x88,0x99,0xaa,0xbb,0xcc,0xdd,0xee,0xff};
+        uint8_t expect[16];
+        ASSERT_TRUE(sdd_secelem_test_aes_ecb(okm + 32, 16, pt16, expect, 0), "expect ecb");
+        uint8_t enc[18] = {0x02, 3};
+        memcpy(enc + 2, pt16, 16);
+        n = test_stsafe_cmd2(d, 0x1B, enc, 18, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x00, st, "ECB under confirmed key ok");
+        ASSERT_EQ(0, memcmp(resp, expect, 16), "confirmed key == OKM segment");
+    }
+
+    /* ESTABLISH_HOST_KEY_V2 (ext 0x18) authenticated, AES-128. */
+    test_stsafe_gen_ecdhe(d, devpub, resp, &st);
+    test_stsafe_sign_tbs(devpub, priv1, sig);
+    {
+        uint8_t fr[220];
+        int o = test_stsafe_real_point(fr, hostpub);
+        fr[o++] = 0x03;                            /* alg */
+        fr[o++] = 0x00;                            /* host key type AES-128 */
+        o += test_stsafe_auth_tail(fr + o, 0, test_oid_sha256, 9, sig);
+        n = test_stsafe_ext(d, 0x18, fr, o, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x00, st, "establish-host-key-v2 auth ok (real TBS)");
+        uint8_t q = 0x47;
+        n = test_stsafe_cmd2(d, 0x14, &q, 1, resp, sizeof(resp), &st);
+        ASSERT_EQ(1, resp[0], "host key present after auth establish");
+        ASSERT_EQ(0, resp[1], "host key type AES-128");
+        /* C-MAC echo under the derived MAC key (counter 0). */
+        uint8_t shared[32], okm[32], info[128];
+        ASSERT_TRUE(sdd_secelem_test_p256_ecdh(priv1, devpub, shared), "hkv2 ecdh");
+        memcpy(info, hostpub, 64); memcpy(info + 64, devpub, 64);
+        test_hkdf_sha256(test_kek_salt, 32, shared, 32, info, 128, okm, 32);
+        uint8_t frame[8] = {0x00, 0x80, 0, 4, 'p', 'i', 'n', 'g'};
+        uint8_t mac[4];
+        test_stsafe_cmac(okm, 0, 0x00, frame, 8, mac);
+        uint8_t pl2[8];
+        memcpy(pl2, "ping", 4); memcpy(pl2 + 4, mac, 4);
+        n = test_stsafe_cmd2(d, 0x80, pl2, 8, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x00, st, "C-MAC echo under auth-established key ok");
+        ASSERT_EQ(0, memcmp(resp, "ping", 4), "echo payload");
+    }
+
+    /* Unauthenticated frames still accepted (legacy curve_len=0 form). */
+    {
+        uint8_t ep[80];
+        uint8_t alg = 0x01;
+        int en = test_stsafe_point_g(ep, &alg, 1);
+        n = test_stsafe_ext(d, 0x03, ep, en, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x00, st, "unauthenticated volatile start still ok");
+    }
+
+    sdd_cleanup();
+    sdd_init();
+    PASS();
+}
+
+TEST(test_sdd_stsafe_perso_structured_tags) {
+    sdd_init();
+    int idx = sdd_create_stsafe(0, 0x34);
+    ASSERT_TRUE(idx >= 0, "stsafe created");
+    sdd_device_t *d = &sdd_registry.devices[idx];
+    uint8_t resp[300];
+    uint8_t st = 0xFF;
+    int n;
+
+    /* 0x4A host-key provisioning ctrl: default zeros, roundtrip,
+     * filler/length rejection (struct in stsafea_host_key_slot.h). */
+    {
+        uint8_t q = 0x4A;
+        n = test_stsafe_cmd2(d, 0x14, &q, 1, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x00, st, "QUERY 0x4A default ok");
+        ASSERT_EQ(2, n, "0x4A len 2");
+        ASSERT_EQ(0, resp[0] | resp[1], "0x4A default zeros");
+        uint8_t put[3] = {0x4A, 0x05, 0xA5};
+        n = test_stsafe_cmd2(d, 0x10, put, 3, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x00, st, "PUT 0x4A ok");
+        n = test_stsafe_cmd2(d, 0x14, &q, 1, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x05, resp[0], "0x4A byte0 roundtrip");
+        ASSERT_EQ(0xA5, resp[1], "0x4A byte1 roundtrip");
+        uint8_t badf[3] = {0x4A, 0x15, 0x00};
+        n = test_stsafe_cmd2(d, 0x10, badf, 3, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x02, st, "PUT 0x4A filler nibble -> INCONSISTENT");
+        uint8_t short1[2] = {0x4A, 0x05};
+        n = test_stsafe_cmd2(d, 0x10, short1, 2, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x02, st, "PUT 0x4A short -> INCONSISTENT");
+        uint8_t long1[4] = {0x4A, 0x05, 0xA5, 0x00};
+        n = test_stsafe_cmd2(d, 0x10, long1, 4, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x02, st, "PUT 0x4A long -> INCONSISTENT");
+        n = test_stsafe_cmd2(d, 0x14, &q, 1, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x05, resp[0], "0x4A unchanged after rejects");
+        ASSERT_EQ(0xA5, resp[1], "0x4A byte1 unchanged after rejects");
+    }
+
+    /* 0x13 private key slot mode (stsafea_set_private_key_slot). */
+    {
+        uint8_t q[2] = {0x13, 1};
+        n = test_stsafe_cmd2(d, 0x14, q, 2, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x10, st, "QUERY 0x13 slot1 before PUT -> ENTRY_NOT_FOUND");
+        uint8_t put[4] = {0x13, 1, 0x00, 0xA4};
+        n = test_stsafe_cmd2(d, 0x10, put, 4, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x00, st, "PUT 0x13 slot1 ok");
+        n = test_stsafe_cmd2(d, 0x14, q, 2, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x00, st, "QUERY 0x13 slot1 ok");
+        ASSERT_EQ(2, n, "0x13 QUERY len");
+        ASSERT_EQ(0x00, resp[0], "0x13 mode0 roundtrip");
+        ASSERT_EQ(0xA4, resp[1], "0x13 mode1 roundtrip");
+        static const struct { uint8_t p[4]; int plen; const char *msg; } bad[] = {
+            {{0x13, 5, 0x00, 0xA4}, 4, "slot5 rejected"},
+            {{0x13, 0xFE, 0x00, 0xA4}, 4, "slot 0xFE rejected"},
+            {{0x13, 1, 0x02, 0xA4}, 4, "mode0 filler rejected"},
+            {{0x13, 1, 0x01, 0xA4}, 4, "mode0 change_right on PUT rejected"},
+            {{0x13, 1, 0x80, 0xA4}, 4, "static slot ephemeral bit rejected"},
+            {{0x13, 1, 0x00, 0xE4}, 4, "mode1 reserved bit rejected"},
+            {{0x13, 1, 0x00, 0xA5}, 4, "mode1 EdDSA variant rejected"},
+            {{0x13, 1, 0x00, 0xA8}, 4, "mode1 genkey AC=2 reserved rejected"},
+            {{0x13, 1, 0x00, 0x00}, 3, "short PUT rejected"},
+            {{0x13, 0xFF, 0x00, 0x04}, 4, "ephemeral slot without eph bit rejected"},
+            {{0x13, 0xFF, 0x80, 0x84}, 4, "ephemeral slot establish bit rejected"},
+        };
+        for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+            const uint8_t *bp = bad[i].p;
+            n = test_stsafe_cmd2(d, 0x10, bp, bad[i].plen, resp, sizeof(resp), &st);
+            ASSERT_EQ(0x02, st, bad[i].msg);
+        }
+        uint8_t putff[4] = {0x13, 0xFF, 0x80, 0x04};
+        n = test_stsafe_cmd2(d, 0x10, putff, 4, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x00, st, "PUT 0x13 ephemeral (genkey AC only) ok");
+        q[1] = 0xFF;
+        n = test_stsafe_cmd2(d, 0x14, q, 2, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x80, resp[0], "0x13 ephemeral mode0 roundtrip");
+        ASSERT_EQ(0x04, resp[1], "0x13 ephemeral mode1 roundtrip");
+        q[1] = 1;
+        n = test_stsafe_cmd2(d, 0x14, q, 2, resp, sizeof(resp), &st);
+        ASSERT_EQ(0xA4, resp[1], "0x13 slot1 unchanged after rejects");
+    }
+
+    /* 0x11 product data: mask-id subtag factory-only, other records
+     * structured roundtrip. */
+    {
+        uint8_t putmask[6] = {0x11, 0x01, 3, 'a', 'b', 'c'};
+        n = test_stsafe_cmd2(d, 0x10, putmask, 6, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x11, st, "PUT product subtag 0x01 -> AC_NOT_SATISFIED");
+        uint8_t puttrunc[4] = {0x11, 0x07, 4, 'a'};
+        n = test_stsafe_cmd2(d, 0x10, puttrunc, 4, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x02, st, "PUT product truncated record -> INCONSISTENT");
+        uint8_t put7[6] = {0x11, 0x07, 3, 'x', 'y', 'z'};
+        n = test_stsafe_cmd2(d, 0x10, put7, 6, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x00, st, "PUT product subtag 7 ok");
+        uint8_t q7[2] = {0x11, 0x07};
+        n = test_stsafe_cmd2(d, 0x14, q7, 2, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x00, st, "QUERY product subtag 7 ok");
+        ASSERT_EQ(5, n, "product record len");
+        ASSERT_EQ(0, memcmp(resp, "\x07\x03xyz", 5), "product record roundtrip");
+        uint8_t q9[2] = {0x11, 0x09};
+        n = test_stsafe_cmd2(d, 0x14, q9, 2, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x10, st, "QUERY product unknown subtag -> ENTRY_NOT_FOUND");
+        uint8_t q1[2] = {0x11, 0x01};
+        n = test_stsafe_cmd2(d, 0x14, q1, 2, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x00, st, "QUERY mask id still factory");
+        ASSERT_EQ(0, memcmp(resp + 2, "STA120", 6), "mask id intact");
+    }
+
+    /* Opaque remainder still roundtrips generically (documented at
+     * stsafe_tag_generic): 0x04 master key table, 0x45 patch counter. */
+    {
+        uint8_t put4[9] = {0x04, 1, 2, 3, 4, 5, 6, 7, 8};
+        n = test_stsafe_cmd2(d, 0x10, put4, 9, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x00, st, "PUT generic 0x04 ok");
+        uint8_t q4 = 0x04;
+        n = test_stsafe_cmd2(d, 0x14, &q4, 1, resp, sizeof(resp), &st);
+        ASSERT_EQ(8, n, "generic 0x04 len");
+        ASSERT_EQ(0, memcmp(resp, "\x01\x02\x03\x04\x05\x06\x07\x08", 8),
+                  "generic 0x04 roundtrip");
+        uint8_t put45[5] = {0x45, 0xDE, 0xAD, 0xBE, 0xEF};
+        n = test_stsafe_cmd2(d, 0x10, put45, 5, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x00, st, "PUT generic 0x45 ok");
+        uint8_t q45 = 0x45;
+        n = test_stsafe_cmd2(d, 0x14, &q45, 1, resp, sizeof(resp), &st);
+        ASSERT_EQ(0, memcmp(resp, "\xDE\xAD\xBE\xEF", 4), "generic 0x45 roundtrip");
+        uint8_t unk = 0x55;
+        n = test_stsafe_cmd2(d, 0x10, &unk, 1, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x10, st, "PUT unknown tag -> ENTRY_NOT_FOUND");
+        n = test_stsafe_cmd2(d, 0x14, &unk, 1, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x10, st, "QUERY unknown tag -> ENTRY_NOT_FOUND");
+    }
+
+    sdd_cleanup();
+    sdd_init();
+    PASS();
+}
+
+TEST(test_sdd_stsafe_wrap_lora_issuer_bounds) {
+    sdd_init();
+    int idx = sdd_create_stsafe(0, 0x34);
+    ASSERT_TRUE(idx >= 0, "stsafe created");
+    sdd_device_t *d = &sdd_registry.devices[idx];
+    uint8_t resp[600];
+    uint8_t st = 0xFF;
+    int n;
+
+    /* Deterministic wrap key slot3 = 00..0f (ECB provisioning). */
+    {
+        uint8_t prov[22];
+        uint8_t info[6] = {0x00, 0x03, 0x00, 0x02, 0x00, 0x00};
+        memcpy(prov, info, 6);
+        for (int i = 0; i < 16; i++) prov[6 + i] = (uint8_t)i;
+        n = test_stsafe_ext(d, 23, prov, 22, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x00, st, "provision wrap slot3");
+    }
+    /* Model pin: WRAP(00..0f) == CTR+CMAC8 python oracle, and !=
+     * RFC 3394 AES-KW oracle (documented silicon divergence). */
+    {
+        uint8_t wp[17] = {3};
+        static const uint8_t expect_model[24] = {
+            0xc6,0xa0,0x39,0x34,0x83,0x8a,0x5d,0x85,0x67,0x46,0x8b,0x69,
+            0xad,0xc5,0xd6,0x76,0x38,0x4f,0xa5,0xed,0x38,0x5a,0x1e,0x7a};
+        static const uint8_t expect_kw[24] = {
+            0x93,0x5a,0x3e,0xb1,0x01,0xc3,0x4a,0xdd,0x02,0x5e,0x17,0x0b,
+            0x46,0xff,0x0d,0xb2,0x3e,0x5c,0x2f,0xae,0x8c,0xf8,0x37,0x70};
+        for (int i = 0; i < 16; i++) wp[1 + i] = (uint8_t)i;
+        n = test_stsafe_cmd2(d, 0x0E, wp, 17, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x00, st, "WRAP model vector ok");
+        ASSERT_EQ(24, n, "WRAP model len");
+        ASSERT_EQ(0, memcmp(resp, expect_model, 24),
+                  "WRAP == CTR+CMAC8 model (python oracle)");
+        ASSERT_TRUE(memcmp(resp, expect_kw, 24) != 0,
+                    "WRAP != RFC3394 KW (documented divergence)");
+    }
+    /* Boundary overhead: 1 and 480 byte payloads, +8 exactly. */
+    {
+        static const int sizes[2] = {1, 480};
+        uint8_t wp[482], back[600];
+        for (int si = 0; si < 2; si++) {
+            int sz = sizes[si];
+            wp[0] = 3;
+            for (int i = 0; i < sz; i++) wp[1 + i] = (uint8_t)(i * 7 + 1);
+            n = test_stsafe_cmd2(d, 0x0E, wp, 1 + sz, resp, sizeof(resp), &st);
+            ASSERT_EQ(0x00, st, "WRAP boundary ok");
+            ASSERT_EQ(sz + 8, n, "WRAP boundary overhead exactly 8");
+            uint8_t uw[490];
+            uw[0] = 3;
+            memcpy(uw + 1, resp, (size_t)n);
+            n = test_stsafe_cmd2(d, 0x0F, uw, 1 + sz + 8, back, sizeof(back), &st);
+            ASSERT_EQ(0x00, st, "UNWRAP boundary ok");
+            ASSERT_EQ(sz, n, "UNWRAP boundary len");
+            ASSERT_EQ(0, memcmp(back, wp + 1, (size_t)sz), "boundary roundtrip");
+        }
+        /* 481 > STSELib sender max (480) and empty payload rejected. */
+        wp[0] = 3;
+        memset(wp + 1, 0x5A, 481);
+        n = test_stsafe_cmd2(d, 0x0E, wp, 482, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x02, st, "WRAP 481B -> INCONSISTENT");
+        n = test_stsafe_cmd2(d, 0x0E, wp, 1, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x02, st, "WRAP empty -> INCONSISTENT");
+        /* Unwrap oversize: wrapped 489 > 488 max. */
+        uint8_t uw2[490];
+        uw2[0] = 3;
+        memset(uw2 + 1, 0xA5, 489);
+        n = test_stsafe_cmd2(d, 0x0F, uw2, 490, back, sizeof(back), &st);
+        ASSERT_EQ(0x02, st, "UNWRAP 489B wrapped -> INCONSISTENT");
+    }
+    /* LoRaWAN 1.0 derivation-block primitives (python AES-ECB oracle;
+     * model framing, see DERIVE_LORA_KEY comment): AppKey =
+     * 00 11 .. ff; block = type||AppNonce 112233||NetID 000013||
+     * DevNonce AABB||pad7. */
+    {
+        uint8_t prov[22];
+        uint8_t info[6] = {0x00, 0x00, 0x00, 0x02, 0x00, 0x00};
+        memcpy(prov, info, 6);
+        for (int i = 0; i < 16; i++) prov[6 + i] = (uint8_t)(i * 0x11);
+        n = test_stsafe_ext(d, 23, prov, 22, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x00, st, "provision LoRa AppKey slot0");
+        static const uint8_t nwkskey[16] = {0xac,0xd3,0x47,0x80,0x43,0xe0,0xc8,0x8a,
+                                            0x0c,0x14,0x98,0x36,0x04,0x78,0x95,0x27};
+        static const uint8_t appskey[16] = {0x16,0x1d,0x2d,0xe2,0x9e,0xf2,0x9f,0x4a,
+                                            0x31,0x15,0xc1,0xde,0xdc,0x10,0x36,0x4a};
+        uint8_t lp[17];
+        lp[0] = 0;
+        lp[1] = 0x01; lp[2] = 0x11; lp[3] = 0x22; lp[4] = 0x33;
+        lp[5] = 0x00; lp[6] = 0x00; lp[7] = 0x13; lp[8] = 0xAA; lp[9] = 0xBB;
+        memset(lp + 10, 0, 7);
+        n = test_stsafe_cmd2(d, 0x08, lp, 17, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x00, st, "LoRa block 0x01 ok");
+        ASSERT_EQ(0, memcmp(resp, nwkskey, 16), "LoRaWAN 1.0 NwkSKey block oracle");
+        lp[1] = 0x02;
+        n = test_stsafe_cmd2(d, 0x08, lp, 17, resp, sizeof(resp), &st);
+        ASSERT_EQ(0, memcmp(resp, appskey, 16), "LoRaWAN 1.0 AppSKey block oracle");
+        lp[0] = 7;
+        n = test_stsafe_cmd2(d, 0x08, lp, 17, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x0A, st, "LoRa empty slot -> KEY_NOT_FOUND");
+    }
+    /* Issuer model: off-curve peer point rejected with INVALID_PUB. */
+    {
+        uint8_t pl[100];
+        int o = 0;
+        pl[o++] = 0;
+        pl[o++] = 0; pl[o++] = 32; memset(pl + o, 0, 32); o += 32;
+        pl[o++] = 0; pl[o++] = 32; memset(pl + o, 0, 32); o += 32;
+        memset(pl + o, 0x42, 24); o += 24;
+        n = test_stsafe_cmd2(d, 0x0B, pl, o, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x19, st, "issuer envelope (0,0) peer -> INVALID_PUB");
+    }
+
+    sdd_cleanup();
+    sdd_init();
+    PASS();
+}
+
 TEST(test_sdd_atecc608_encrypted_write_known_tempkey) {
     sdd_init();
     int idx = sdd_create_atecc608(0, 0x60);
@@ -35380,6 +36433,9 @@ int main(void) {
     RUN_TEST(test_sdd_stsafe_perso_structured);
     RUN_TEST(test_sdd_stsafe_mac_hmac_distinguisher);
     RUN_TEST(test_sdd_stsafe_wrap_lora_issuer_models);
+    RUN_TEST(test_sdd_stsafe_auth_establish_tbs);
+    RUN_TEST(test_sdd_stsafe_perso_structured_tags);
+    RUN_TEST(test_sdd_stsafe_wrap_lora_issuer_bounds);
     RUN_TEST(test_sdd_atecc608_encrypted_write_known_tempkey);
     RUN_TEST(test_sdd_tpm_encrypt_decrypt_xor);
     RUN_TEST(test_sdd_secelem_rng_entropy);
@@ -35961,6 +37017,7 @@ int main(void) {
     RUN_TEST(test_etm2_formatter_timestamp_traceinfo);
     RUN_TEST(test_etm2_overflow_unknown_cc_and_hsync);
     RUN_TEST(test_etm2_stall_on_fifo_full);
+    RUN_TEST(test_dual_core_step_quantum);
     RUN_TEST(test_etm2_rom_intercept_and_wfi);
     RUN_TEST(test_misc2_force_ns_coproc_dcp_rcp);
     RUN_TEST(test_misc2_sg_force_core_ns);
@@ -36001,6 +37058,7 @@ int main(void) {
     RUN_TEST(test_bt54_reconf_open_config_dance);
     RUN_TEST(test_bt54_sniff_master_clk_offset);
     RUN_TEST(test_bt54_clk_offset_update_and_day_wrap);
+    RUN_TEST(test_bt54_fhs_offset_and_drift);
     RUN_TEST(test_btlink2_extwin_negotiation_range);
     RUN_TEST(test_btlink2_ext_ctrl_frame_roundtrip);
     RUN_TEST(test_btlink2_ext_streaming_zero);
@@ -36066,6 +37124,7 @@ int main(void) {
     RUN_TEST(test_etm6_arm_el_context_packets);
     RUN_TEST(test_etm6_bb1_compression_and_atoms);
     RUN_TEST(test_etm6_itm_stimulus_and_dwt_itm);
+    RUN_TEST(test_etm6_dwt_action11_pc_value);
     RUN_TEST(test_rv_powman_qspi_pad_live_sampling);
     RUN_TEST(test_rv_powman_bod_supply_comparator);
     RUN_TEST(test_trng_ehr_stream);
@@ -36143,6 +37202,7 @@ int main(void) {
     RUN_TEST(test_dcp_pefd_classify);
     RUN_TEST(test_coproc_absent_and_ldc);
     RUN_TEST(test_rcp_delay_sampling);
+    RUN_TEST(test_rcp_delay_abandonment);
     RUN_TEST(test_dcp_fma_softfp);
     RUN_TEST(test_m33_sau_sfsr_sfar_idau);
     RUN_TEST(test_tz_ns_data_fault_escalation);
@@ -36158,6 +37218,7 @@ int main(void) {
     RUN_TEST(test_tz_ns_gates_block_dcp_rcp);
     RUN_TEST(test_rv_block_csr_imm);
     RUN_TEST(test_rv_accessctrl_endpoints);
+    RUN_TEST(test_rv_user_mode_sio_banking);
     END_CATEGORY("Merged agent tests");
 
     BEGIN_CATEGORY("expect-bkpt and capstone (gap-fixes)");

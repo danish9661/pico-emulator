@@ -625,6 +625,8 @@ typedef struct {
     int data_len;
     int gpio_val;
     int fired;
+    int drip_idx;        /* uart bytes released so far */
+    uint32_t drip_next_us; /* guest-time of next uart byte release */
 } script_event_t;
 
 static script_event_t *script_events = NULL;
@@ -661,9 +663,12 @@ int script_init(const char *path) {
             /* Parse string: strip quotes, handle \n */
             int di = 0;
             int in_str = 0;
-            for (int i = 0; arg[i] && di < 255; i++) {
+            for (int i = 0; i < 255 && arg[i]; i++) {
                 if (arg[i] == '"') { in_str = !in_str; continue; }
-                if (arg[i] == '\\' && arg[i+1] == 'n') { ev->data[di++] = '\r'; i++; continue; }
+                /* \n is LF (the documented newline; it used to emit
+                 * CR, which silently broke line protocols that key
+                 * on LF — e.g. SliderMC's banner-unlock LF). */
+                if (arg[i] == '\\' && arg[i+1] == 'n') { ev->data[di++] = '\n'; i++; continue; }
                 if (arg[i] == '\\' && arg[i+1] == 'r') { ev->data[di++] = '\r'; i++; continue; }
                 ev->data[di++] = (uint8_t)arg[i];
             }
@@ -687,15 +692,33 @@ void script_poll(uint32_t elapsed_us) {
 
     for (int i = 0; i < script_event_count; i++) {
         script_event_t *ev = &script_events[i];
-        if (ev->fired || elapsed_us < ev->time_us) continue;
-        ev->fired = 1;
-
-        if (ev->type == 0) {
-            for (int d = 0; d < ev->data_len; d++) {
-                uart_rx_push(ev->channel, ev->data[d]);
-            }
-        } else if (ev->type == 1) {
+        if (ev->type == 1) {
+            if (ev->fired || elapsed_us < ev->time_us) continue;
+            ev->fired = 1;
             gpio_set_input_pin((uint8_t)ev->channel, (uint8_t)ev->gpio_val);
+        } else if (ev->type == 0) {
+            /* UART bytes drip at a fixed 115200-baud pace (87us per
+             * byte, guest time) instead of bursting into the 16-deep
+             * PL011 RX FIFO in one poll: an instant burst silently
+             * drops every byte past the FIFO depth (a 17+ byte line
+             * arriving faster than the guest task drains it was
+             * truncated/corrupted — the failure that forced host-side
+             * stdin-drip drivers for line protocols). Paced bytes
+             * also retry while the FIFO is full. */
+            if (!ev->fired) {
+                if (elapsed_us < ev->time_us) continue;
+                ev->fired = 1;
+                ev->drip_idx = 0;
+                ev->drip_next_us = elapsed_us;
+            }
+            while (ev->drip_idx < ev->data_len &&
+                   elapsed_us >= ev->drip_next_us) {
+                if (!uart_rx_push(ev->channel,
+                                  ev->data[ev->drip_idx]))
+                    break; /* FIFO full: retry next poll */
+                ev->drip_idx++;
+                ev->drip_next_us += 87;
+            }
         }
     }
 }
@@ -1843,7 +1866,7 @@ static uint32_t dwt_ctrl_st[2];
 /* ITM register state (0xE0000000 window, model below by dwt_write). */
 static uint32_t itm_ter[2], itm_tpr[2], itm_tcr[2], itm_itctrl[2];
 static int dwt_itm_armed[2];
-static int dwt_itm_any_armed;
+int dwt_itm_any_armed; /* extern: membus/cpu.c hot-path gate (devtools.h) */
 static etm_enc_t etm_enc[2];
 static int etm_on[2];
 static int etm_overflow_pending;
@@ -2322,8 +2345,10 @@ uint32_t coresight_trace_fifo_level(void) {
  *   actions) at the ITM window 0xE0000000, not this ETM FIFO;
  *   the minimal ITM window + ACTION=0b10 DWT->ITM Match packets
  *   are modelled (see the ITM window comment at dwt_write);
- *   ACTION=0b11 PC-Value/Data-Address/Data-Value packets remain
- *   unmodelled (no PC/value sampling hook — see there).
+ *   ACTION=0b11 PC-Value/Data-Value packets are modelled too
+ *   (PC/value sampled at the membus entry hooks — see there);
+ *   linked limit-pair Data Address packets and cycle-counter
+ *   forms remain unmodelled (reasons there).
  *   Design sketch if a generic-ETMv4 data mode is ever wanted
  *   as an explicit deviation: TRCIDR2 DASIZE=4 + TRCDATA=1,
  *   CONFIGR.DA storage, TRCVDCTLR EVENT/SPREL/PCREL storage,
@@ -3023,6 +3048,7 @@ static int etm_is_direct_branch(uint16_t up, uint16_t lo, int is32) {
  * (pc & ~mask) == (COMPn & ~mask), mask = grains of 2^n-1 low bits.
  * A match also sets FUNCTIONn.MATCHED (bit24, cleared on read). */
 static void itm_emit_dwt_match_pkt(int core, int n); /* ITM window below */
+static void itm_emit_dwt_pc_value_pkt(int core, int n, uint32_t pc);
 
 static int dwt_match_inst(int core, uint32_t pc, int n) {
     uint32_t f = dwt_func[core][n];
@@ -3105,13 +3131,20 @@ static void etm_eval_events(int core, uint32_t pc, uint32_t cycles) {
     for (int n = 0; n < 4; n++) pe[n] = dwt_match_inst(core, pc, n);
     /* DWT->ITM forwarding (TXENA): an Armv8-M instruction-address
      * comparator (MATCH=0b0010) with ACTION=0b10 emits a Data Trace
-     * Match packet to the ITM stream on match. Subset limits are in
-     * the ITM window comment (rides this ETM observe hook). */
+     * Match packet to the ITM stream on match; ACTION=0b11 emits a
+     * Data Trace PC Value packet carrying this instruction's PC
+     * (documented deviation: the RCNHN valid-combination table does
+     * not list single Instruction-Address + ACTION11 — only the
+     * Limit/Cycle/Data-Address types — but the sampled-PC form is
+     * modelled here as silicon-decodable; see the ITM window
+     * comment). Rides this ETM observe hook (subset limits there). */
     if (dwt_itm_any_armed && dwt_itm_armed[core]) {
         for (int n = 0; n < 4; n++) {
             uint32_t f = dwt_func[core][n];
             if (pe[n] && (f & 0xFu) == 2u && ((f >> 4) & 3u) == 2u)
                 itm_emit_dwt_match_pkt(core, n);
+            else if (pe[n] && (f & 0xFu) == 2u && ((f >> 4) & 3u) == 3u)
+                itm_emit_dwt_pc_value_pkt(core, n, pc);
         }
     }
     /* Reduced-function counter0: decrement by this instruction's
@@ -3909,12 +3942,33 @@ void dwt_write(uint32_t addr, uint32_t val) {
  *       MASKn low-bits grain applied to COMPn as in
  *       dwt_match_inst; access-type filters 0101=writes-only,
  *       0110=reads-only.
- *   ACTION=0b11 forms (PC Value / Data Address / Data Value
- *   packets) and MATCH=0b11xx data-address-with-value are NOT
- *   emitted: they need the accessing instruction's PC and the
- *   transferred value at a point the membus entry hooks do not
- *   reliably have (same blocker as ETM data trace) — documented,
- *   and no ID readback is changed to pretend otherwise.
+ *   ACTION=0b11 forms ARE emitted (sampled at the membus entry
+ *   hooks, which now capture the accessing instruction's PC —
+ *   cpu.r[15], held at the executing instruction by cpu_step and
+ *   sampled there for reads by post-access wrappers — and the
+ *   transferred value): data-address ACTION=0b11 -> PC Value
+ *   packet (F1.2.4 Long); data-address-with-value (MATCH=0b11xx)
+ *   ACTION=0b10 -> Data Value packet (F1.2.2), ACTION=0b11 ->
+ *   PC Value + Data Value (RCPXW order); instruction-address
+ *   ACTION=0b11 -> PC Value packet at the retire observe (the
+ *   RCNHN table lists ACTION=0b11 PC Value only for the Cycle /
+ *   Instruction-Limit / Data-Address types, so the single
+ *   instruction-address form is a documented deviation modelled
+ *   as the silicon-decodable sampled-PC packet). Remaining
+ *   unmodelled ACTION forms, with reasons: linked range/limit
+ *   pairs (MATCH=0b0011/0b0111/0b1111 and linked data value
+ *   0b1011 — the minimal DWT model has no pair-linking semantics,
+ *   so Data Address packets for Data-Address-Limit comparators
+ *   are not generated); cycle-counter comparators (MATCH=0b0001
+ *   ACTION=0b11 PC Value — no CYCCNT comparator source is
+ *   modelled); data-value comparators (MATCH=0b10xx — value
+ *   comparison against COMPn is not in the minimal model; only
+ *   address matching is). Sampling limits: host (non-guest)
+ *   membus accesses sample whatever cpu.r[15] last held; dual-core
+ *   direct-RAM paths (mem_*_dual) bypass the observe hooks as
+ *   before; JIT fused blocks are bypassed while DWT->ITM tracing
+ *   is armed (cpu.c, mirroring the ETM gate) so the PC sample
+ *   always comes from the interpreter's per-instruction r[15].
  * - ITM bytes bypass the dual-core ETM funnel staging/arbitration
  *   (etm_out_byte direct path): with both ETMs staging, ITM packets
  *   may overtake staged ETM packets. Single-source streams (the
@@ -3934,8 +3988,19 @@ static void itm_dwt_recompute_armed(void) {
             for (int n = 0; n < 4; n++) {
                 uint32_t f = dwt_func[core][n];
                 uint32_t match = f & 0xFu, action = (f >> 4) & 3u;
-                if (match == 2u && action == 2u) en = 1; /* inst-addr -> Match pkt */
-                if ((match & 0xCu) == 4u && match != 7u && action == 2u) en = 1;
+                /* Single-comparator ACTION=0b10/0b11 forms modelled
+                 * (Armv8-M ARM B14.2.3 Table RCNHN + D1.2.64 ACTION):
+                 * inst-addr -> Match (10) / PC Value (11, deviation:
+                 * RCNHN lists 11 only for the Limit/Cycle/DataAddr
+                 * types; modelled as PC Value — see ITM comment);
+                 * data-addr -> Match (10) / PC Value (11);
+                 * data-addr-with-value -> Data Value (10) /
+                 * PC Value + Data Value (11). */
+                if (match == 2u && (action == 2u || action == 3u)) en = 1;
+                if ((match & 0xCu) == 4u && match != 7u &&
+                    (action == 2u || action == 3u)) en = 1;
+                if ((match & 0xCu) == 0xCu && match != 0xFu &&
+                    (action == 2u || action == 3u)) en = 1;
             }
             armed = en;
         }
@@ -3956,21 +4021,63 @@ static void itm_emit_dwt_match_pkt(int core, int n) {
     dwt_func[core][n] |= (1u << 24); /* MATCHED */
 }
 
-/* Data-address DWT comparator observe (membus entry hooks): emits a
- * Data Trace Match packet on an ACTION=0b10 data-address match when
- * the ITM/DWT trace path is armed. Self-gates on the cached armed
- * flag so the membus hot path pays one branch when unarmed. */
+/* Data Trace PC Value packet, Long form (F1.2.4): header
+ * 0b01 CMPN 0 SH=1 SS=11, byte1 = PC[7:1]<<1 with MATCH=0, then
+ * PC[15:8]/[23:16]/[31:24]. Long is always emitted (Short/Medium
+ * compression relative to COMPn is permitted, not required). */
+static void itm_emit_dwt_pc_value_pkt(int core, int n, uint32_t pc) {
+    etm_out_byte(core, (uint8_t)(0x40u | ((uint32_t)n << 4) | 0x04u | 0x03u));
+    etm_out_byte(core, (uint8_t)(pc & 0xFEu));
+    etm_out_byte(core, (uint8_t)(pc >> 8));
+    etm_out_byte(core, (uint8_t)(pc >> 16));
+    etm_out_byte(core, (uint8_t)(pc >> 24));
+    dwt_func[core][n] |= (1u << 24); /* MATCHED */
+}
+
+/* Data Trace Data Value packet (F1.2.2): header 0b10 CMPN WnR
+ * SH=1 SS(size), payload = DATAVSIZE bytes of the transferred
+ * value starting at the matched address: bytes are taken from the
+ * access value at offset (lo - addr) when the access starts below
+ * the watched range, zero-padded past the access size. */
+static void itm_emit_dwt_data_value_pkt(int core, int n, int is_write,
+                                        uint32_t addr, uint32_t lo,
+                                        uint32_t value, uint32_t size,
+                                        uint32_t dsz) {
+    uint32_t ss = (dsz == 1) ? 1u : (dsz == 2) ? 2u : 3u;
+    etm_out_byte(core, (uint8_t)(0x80u | ((uint32_t)n << 4) |
+                                (is_write ? 0x08u : 0u) | 0x04u | ss));
+    uint32_t shift = (addr < lo) ? (lo - addr) : 0u;
+    for (uint32_t i = 0; i < dsz; i++) {
+        uint32_t byte_idx = shift + i;
+        uint8_t b = (byte_idx < size)
+            ? (uint8_t)(value >> (8u * byte_idx)) : 0u;
+        etm_out_byte(core, b);
+    }
+    dwt_func[core][n] |= (1u << 24); /* MATCHED */
+}
+
+/* Data-address DWT comparator observe (membus entry hooks): emits
+ * Data Trace packets on armed data-address matches. pc/value are
+ * the sampling point added for the ACTION=0b11 forms: pc is the
+ * CPU PC (cpu.r[15]) at the membus entry, value is the transferred
+ * data (write value, or the read result sampled by the read path
+ * wrappers). Self-gates on the cached armed flag (callers also
+ * gate on dwt_itm_any_armed, so when unarmed this is not called). */
 void dwt_observe_data_access(int core, uint32_t addr, uint32_t size,
-                             int is_write) {
+                             int is_write, uint32_t pc, uint32_t value) {
     if (!dwt_itm_any_armed || core < 0 || core > 1 || !dwt_itm_armed[core])
         return;
     for (int n = 0; n < 4; n++) {
         uint32_t f = dwt_func[core][n];
         uint32_t match = f & 0xFu;
-        if ((match & 0xCu) != 4u || match == 7u) continue; /* data-addr only */
-        if (match == 5u && !is_write) continue;           /* writes only */
-        if (match == 6u && is_write) continue;            /* reads only */
-        if (((f >> 4) & 3u) != 2u) continue;              /* ACTION=Match pkt */
+        uint32_t action = (f >> 4) & 3u;
+        int is_data_addr = ((match & 0xCu) == 4u && match != 7u);
+        int is_data_addr_val = ((match & 0xCu) == 0xCu && match != 0xFu);
+        if (!is_data_addr && !is_data_addr_val) continue;
+        uint32_t low2 = match & 3u;
+        if (low2 == 1u && !is_write) continue;   /* writes only */
+        if (low2 == 2u && is_write) continue;    /* reads only */
+        if (action != 2u && action != 3u) continue;
         uint32_t dsz_code = (f >> 10) & 3u;
         if (dsz_code == 3u) continue;                     /* reserved */
         uint32_t dsz = 1u << dsz_code;
@@ -3978,8 +4085,22 @@ void dwt_observe_data_access(int core, uint32_t addr, uint32_t size,
         uint32_t mask = mg ? ((1u << mg) - 1u) : 0u;
         uint32_t lo = dwt_comp[core][n] & ~mask;
         uint32_t hi = lo + dsz;
-        if (addr < hi && lo < addr + size)
-            itm_emit_dwt_match_pkt(core, n);
+        if (!(addr < hi && lo < addr + size)) continue;
+        if (is_data_addr) {
+            /* RCNHN single-comparator row: ACTION10 -> Match packet,
+             * ACTION11 -> PC Value packet. */
+            if (action == 2u)
+                itm_emit_dwt_match_pkt(core, n);
+            else
+                itm_emit_dwt_pc_value_pkt(core, n, pc);
+        } else {
+            /* Data Address With Value: ACTION10 -> Data Value packet,
+             * ACTION11 -> PC Value then Data Value (RCPXW order). */
+            if (action == 3u)
+                itm_emit_dwt_pc_value_pkt(core, n, pc);
+            itm_emit_dwt_data_value_pkt(core, n, is_write, addr, lo,
+                                        value, size, dsz);
+        }
     }
 }
 

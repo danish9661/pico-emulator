@@ -70,6 +70,13 @@ typedef struct {
      * that global around shared-bus SIO accesses. Direct rv_mem_*
      * callers (tests/DMA) may set it explicitly. */
     int current_hart;
+
+    /* Privilege of the access currently being serviced (3 = Machine,
+     * 0 = User; set by the RV cpu wrappers from cpu->privilege,
+     * defaults to Machine). Datasheet SS3.1.1: RISC-V Machine mode
+     * accesses the Secure SIO bank, User mode the Non-secure bank.
+     * SS10.6.2: Machine is the SP security level, User is NSU. */
+    int current_privilege;
 } rv_membus_state_t;
 
 /* Initialize RP2350 memory bus */

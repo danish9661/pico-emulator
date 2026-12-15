@@ -788,8 +788,15 @@ static void aes_cbc_decrypt(const uint8_t *key, int klen, const uint8_t iv[16],
     }
 }
 static void aes_shift_left128(uint8_t x[16], uint8_t msb_out) {
+    /* Left-shift the big-endian 128-bit value: each byte receives
+     * the carry from the next-less-significant byte, so iterate
+     * from the LSB (x[15]) up to the MSB (x[0]). (The previous
+     * forward iteration shifted the wrong way, making every CMAC
+     * in this file differ from SP 800-38B; the two hard-coded
+     * vectors in test_sdd_secelem_aes_cmac_vectors were regenerated
+     * from the standard when this was fixed.) */
     uint32_t carry = 0;
-    for (int i = 0; i < 16; i++) {
+    for (int i = 15; i >= 0; i--) {
         uint32_t nc = x[i] >> 7;
         x[i] = (uint8_t)((x[i] << 1) | carry);
         carry = nc;
@@ -867,6 +874,32 @@ int sdd_secelem_test_aes_kw_wrap(const uint8_t *key, int klen, const uint8_t *in
                                  int len, uint8_t *out) {
     if (!key || !in || !out || len < 0) return 0;
     return se_aes_kw_wrap(key, klen, in, len, out);
+}
+/* Host-side P-256 helpers for suite signer/ECDH clients (in-tree se256
+ * core; sign() draws its ECDSA nonce from a fresh OS-seeded DRBG, so
+ * signatures differ per call like a real host signer). */
+int sdd_secelem_test_p256_pubkey(const uint8_t priv[32], uint8_t pub[64]) {
+    se256_t p;
+    if (!priv || !pub) return 0;
+    se256_from_be(&p, priv);
+    se256_make_pubkey(&p, pub);
+    return 1;
+}
+int sdd_secelem_test_p256_sign(const uint8_t priv[32], const uint8_t digest[32],
+                               uint8_t sig[64]) {
+    se256_t p;
+    se_rng_t rng;
+    if (!priv || !digest || !sig) return 0;
+    se256_from_be(&p, priv);
+    se_rng_seed(&rng);
+    return se256_ecdsa_sign(&p, digest, &rng, sig);
+}
+int sdd_secelem_test_p256_ecdh(const uint8_t priv[32], const uint8_t peer_pub[64],
+                               uint8_t secret[32]) {
+    se256_t p;
+    if (!priv || !peer_pub || !secret) return 0;
+    se256_from_be(&p, priv);
+    return se256_ecdh(&p, peer_pub, secret);
 }
 
 /* ================================================================== */
@@ -2046,9 +2079,15 @@ typedef struct {
     int pw_tries;
     /* Generic perso blob store for PUT_ATTRIBUTE tags (model). */
     uint8_t blob_tag[16];
-    uint8_t blob_data[16][64];
-    uint8_t blob_len[16];
+    uint8_t blob_data[16][256];
+    uint16_t blob_len[16];
     int blob_count;
+    /* Structured perso state (Item 4): host-key provisioning ctrl
+     * (tag 0x4A, 2B struct) and per-slot private-key operation mode
+     * (tag 0x13, [slot][mode0][mode1]; index 5 = slot 0xFF). */
+    uint8_t host_ctrl[2];
+    uint8_t priv_mode[6][2];
+    int priv_mode_valid[6];
     se_rng_t rng;
     /* Host session provisioning */
     int host_present;
@@ -2220,11 +2259,11 @@ static int se256_point_decompress(const uint8_t x_be[32], int odd,
 
 static int stsafe_blob_put(stsafe_state_t *s, uint8_t tag,
                            const uint8_t *data, int len) {
-    if (len > 64) len = 64;
+    if (len > 256) return -1;   /* reject, never silently truncate */
     for (int i = 0; i < s->blob_count; i++) {
         if (s->blob_tag[i] == tag) {
             memcpy(s->blob_data[i], data, (size_t)len);
-            s->blob_len[i] = (uint8_t)len;
+            s->blob_len[i] = (uint16_t)len;
             return 0;
         }
     }
@@ -2232,21 +2271,45 @@ static int stsafe_blob_put(stsafe_state_t *s, uint8_t tag,
     int i = s->blob_count++;
     s->blob_tag[i] = tag;
     memcpy(s->blob_data[i], data, (size_t)len);
-    s->blob_len[i] = (uint8_t)len;
+    s->blob_len[i] = (uint16_t)len;
     return 0;
 }
-/* Subject tags with a defined enum entry but no structured semantics
- * in STSELib headers (services/stsafea/stsafea_put_query.h
- * STSAFEA_SUBJECT_TAG_*): these use the generic blob store. Tags with
- * defined builders (lifecycle 0x08, I2C params 0x0A, password 0x09,
- * host-key slots, key tables, command AC 0x24/0x2A, provisioning ctrl)
- * are handled structurally in PUT_ATTRIBUTE/QUERY below. */
+/* PUT_ATTRIBUTE subject-tag map (STSELib
+ * services/stsafea/stsafea_put_query.h STSAFEA_SUBJECT_TAG_*,
+ * mapped against the current STSELib tree 2026-12):
+ * Structured handlers in PUT_ATTRIBUTE/QUERY below:
+ *   0x08 lifecycle (1B enum), 0x09 password slot, 0x0A I2C params (2B),
+ *   0x11 product data ([subtag][len][data] records; subtag 0x01 mask
+ *       id is factory QUERY-only), 0x13 private key slot
+ *       ([slot][2B operation mode], stsafea_set_private_key_slot),
+ *   0x17/0x47 host key slots, 0x24/0x29/0x2A command AC/enc flags,
+ *   0x4A host-key provisioning ctrl (2B struct,
+ *       stsafea_put_host_key_provisioning_ctrl_fields),
+ *   0x4B symmetric provisioning ctrl. QUERY-only structured tables:
+ *   0x12/0x14/0x23/0x48/0x4C/0x4D.
+ * Generic blob store (defined enum, semantics NOT defined anywhere
+ * public in STSELib — kept opaque per tag, roundtrip only):
+ *   0x01 admin base key slot, 0x02 P1 base key slot retro,
+ *   0x04 master key table, 0x07 local envelope key table (its only
+ *       STSELib use is as a GENERATE_KEY selector in
+ *       stsafea_generate_wrap_unwrap_key, not a PUT format),
+ *   0x0C remaining cache derivation, 0x35 P2 base key slot,
+ *   0x36 PHI P slot, 0x37 PHI C slot, 0x3C P1 base key slot
+ *       (all: enum-name only in stsafea_put_query.h, no struct or
+ *       builder in any STSELib tag),
+ *   0x3F patch parent key, 0x40 patch start, 0x41 patch update,
+ *   0x42 patch finalize, 0x43 patch signature verification key,
+ *   0x44 patch signature configuration flags,
+ *   0x45 patch update command counter, 0x46 patch parent key
+ *       usage limit (stsafea_patch.c is a TODO stub returning
+ *       STSE_SERVICE_INVALID_PARAMETER for every patch service;
+ *       no framing is defined). */
 static int stsafe_tag_generic(uint8_t tag) {
     switch (tag) {
-    case 0x01: case 0x02: case 0x04: case 0x07: case 0x0C: case 0x11:
-    case 0x13: case 0x35: case 0x36: case 0x37: case 0x3C: case 0x3F:
+    case 0x01: case 0x02: case 0x04: case 0x07: case 0x0C:
+    case 0x35: case 0x36: case 0x37: case 0x3C: case 0x3F:
     case 0x40: case 0x41: case 0x42: case 0x43: case 0x44: case 0x45:
-    case 0x46: case 0x4A:
+    case 0x46:
         return 1;
     default:
         return 0;
@@ -2603,27 +2666,100 @@ static int stsafe_parse_point(const uint8_t *pl, int plen, int *off_io,
     return 0;
 }
 
-/* Parse the optional authenticated-establish tail after alg_id:
- * [filler][sig_pub_slot][Rlen][R][Slen][S]. Verifies ECDSA over
- * SHA256(point_bytes) with pub_slots[sigslot]. Returns 0 ok. */
-static uint8_t stsafe_verify_sig_tail(stsafe_state_t *s, const uint8_t *pl,
-                                      int plen, int o, const uint8_t *msg,
-                                      int mlen) {
-    if (plen - o < 1 + 1 + 2 + 32 + 2 + 32) return STS_INCONSISTENT;
-    o += 1;                                     /* filler */
+/* Authenticated-establish signature tail (real STSELib framing):
+ * [filler=0][sig_pub_slot][hash_id][Rlen][R][Slen][S], where hash_id
+ * is [len BE16][OID] per services/stsafea/stsafea_hash.h
+ * (STSAFEA_HASH_ALGO_ID_*; 11B for the 9-byte OIDs, 7B for SHA-1).
+ * The signed TBS is built exactly as in STSELib api layer
+ * (api/stse_symmetric_keys_management.c stse_start_volatile_KEK_session_
+ * authenticated / stse_establish_symmetric_key_authenticated, and
+ * api/stse_symmetric_keys_management.c establish-host-key twin):
+ *   TBS = curve_id (frame bytes, [len][OID])
+ *       || [repr=0x04][Xlen][host X][Ylen][host Y]   (host ECDHE pub)
+ *       || [0x04][0020][device ephemeral X][0020][device ephemeral Y]
+ * signed via stse_sign_for_generic_public_key_slot (api/
+ * stse_asymmetric_keys_management.c): digest = Hash_algo(TBS) per the
+ * hash_oid in the tail, ECDSA-sign that digest. The device ephemeral
+ * is slot 0xFF as set by GENERATE_ECDHE (ext 0x0B), ensured here.
+ * This model is P-256-only: a non-P-256 curve_id, a zero-length
+ * hash_id (the Ed25519 empty-id form in STSELib), or a signature
+ * length other than 32+32 is rejected (STS_WRONG_KEY_TYPE /
+ * STS_INCONSISTENT). Digest->ECDSA z conversion: leftmost 32 bytes
+ * for hashes longer than 256 bits, right-aligned zero-pad for
+ * shorter (FIPS 186-4 leftmost-bits rule for P-256). */
+static uint8_t stsafe_verify_auth_tail(stsafe_state_t *s, const uint8_t *pl,
+                                       int plen, int tail_off,
+                                       int curve_total, int point_end) {
+    static const uint8_t oid_sha1[5] = {0x2B,0x0E,0x03,0x02,0x1A};
+    static const uint8_t oid_sha256[9] = {0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x01};
+    static const uint8_t oid_sha384[9] = {0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x02};
+    static const uint8_t oid_sha512[9] = {0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x03};
+    static const uint8_t oid_sha224[9] = {0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x04};
+    static const uint8_t oid_sha3_256[9] = {0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x08};
+    static const uint8_t oid_sha3_384[9] = {0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x09};
+    static const uint8_t oid_sha3_512[9] = {0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x0A};
+    static const uint8_t p256_curve_id[10] = {0x00,0x08,0x2A,0x86,0x48,0xCE,0x3D,0x03,0x01,0x07};
+    int o = tail_off;
+    if (plen - o < 1 + 1 + 2) return STS_INCONSISTENT;
+    o += 1;                                     /* filler (0 in STSELib) */
     uint8_t slot = pl[o++];
     if (slot > 7 || !s->pub_slots[slot].valid) return STS_KEY_NOT_FOUND;
-    uint32_t rl = rd_be16(pl + o); o += 2;
-    if (rl != 32 || plen - o < 32) return STS_INCONSISTENT;
+    uint32_t hlen = rd_be16(pl + o); o += 2;
+    if (hlen == 0) return STS_WRONG_KEY_TYPE;   /* Ed25519 empty id: not modelled */
+    if (!((hlen == 5) || (hlen == 9)) || plen - o < (int)hlen)
+        return STS_INCONSISTENT;
+    int halgo;                                  /* 0=SHA1 1=256 2=384 3=512 4=224 5=SHA3-256 6=384 7=512 */
+    if (hlen == 5 && memcmp(pl + o, oid_sha1, 5) == 0) halgo = 0;
+    else if (hlen == 9 && memcmp(pl + o, oid_sha256, 9) == 0) halgo = 1;
+    else if (hlen == 9 && memcmp(pl + o, oid_sha384, 9) == 0) halgo = 2;
+    else if (hlen == 9 && memcmp(pl + o, oid_sha512, 9) == 0) halgo = 3;
+    else if (hlen == 9 && memcmp(pl + o, oid_sha224, 9) == 0) halgo = 4;
+    else if (hlen == 9 && memcmp(pl + o, oid_sha3_256, 9) == 0) halgo = 5;
+    else if (hlen == 9 && memcmp(pl + o, oid_sha3_384, 9) == 0) halgo = 6;
+    else if (hlen == 9 && memcmp(pl + o, oid_sha3_512, 9) == 0) halgo = 7;
+    else return STS_INCONSISTENT;
+    o += (int)hlen;
+    if (plen - o < 2 + 32 + 2 + 32) return STS_INCONSISTENT;
     uint8_t sig[64];
+    if (rd_be16(pl + o) != 32) return STS_INCONSISTENT;
+    o += 2;
     memcpy(sig, pl + o, 32); o += 32;
-    uint32_t sl = rd_be16(pl + o); o += 2;
-    if (sl != 32 || plen - o < 32) return STS_INCONSISTENT;
-    memcpy(sig + 32, pl + o, 32);
+    if (rd_be16(pl + o) != 32) return STS_INCONSISTENT;
+    o += 2;
+    memcpy(sig + 32, pl + o, 32); o += 32;
+    if (o != plen) return STS_INCONSISTENT;
+    /* P-256 ECDHE framing only (STSE_NIST_P_256_ID_VALUE,
+     * core/stse_generic_typedef.h; repr 0x04 =
+     * STSE_NIST_BRAINPOOL_POINT_REPRESENTATION_ID). */
+    stsafe_ensure_ephemeral(s);
+    if (curve_total != 10 || memcmp(pl, p256_curve_id, 10) != 0 ||
+        point_end - curve_total < 1 || pl[curve_total] != 0x04)
+        return STS_WRONG_KEY_TYPE;
     {
-        uint8_t digest[32];
-        secureboot_sha256(msg, (size_t)mlen, digest);
-        if (!se256_ecdsa_verify(s->pub_slots[slot].pub, digest, sig))
+        uint8_t tbs[10 + 69 + 69];
+        int tl = 0;
+        memcpy(tbs + tl, pl, (size_t)curve_total); tl += curve_total;
+        memcpy(tbs + tl, pl + curve_total, (size_t)(point_end - curve_total));
+        tl += point_end - curve_total;
+        tbs[tl++] = 0x04;
+        tbs[tl++] = 0; tbs[tl++] = 32;
+        memcpy(tbs + tl, s->slots[5].pub, 32); tl += 32;
+        tbs[tl++] = 0; tbs[tl++] = 32;
+        memcpy(tbs + tl, s->slots[5].pub + 32, 32); tl += 32;
+        uint8_t digest[64];
+        int dlen;
+        if (halgo == 0) { sha1_oneshot(tbs, (size_t)tl, digest); dlen = 20; }
+        else if (halgo == 1) { secureboot_sha256(tbs, (size_t)tl, digest); dlen = 32; }
+        else if (halgo == 2) { sha512_oneshot(tbs, (size_t)tl, 1, digest); dlen = 48; }
+        else if (halgo == 3) { sha512_oneshot(tbs, (size_t)tl, 0, digest); dlen = 64; }
+        else if (halgo == 4) { sha256fam_oneshot(tbs, (size_t)tl, 1, digest); dlen = 28; }
+        else if (halgo == 5) { sha3_oneshot(tbs, (size_t)tl, 32, digest); dlen = 32; }
+        else if (halgo == 6) { sha3_oneshot(tbs, (size_t)tl, 48, digest); dlen = 48; }
+        else { sha3_oneshot(tbs, (size_t)tl, 64, digest); dlen = 64; }
+        uint8_t z[32];
+        if (dlen >= 32) memcpy(z, digest, 32);
+        else { memset(z, 0, 32); memcpy(z + 32 - dlen, digest, (size_t)dlen); }
+        if (!se256_ecdsa_verify(s->pub_slots[slot].pub, z, sig))
             return STS_INCONSISTENT;
     }
     return STS_OK;
@@ -2709,17 +2845,26 @@ static uint8_t stsafe_execute_ext(stsafe_state_t *s, uint8_t cmd,
         int o = 0;
         if (stsafe_parse_point(pl, plen, &o, pub) < 0) return STS_INCONSISTENT;
         if (o >= plen) return STS_INCONSISTENT;
-        uint8_t alg_id = pl[o++];
-        if (o < plen) {
-            /* authenticated variant (model tail): [kdf/filler][sigslot]
-             * [R][S] verified over SHA256(point bytes). The real STSELib
-             * authenticated framing carries a hash-algo id and signs a
-             * TBS of both formatted public keys (api layer); that TBS
-             * verification is not implemented here. */
-            uint8_t vst;
-            if (cmd == 3) o += 1;   /* kdf_algorithm_id byte (volatile kek) */
-            vst = stsafe_verify_sig_tail(s, pl, plen, o, pl, o);
-            if (vst != STS_OK) return vst;
+        {
+            /* Frame layout (STSELib services/stsafea/stsafea_ecc.c
+             * stsafea_start_volatile_KEK_session[_authenticated] and
+             * stsafea_symmetric_key_slots.c
+             * stsafea_establish_symmetric_key[_authenticated]):
+             * unauthenticated ends at the alg/kdf byte (0x01 volatile,
+             * 0x02 establish); authenticated appends
+             * [filler][sigslot][hash_id][Rlen][R][Slen][S] there.
+             * The alg byte value is not enforced (legacy callers in
+             * this suite send 0x00); the TBS signature is. */
+            int curve_total = 2 + (int)rd_be16(pl);
+            int point_end = o;
+            uint8_t alg_id = pl[o++];
+            if (o < plen) {
+                uint8_t vst = stsafe_verify_auth_tail(s, pl, plen, o,
+                                                      curve_total, point_end);
+                if (vst != STS_OK) return vst;
+            }
+            /* stash for the derivation block below via est_alg */
+            s->est_alg = alg_id;
         }
         {
             /* Real derivations per STSELib host-side API
@@ -2748,7 +2893,7 @@ static uint8_t stsafe_execute_ext(stsafe_state_t *s, uint8_t cmd,
             } else {
                 memcpy(s->est_shared, shared, 32);
                 s->est_valid = 1;
-                s->est_alg = alg_id;
+                /* est_alg set from the frame alg byte above */
             }
         }
         return STS_OK;
@@ -3131,7 +3276,11 @@ static uint8_t stsafe_execute_ext(stsafe_state_t *s, uint8_t cmd,
     }
     case 0x18: { /* ESTABLISH_HOST_KEY_V2:
                   * [curve][repr][X][Y][alg_id=0x03][host_key_type]
-                  * (+ authenticated tail, not verified in this model).
+                  * (+ authenticated tail [filler][sigslot][hash_id]
+                  * [Rlen][R][Slen][S] verified as in
+                  * stsafea_establish_host_key_authenticated,
+                  * services/stsafea/stsafea_host_key_slot.c, with the
+                  * same TBS construction as ext 0x03/0x04).
                   * Derivation per STSELib stse_establish_host_key
                   * (api/stse_symmetric_keys_management.c): OKM =
                   * HKDF-SHA256(STSAFEA_KEK_HKDF_SALT, shared_x,
@@ -3143,15 +3292,22 @@ static uint8_t stsafe_execute_ext(stsafe_state_t *s, uint8_t cmd,
         int o = 0;
         if (stsafe_parse_point(pl, plen, &o, pub) < 0 || o >= plen)
             return STS_INCONSISTENT;
-        o += 1;                       /* alg_id (0x03 in STSELib builder) */
         {
+            int curve_total = 2 + (int)rd_be16(pl);
+            int point_end = o;
             int kt = 0;
             se256_t priv;
             uint8_t shared[32], info[128], okm[64];
             int klen;
+            o += 1;                   /* alg_id (0x03 in STSELib builder) */
             if (o < plen) {
-                kt = pl[o];
+                kt = pl[o++];
                 if (kt > 1) return STS_INCONSISTENT;
+            }
+            if (o < plen) {
+                uint8_t vst = stsafe_verify_auth_tail(s, pl, plen, o,
+                                                      curve_total, point_end);
+                if (vst != STS_OK) return vst;
             }
             stsafe_ensure_ephemeral(s);
             se256_from_be(&priv, s->slots[5].priv);
@@ -3351,9 +3507,82 @@ static uint8_t stsafe_execute(stsafe_state_t *s, int ext, uint8_t cmd,
             memcpy(s->i2c_params, pl + 1, 2);
             return STS_OK;
         }
+        if (tag == 0x4A) {        /* host-key provisioning ctrl fields
+                                   * (STSELib
+                                   * stsafea_host_key_provisioning_ctrl_
+                                   * fields_t, services/stsafea/
+                                   * stsafea_host_key_slot.h): 2 bytes,
+                                   * byte0 = wrapped_anonymous:1,
+                                   * plaintext:1, reprovision:1,
+                                   * change_right:1, filler:4 (must be
+                                   * 0); byte1 = wrapped_or_DH_derived_
+                                   * authentication_key. PUT sends the
+                                   * struct as-is (sizeof = 2). */
+            if (plen != 3) return STS_INCONSISTENT;
+            if (pl[1] & 0xF0u) return STS_INCONSISTENT;   /* filler */
+            memcpy(s->host_ctrl, pl + 1, 2);
+            return STS_OK;
+        }
+        if (tag == 0x13) {        /* private key slot operation mode
+                                   * (STSELib stsafea_set_private_key_slot,
+                                   * services/stsafea/
+                                   * stsafea_asymmetric_key_slots.h
+                                   * stsafea_private_key_operation_mode_t):
+                                   * [tag][slot][mode0][mode1].
+                                   * mode0: ephemeral:1, filler:6 (must
+                                   * be 0), change_right:1 (must be 0 on
+                                   * PUT; QUERY returns current state).
+                                   * mode1: key_establishment:1,
+                                   * reserved:1 (must be 0),
+                                   * sig_gen_external:1, sig_gen_int_ext:1,
+                                   * generate_key_AC:2 (0 free, 1 Host-CMAC,
+                                   * 2 reserved, 3 forbidden),
+                                   * EdDSA_variant:2 (must be 0 for the
+                                   * P-256-only model). Bitfield order
+                                   * is MSB-first as documented there.
+                                   * Ephemeral slot 0xFF: only its
+                                   * Generate Key AC may change. */
+            uint8_t slot, m0, m1;
+            int idx;
+            if (plen != 4) return STS_INCONSISTENT;
+            slot = pl[1]; m0 = pl[2]; m1 = pl[3];
+            if (slot == 0xFF) idx = 5;
+            else if (slot <= 4) idx = slot;
+            else return STS_INCONSISTENT;
+            if (m0 & 0x7E) return STS_INCONSISTENT;  /* filler bits6:1 */
+            if (m0 & 0x01) return STS_INCONSISTENT;  /* change_right on PUT */
+            if ((m0 & 0x80u) != (slot == 0xFF ? 0x80u : 0u))
+                return STS_INCONSISTENT;             /* ephemeral bit */
+            if (m1 & 0x40) return STS_INCONSISTENT;  /* reserved bit6 */
+            if (m1 & 0x03) return STS_INCONSISTENT;  /* EdDSA variant must be 0 */
+            if (((m1 >> 2) & 3u) == 2) return STS_INCONSISTENT; /* genkey AC reserved */
+            if (slot == 0xFF && (m1 & 0xB0))
+                return STS_INCONSISTENT;  /* ephemeral: only genkey AC may change */
+            s->priv_mode[idx][0] = m0;
+            s->priv_mode[idx][1] = m1;
+            s->priv_mode_valid[idx] = 1;
+            return STS_OK;
+        }
+        if (tag == 0x11) {        /* product data records
+                                   * [subtag][len][data]: subtag 0x01
+                                   * (STSAFEA_SUB_TAG_MASK_ID, mask id)
+                                   * is factory data — STSELib models it
+                                   * QUERY-only (stsafea_query_mask_id),
+                                   * so PUT of subtag 0x01 is rejected;
+                                   * other records are stored structured
+                                   * by subtag (QUERY 0x11 below).
+                                   * Record framing follows this model's
+                                   * established QUERY 0x11 wire form. */
+            if (plen < 3) return STS_INCONSISTENT;
+            if (pl[1] == 0x01) return STS_AC_NOT_SATISFIED;
+            if (plen != 3 + pl[2]) return STS_INCONSISTENT;
+            return stsafe_blob_put(s, tag, pl + 1, plen - 1) == 0
+                       ? STS_OK : STS_INCONSISTENT;
+        }
         if (stsafe_tag_generic(tag)) {
             /* Defined subject tag without structured semantics in
-             * STSELib: generic blob store (model). */
+             * STSELib (per-tag table at stsafe_tag_generic): generic
+             * blob store (model). */
             return stsafe_blob_put(s, tag, pl + 1, plen - 1) == 0
                        ? STS_OK : STS_INCONSISTENT;
         }
@@ -3412,10 +3641,42 @@ static uint8_t stsafe_execute(stsafe_state_t *s, int ext, uint8_t cmd,
             *resp_len = 2;
             return STS_OK;
         }
+        if (pl[0] == 0x4A) {      /* host-key provisioning ctrl: the
+                                   * 2-byte struct stored by PUT 0x4A
+                                   * (stsafea_query_host_key_provisioning_
+                                   * ctrl_fields; zeros at reset) */
+            memcpy(resp, s->host_ctrl, 2);
+            *resp_len = 2;
+            return STS_OK;
+        }
+        if (pl[0] == 0x13) {      /* private key slot mode:
+                                   * [tag][slot] -> [mode0][mode1] as
+                                   * stored by PUT 0x13; no PUT yet for
+                                   * the slot -> ENTRY_NOT_FOUND */
+            int idx, bl = 0;
+            (void)bl;
+            if (plen < 2) return STS_INCONSISTENT;
+            if (pl[1] == 0xFF) idx = 5;
+            else if (pl[1] <= 4) idx = pl[1];
+            else return STS_INCONSISTENT;
+            if (!s->priv_mode_valid[idx]) return STS_ENTRY_NOT_FOUND;
+            resp[0] = s->priv_mode[idx][0];
+            resp[1] = s->priv_mode[idx][1];
+            *resp_len = 2;
+            return STS_OK;
+        }
         if (pl[0] == 0x11) {      /* product data: [subtag][size][data] */
             if (plen < 2) return STS_INCONSISTENT;
             static const uint8_t mask_id[8] = {'S','T','A','1','2','0',0,0};
-            if (pl[1] != 0x01) return STS_ENTRY_NOT_FOUND;
+            if (pl[1] != 0x01) {
+                /* structured record stored by PUT 0x11 */
+                int bl = 0;
+                const uint8_t *b = stsafe_blob_get(s, 0x11, &bl);
+                if (!b || bl < 2 || b[0] != pl[1]) return STS_ENTRY_NOT_FOUND;
+                memcpy(resp, b, (size_t)bl);
+                *resp_len = bl;
+                return STS_OK;
+            }
             resp[0] = 0x01; resp[1] = 8;
             memcpy(resp + 2, mask_id, 8);
             *resp_len = 10;
@@ -3763,17 +4024,38 @@ static uint8_t stsafe_execute(stsafe_state_t *s, int ext, uint8_t cmd,
     case 0x0E: { /* WRAP_LOCAL_ENVELOPE: [slot][payload]
                   * -> AES-CTR-XOR under the slot key (zero IV,
                   * BE128 counter from 0) || CMAC8(ciphertext).
-                  * Overhead is exactly 8 for every payload size,
-                  * matching STSAFEA_WRAP_OVERHEAD_SIZE.
-                  * Model format (kept): STSELib searched (full repo,
-                  * Middleware/STSELib api/ + services/stsafea/
-                  * stsafea_wrap_unwrap.c) — the only wrap builder is
-                  * the frame sender stsafea_wrap_payload, which sends
-                  * the plaintext to the device and offers no host-side
-                  * envelope construction; no public silicon encoding
-                  * was found. The constant +8 overhead for all sizes
-                  * also rules out RFC 5649/3394 padding schemes. */
-        if (plen < 2) return STS_INCONSISTENT;
+                  * MODEL FORMAT — NOT SILICON-COMPATIBLE. Overhead
+                  * is exactly 8 for every payload size, matching
+                  * STSAFEA_WRAP_OVERHEAD_SIZE, and payloads are
+                  * bounded to the STSELib sender range 1..480
+                  * (stsafea_wrap_payload rejects 0 and >480 and
+                  * requires wrapped == payload+8).
+                  * Search trail (2026-12, re-checked): STSELib
+                  * (STMicroelectronics/STSELib @ed995ad + full
+                  * history, 305 commits, tags v1.0.0..v1.1.11;
+                  * services/stsafea/stsafea_wrap_unwrap.c present
+                  * since initial import 80ca750, only formatting +
+                  * 1948b5e payload-size-type fix since) offers only
+                  * the frame sender — no host-side envelope builder
+                  * in any tag. STSAFE-A110 datasheet DS13039 Rev2
+                  * SS3.2/SS4 and STSAFE-A120 DS14609 Rev3 SS2/SS4.5
+                  * say only "AES key wrap algorithm" and that the
+                  * envelope "also contains the MAC of the encrypted
+                  * key"; UM2646 (X-CUBE-SAFEA1) SS2 table says
+                  * "[AES key wrap] algorithm". No octet-level
+                  * envelope is published; AN4999/UM2399 searches
+                  * found no such public manual. First principles:
+                  * RFC 3394 AES-KW requires multiples of 8 (>=16B in
+                  * the RFC) and RFC 5649 KW-with-padding has
+                  * variable 8..15B overhead, so neither satisfies
+                  * the lib's exact +8 for arbitrary 1..480 payloads
+                  * (including the unwrap sender's 8B-minimum/
+                  * zero-payload allowance). A stream-cipher +
+                  * truncated-MAC shape is the only public-evidence-
+                  * consistent family; CTR+CMAC8 is this model's
+                  * concrete (invented) member. Do not expect
+                  * silicon envelopes to unwrap here or vice versa. */
+        if (plen < 2 || plen - 1 > 480) return STS_INCONSISTENT;
         stsafe_sym_t *sy = pl[0] <= 7 ? &s->sym[pl[0]] : NULL;
         if (!sy || !sy->valid) return STS_KEY_NOT_FOUND;
         {
@@ -3788,11 +4070,15 @@ static uint8_t stsafe_execute(stsafe_state_t *s, int ext, uint8_t cmd,
             return STS_OK;
         }
     }
-    case 0x0F: { /* UNWRAP_LOCAL_ENVELOPE: [slot][wrapped] */
+    case 0x0F: { /* UNWRAP_LOCAL_ENVELOPE: [slot][wrapped]
+                  * Model envelope inverse of WRAP above (see its
+                  * search trail): wrapped length 8..488 per the
+                  * STSELib sender (STSAFEA_WRAP_MAX_WRAPPED_PAYLOAD_
+                  * SIZE = 480+8); CMAC8 mismatch -> STS_INCONSISTENT. */
         if (plen < 2) return STS_INCONSISTENT;
         stsafe_sym_t *sy = pl[0] <= 7 ? &s->sym[pl[0]] : NULL;
         if (!sy || !sy->valid) return STS_KEY_NOT_FOUND;
-        if (plen - 1 < 8) return STS_INCONSISTENT;
+        if (plen - 1 < 8 || plen - 1 > 488) return STS_INCONSISTENT;
         {
             int clen = plen - 1 - 8;
             uint8_t full[16];
@@ -3806,14 +4092,25 @@ static uint8_t stsafe_execute(stsafe_state_t *s, int ext, uint8_t cmd,
             return STS_OK;
         }
     }
-    case 0x08: { /* DERIVE_LORA_KEY (model): [slot][16B derivation block]
-                  * -> AES-128-ECB encrypt block under the slot key
-                  * (the LoRaWAN AppSKey/NwkSKey derivation primitive).
-                  * Model format (kept): STSELib searched (full repo:
-                  * api/, services/stsafea/ incl. stsafea_timings.c and
-                  * stsafea_commands.h) — the command code exists but no
-                  * host-side derivation builder or AppNote format was
-                  * found in the SDK tree. */
+    case 0x08: { /* DERIVE_LORA_KEY (MODEL): [slot][16B derivation block]
+                  * -> AES-128-ECB encrypt block under the slot key.
+                  * The ECB-of-block primitive is exactly the LoRaWAN
+                  * 1.0 session-key derivation core (public LoRaWAN
+                  * spec: NwkSKey = AES(AppKey, 01||AppNonce||NetID||
+                  * DevNonce||0^56...), AppSKey with 0x02), so a host
+                  * following the LoRaWAN spec constructs the block
+                  * itself. BUT the chip command framing modelled
+                  * here ([slot][block]) is NOT documented anywhere
+                  * public: searched STSELib full history (command
+                  * enum + timings-table name only, in every tag
+                  * v1.0.0..v1.1.11, no builder), DS13039 (A110:
+                  * "LPWAN security ready: preloading Sigfox/LoRaWAN
+                  * credentials" — no DERIVE_LORA framing), UM2646
+                  * (no LoRa content), and AN5233 is unrelated
+                  * (ST25DV-I2C energy harvesting). Whether silicon
+                  * takes the raw block, the nonces, or derives
+                  * 1.0/1.1 keys internally is unpublished; this
+                  * model must not be assumed interoperable. */
         if (plen != 17) return STS_INCONSISTENT;
         stsafe_sym_t *sy = pl[0] <= 7 ? &s->sym[pl[0]] : NULL;
         if (!sy || !sy->valid) return STS_KEY_NOT_FOUND;
@@ -3826,14 +4123,27 @@ static uint8_t stsafe_execute(stsafe_state_t *s, int ext, uint8_t cmd,
             return STS_OK;
         }
     }
-    case 0x0B: { /* UNWRAP_ISSUER_ENVELOPE (model): [repr][Xlen][X]
+    case 0x0B: { /* UNWRAP_ISSUER_ENVELOPE (MODEL): [repr][Xlen][X]
                   * [Ylen][Y][wrapped] -> ECDH with the ephemeral ECC
                   * slot, SHA256(shared.x) as wrap key, CTR+CMAC8 unwrap
                   * (same envelope shape as WRAP_LOCAL_ENVELOPE).
-                  * Model format (kept): STSELib searched (full repo:
-                  * api/, services/stsafea/) — no issuer-envelope builder
-                  * or format definition exists in the SDK; only the
-                  * command code in stsafea_commands.h. */
+                  * MODEL FORMAT — NOT SILICON-COMPATIBLE. Search
+                  * trail: STSELib full history has only the command
+                  * enum (stsafea_commands.h) + timings name, no
+                  * builder in any tag. The one public silicon
+                  * description, STSAFE-A100 datasheet DS12911 Rev9
+                  * SS3.2.1, contradicts this model's shape: the real
+                  * envelope is just cryptogram+MAC, MAC/decryption
+                  * use *service session keys* derived from the
+                  * service base key after QUERY(base-key record) +
+                  * START_SESSION (session counter shared with the
+                  * sender/HSM) — no ECDH public key in the command,
+                  * and no octet-level KDF/MAC/cipher/IV is published
+                  * (STSELib has no service-session builder either;
+                  * its sessions are host-session only). AN4999/
+                  * AN4837 provisioning-appnote searches found no
+                  * public envelope format. The ECDH framing here is
+                  * retained only as a pinned roundtrip model. */
         if (plen < 1 + 2 + 32 + 2 + 32 + 16) return STS_INCONSISTENT;
         {
             int o = 1;      /* repr */

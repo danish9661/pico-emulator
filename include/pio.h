@@ -255,6 +255,11 @@ void     pio_write32(int pio_num, uint32_t offset, uint32_t val);
 
 /* Step all enabled state machines in all PIO blocks (call from main loop) */
 void     pio_step(void);
+/* Advance PIO by n system cycles: exact batched equivalent of n
+ * pio_step() calls (idle blocks accrue their clock dividers in one
+ * step; active blocks loop). Used by the RV cooperative loop's
+ * catch-up servicing after a multi-instruction block. */
+void     pio_step_cycles(uint32_t n);
 
 /* JS taps: FIFO observe/inject + state readback for PIO cells
  * (I2S audio, WS2812, sensors). Any out-param may be NULL.

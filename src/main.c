@@ -2076,43 +2076,69 @@ skip_fuse:
         }
 
         while (!rv_cpu_is_halted(&rv_cores[0])) {
-            /* Step hart 0: block budget 1 keeps the per-iteration
-             * peripheral ticks below (PIO gSPI to CYW43 etc.) at
-             * instruction cadence — larger budgets starved the join
-             * handshake (measured). WASM uses 1024 (its loop ticks
-             * PIO/USB in batches already). */
+            /* Adaptive quantum (measured; see FEATURES.md perf section):
+             * hart blocks run up to RV_BLOCK_BUDGET instructions, then
+             * the per-iteration peripheral servicing below catches up
+             * by the exact number of instructions executed — CLINT/
+             * TIMER guest time, UART RX-timeout countdowns and PIO
+             * system cycles all advance 1 per guest instruction just
+             * as the old budget-1 loop did, only in bursts at block
+             * boundaries. (The earlier "larger budgets starved the
+             * CYW43 join" measurement was on a naive budget bump that
+             * kept the servicing at 1 tick per block, dilating guest
+             * time and PIO cycles by the budget factor; with catch-up
+             * servicing the wifi_join_rv32 handshake passes at this
+             * budget.) Interrupt checks are batched per block, the
+             * same latency class the WASM loop already runs at 1024. */
+            enum { RV_BLOCK_BUDGET = 256 };
+            uint32_t block_insns = 0;
             if (!rv_cores[0].is_wfi) {
                 if (!rv_rom_intercept(&rv_cores[0]))
-                    rv_run_block(&rv_cores[0], 1);
+                    block_insns += (uint32_t)rv_run_block(&rv_cores[0],
+                                                          RV_BLOCK_BUDGET);
             }
 
             /* Step hart 1 if active */
             if (!rv_cores[1].is_halted && !rv_cores[1].is_wfi) {
                 if (!rv_rom_intercept(&rv_cores[1]))
-                    rv_run_block(&rv_cores[1], 1);
+                    block_insns += (uint32_t)rv_run_block(&rv_cores[1],
+                                                          RV_BLOCK_BUDGET);
             }
 
-            step_count++;
+            /* step_count still counts guest instructions (max-steps
+             * semantics and the 1024-step poll cadences below are
+             * unchanged); a fully WFI/halted block still ticks once,
+             * as the budget-1 loop did. */
+            uint32_t tick_insns = block_insns ? block_insns : 1;
+            step_count += tick_insns;
 
             /* Advance CLINT timer plus RP2350 TIMER0/TIMER1 microsecond counters */
-            rv_clint_tick(&rv_bus.clint, 1);
-            uart_tick();
-            /* L40: RV firmware can use PIO/USB too — step them like the ARM loop */
-            pio_step();
-            usb_step();
-            rv_usb_irq_bridge(&rv_bus); /* USB IRQs land on ARM NVIC only otherwise */
-            if (rv_bus.clint.cycle_accum == 0) {
-                /* A microsecond elapsed — tick the SDK-visible TIMER0 alias and TIMER1. */
-                uint32_t t0 = timer_state.intr;
-                uint32_t t1 = rv_bus.periph.timer1.intr;
-                timer_tick(1);
-                rp2350_timer1_tick(&rv_bus.periph, 1);
-                /* TIMER alarms have no CLINT line: bridge fresh edges so
-                 * SDK alarm-pool sleep (TIMER + WFI) can wake the hart. */
-                if ((timer_state.intr & ~t0) != 0)
-                    rv_clint_timer_fired(&rv_bus.clint, 0);
-                if ((rv_bus.periph.timer1.intr & ~t1) != 0)
-                    rv_clint_timer_fired(&rv_bus.clint, 1);
+            {
+                uint64_t mtime0 = rv_bus.clint.mtime;
+                rv_clint_tick(&rv_bus.clint, tick_insns);
+                uart_tick_cycles(tick_insns);
+                /* L40: RV firmware can use PIO/USB too — step them like the ARM loop */
+                pio_step_cycles(tick_insns);
+                for (uint32_t us_i = 0; us_i < tick_insns; us_i++)
+                    usb_step();
+                rv_usb_irq_bridge(&rv_bus); /* USB IRQs land on ARM NVIC only otherwise */
+                /* One TIMER0/TIMER1 microsecond per elapsed guest µs
+                 * (the old accum==0 gate only fired once per µs when
+                 * ticking 1 cycle/iteration; with catch-up ticks the
+                 * elapsed count is the CLINT mtime delta). */
+                uint64_t dus = rv_bus.clint.mtime - mtime0;
+                for (uint64_t us_i = 0; us_i < dus; us_i++) {
+                    uint32_t t0 = timer_state.intr;
+                    uint32_t t1 = rv_bus.periph.timer1.intr;
+                    timer_tick(1);
+                    rp2350_timer1_tick(&rv_bus.periph, 1);
+                    /* TIMER alarms have no CLINT line: bridge fresh edges so
+                     * SDK alarm-pool sleep (TIMER + WFI) can wake the hart. */
+                    if ((timer_state.intr & ~t0) != 0)
+                        rv_clint_timer_fired(&rv_bus.clint, 0);
+                    if ((rv_bus.periph.timer1.intr & ~t1) != 0)
+                        rv_clint_timer_fired(&rv_bus.clint, 1);
+                }
             }
 
             /* Check and deliver interrupts to both harts */
@@ -2162,7 +2188,12 @@ skip_fuse:
                 /* hook performed the full reset incl. RV re-entry */
             }
             fault_check(rv_cores[0].cycle_count);
-            if ((step_count & 0x3FF) == 0) {
+            /* 1024-instruction poll cadence: fires on the block that
+             * crosses a 1024-boundary (block increments no longer land
+             * exactly on the boundary every time). */
+            int poll_due = ((step_count - tick_insns) & ~0x3FFu) !=
+                           (step_count & ~0x3FFu);
+            if (poll_due) {
                 /* Monotonic elapsed µs (mirrors the ARM loop's eus and
                  * picoemu_wasm.c's RV call): script_poll compares against
                  * absolute event times, so a constant 1024 meant any
@@ -2176,9 +2207,9 @@ skip_fuse:
             }
 
             /* Poll stdin and peripherals periodically */
-            if (stdin_enabled && (step_count & 0x3FF) == 0)
+            if (stdin_enabled && poll_due)
                 uart_stdin_poll();
-            if ((step_count & 0x3FF) == 0) {
+            if (poll_due) {
                 net_bridge_poll();
                 wire_poll();
                 if (vnet_enabled) vnet_poll();
@@ -2362,7 +2393,11 @@ skip_fuse:
                 }
             }
 
-            dual_core_step();
+            /* Batched quantum: one bind/unbind per 256 instructions per
+             * core instead of per instruction (see dual_core_step_q in
+             * cpu.c). GDB sessions keep quantum=1 so breakpoint checks
+             * at the loop top stay per-instruction. */
+            dual_core_step_q((gdb_enabled && gdb.active) ? 1 : 256);
             pio_step();
             usb_step();
             uart_tick();

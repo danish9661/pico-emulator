@@ -1808,7 +1808,13 @@ static int sio_mirror_access_blocked(uint32_t addr) {
 void mem_write32(uint32_t addr, uint32_t val) {
     if (__builtin_expect(gdb.active, 0))
         gdb_check_watchpoint_write(addr, 4);
-    dwt_observe_data_access(get_active_core(), addr, 4, 1);
+    /* DWT->ITM sampling point (ACTION=0b11 PC/value forms): gate on
+     * the armed flag so the untraced path is one predictable branch;
+     * PC is cpu.r[15] (the executing instruction), value is the
+     * write data. */
+    if (__builtin_expect(dwt_itm_any_armed, 0))
+        dwt_observe_data_access(get_active_core(), addr, 4, 1,
+                                cpu.r[15], val);
 
     /* Exclusive monitor: a store clears the other core's reservation */
     arm_excl_observe_store(get_active_core(), addr);
@@ -2334,7 +2340,9 @@ void mem_write32(uint32_t addr, uint32_t val) {
 void mem_write16(uint32_t addr, uint16_t val) {
     if (__builtin_expect(gdb.active, 0))
         gdb_check_watchpoint_write(addr, 2);
-    dwt_observe_data_access(get_active_core(), addr, 2, 1);
+    if (__builtin_expect(dwt_itm_any_armed, 0))
+        dwt_observe_data_access(get_active_core(), addr, 2, 1,
+                                cpu.r[15], val);
     arm_excl_observe_store(get_active_core(), addr);
     addr = sram_alias_translate(addr);
     if (tz_gate(addr)) return;
@@ -2495,7 +2503,9 @@ void mem_write16(uint32_t addr, uint16_t val) {
 void mem_write8(uint32_t addr, uint8_t val) {
     if (__builtin_expect(gdb.active, 0))
         gdb_check_watchpoint_write(addr, 1);
-    dwt_observe_data_access(get_active_core(), addr, 1, 1);
+    if (__builtin_expect(dwt_itm_any_armed, 0))
+        dwt_observe_data_access(get_active_core(), addr, 1, 1,
+                                cpu.r[15], val);
     arm_excl_observe_store(get_active_core(), addr);
     addr = sram_alias_translate(addr);
     if (tz_gate(addr)) return;
@@ -2639,11 +2649,10 @@ void mem_write8(uint32_t addr, uint8_t val) {
     if (addr >= 0x40000000 && addr < 0x50000000) return;   /* APB/AHB peripherals */
 }
 
-uint32_t mem_read32(uint32_t addr) {
+static uint32_t mem_read32_impl(uint32_t addr) {
 
     if (__builtin_expect(gdb.active, 0))
         gdb_check_watchpoint_read(addr, 4);
-    dwt_observe_data_access(get_active_core(), addr, 4, 0);
     /* SRAM alias translation */
     addr = sram_alias_translate(addr);
 
@@ -2979,10 +2988,25 @@ uint32_t mem_read32(uint32_t addr) {
     return 0;
 }
 
-uint16_t mem_read16(uint32_t addr) {
+/* Public read32: DWT->ITM sampling wrapper. When tracing is armed
+ * the PC is sampled at entry (cpu.r[15] = executing instruction)
+ * and the observe runs after the access with the read value —
+ * the ACTION=0b11 Data Value form needs the transferred value,
+ * which only exists post-access. Unarmed: one predictable branch
+ * (plus the extra call layer) over the impl. */
+uint32_t mem_read32(uint32_t addr) {
+    if (__builtin_expect(dwt_itm_any_armed, 0)) {
+        uint32_t pc = cpu.r[15];
+        uint32_t v = mem_read32_impl(addr);
+        dwt_observe_data_access(get_active_core(), addr, 4, 0, pc, v);
+        return v;
+    }
+    return mem_read32_impl(addr);
+}
+
+static uint16_t mem_read16_impl(uint32_t addr) {
     if (__builtin_expect(gdb.active, 0))
         gdb_check_watchpoint_read(addr, 2);
-    dwt_observe_data_access(get_active_core(), addr, 2, 0);
     addr = sram_alias_translate(addr);
     if (tz_gate(addr)) return 0;
     if (itm_match(addr))
@@ -3098,10 +3122,19 @@ uint16_t mem_read16(uint32_t addr) {
     return 0;
 }
 
-uint8_t mem_read8(uint32_t addr) {
+uint16_t mem_read16(uint32_t addr) {
+    if (__builtin_expect(dwt_itm_any_armed, 0)) {
+        uint32_t pc = cpu.r[15];
+        uint16_t v = mem_read16_impl(addr);
+        dwt_observe_data_access(get_active_core(), addr, 2, 0, pc, v);
+        return v;
+    }
+    return mem_read16_impl(addr);
+}
+
+static uint8_t mem_read8_impl(uint32_t addr) {
     if (__builtin_expect(gdb.active, 0))
         gdb_check_watchpoint_read(addr, 1);
-    dwt_observe_data_access(get_active_core(), addr, 1, 0);
     addr = sram_alias_translate(addr);
     if (tz_gate(addr)) return 0;
     if (itm_match(addr))
@@ -3196,6 +3229,16 @@ uint8_t mem_read8(uint32_t addr) {
     }
 
     return 0xFF;  /* Unmapped reads return 0xFF */
+}
+
+uint8_t mem_read8(uint32_t addr) {
+    if (__builtin_expect(dwt_itm_any_armed, 0)) {
+        uint32_t pc = cpu.r[15];
+        uint8_t v = mem_read8_impl(addr);
+        dwt_observe_data_access(get_active_core(), addr, 1, 0, pc, v);
+        return v;
+    }
+    return mem_read8_impl(addr);
 }
 
 /* ========================================================================

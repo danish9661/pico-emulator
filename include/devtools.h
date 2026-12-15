@@ -632,12 +632,19 @@ int etm_core_enabled(int core);
 int dwt_match(uint32_t addr);
 uint32_t dwt_read(uint32_t addr);
 void dwt_write(uint32_t addr, uint32_t val);
+/* DWT->ITM trace armed flag (any core): membus entry hooks and the
+ * cpu.c JIT bypass gate on it so the untraced hot path pays one
+ * predictable branch (same pattern as the ETM retire hooks). */
+extern int dwt_itm_any_armed;
 /* Data-address DWT comparator observe, called from the membus
- * read/write entry hooks: emits an ITM Data Trace Match packet on
- * an armed ACTION=0b10 data-address match (self-gating, near-zero
- * cost when ITM/DWT trace is not armed). */
+ * read/write entry hooks with the accessing instruction's PC
+ * (cpu.r[15] sampled at the membus entry) and the transferred
+ * value (write value at entry; read value sampled by the read
+ * wrappers after the access): emits ITM Data Trace Match packets
+ * for ACTION=0b10 and PC Value / Data Value packets for
+ * ACTION=0b11 (Armv8-M ARM F1.2.1-F1.2.4; see devtools.c). */
 void dwt_observe_data_access(int core, uint32_t addr, uint32_t size,
-                             int is_write);
+                             int is_write, uint32_t pc, uint32_t value);
 /* Minimal ITM window (0xE0000000, ARM cores only; RP2350 silicon
  * implements an ITM per M33 core — pico-sdk m33.h M33_ITM_*):
  * STIM0-31 stimulus packets into the trace FIFO, TER0/TPR/TCR/

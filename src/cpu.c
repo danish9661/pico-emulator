@@ -2759,7 +2759,12 @@ pc_valid:
      * Also bypassed while ETM tracing is active: JIT blocks retire
      * many instructions per cpu_step and would bypass per-instruction
      * trace observation. */
-    if (jit_enabled && !etm_trace_active && !cpu.debug_enabled && !membus_rp2350_mode) {
+    /* DWT->ITM armed also bypasses the JIT (mirrors the ETM gate):
+     * fused blocks would retire many instructions with r[15] not
+     * held per-instruction, corrupting the PC sampled at membus
+     * entry for ACTION=0b11 packets. */
+    if (jit_enabled && !etm_trace_active && !dwt_itm_any_armed &&
+        !cpu.debug_enabled && !membus_rp2350_mode) {
         uint32_t jit_idx = (pc >> 1) & JIT_CACHE_BMASK;
         jit_block_t *block = &jit_cache[jit_idx];
         if (block->start_pc == pc && block->length > 1) {
@@ -2831,6 +2836,11 @@ pc_valid:
         uint16_t instr2 = cpu_fetch16_fast(pc + 2);
         pc_updated = 0;
         rcp_delay_cycles = 0; /* sampled by t32_rcp for delayed forms */
+        /* DWT->ITM PC sampling point (membus entry hooks read
+         * cpu.r[15]): hold r[15] at the executing instruction for
+         * the handler's duration (already true on the interpreter
+         * path; made explicit so the sample cannot go stale). */
+        cpu.r[15] = pc;
         if (!thumb32_step(pc, instr, instr2)) {
             /* Unhandled 32-bit instruction -> HardFault */
             if (cpu.debug_enabled)
@@ -2868,6 +2878,7 @@ pc_valid:
         cpu.it_suppress = 1;
     }
     thumb_handler_t handler;
+    cpu.r[15] = pc; /* DWT->ITM PC sampling point (see 32-bit path) */
     if (cached_handler) {
         handler = cached_handler;
     } else {
@@ -3409,7 +3420,7 @@ void cpu_step_core(int core_id) {
  * Set by the owner (main.c cooperative loop); NULL in threaded mode. */
 void (*picoemu_ff_poll_hook)(void) = NULL;
 
-void dual_core_step(void) {
+void dual_core_step_q(int quantum) {
     static int current = 0;
     /* Fast-forwarded microseconds since the last forced WFE re-evaluation
      * wakeup (see below). */
@@ -3518,12 +3529,33 @@ void dual_core_step(void) {
                 etm_observe_idle_wake(c);
         }
 
-        /* Use bind/unbind to avoid double save/restore overhead of cpu_step_core */
+        /* Use bind/unbind to avoid double save/restore overhead of cpu_step_core.
+         * Run up to `quantum` instructions under one bind: the bind/unbind
+         * pair copies ~80 context fields plus the register/VFP files, so
+         * re-binding per instruction (the old quantum=1 cooperative loop)
+         * capped throughput at ~6M guest instr/s and made the pico-linux
+         * nested-boot workload look like a stall (both ARM cores burning
+         * billions of instructions while the nested kernel advanced only
+         * ~2k instructions per million dual steps). Callers that need
+         * exact one-instruction semantics (tests, TUI single-step, GDB)
+         * pass quantum=1 via dual_core_step(). The quantum breaks on
+         * WFI entry, halt, or a --expect-bkpt hit so sleep/wake and
+         * stop behaviour are unchanged. */
         cpu_bind_context_t ctx;
         if (!cpu_bind_core_context(c, &ctx)) continue;
-        cpu_step();
+        if (quantum < 1) quantum = 1;
+        for (int q = 0; q < quantum; q++) {
+            cpu_step();
+            if (cores[c].is_wfi || cpu.r[15] == 0xFFFFFFFFu ||
+                __builtin_expect(emulator_expect_bkpt_hit, 0))
+                break;
+        }
         cpu_unbind_core_context(c, &ctx);
     }
+}
+
+void dual_core_step(void) {
+    dual_core_step_q(1);
 }
 
 int cpu_is_halted_core(int core_id) {

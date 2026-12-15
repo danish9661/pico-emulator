@@ -5643,9 +5643,23 @@ typedef struct {
      * 2 slots; Vol 4 Part E 7.7.2). Taken from the peer registry at
      * link allocation and refreshed live on any later
      * clock-offset update for that peer (see
-     * bt_classic_test_set_peer_clock_offset). */
+     * bt_classic_test_set_peer_clock_offset). When the link was
+     * created from an FHS reception the offset instead comes from
+     * the FHS-slot derivation (bt_classic_test_fhs_reception):
+     * peripheral_clock_offset = Central CLK27-1 at the reception
+     * slot (FHS CLK27-2 << 1, CLK1=0 on even Central slots) minus
+     * our native CLK27-1 at that slot (Vol 2 Part B 2.2.4/6.5.1.4).
+     * Per-link drift: clk_drift_ppm is the master's clock rate
+     * error vs the global virtual slot clock (test hook only; no
+     * wire source in this packet model); the effective CLK adds
+     * (slots - clk_drift_base) * ppm / 1e6 to the base offset, so
+     * sniff anchor residues land on the drifted schedule while the
+     * global slot counter stays shared. */
     uint32_t master_clk_offset;
     uint16_t clk_peer_offset15;   /* snapshot, bits 14:0 */
+    int32_t clk_drift_ppm;        /* master-clock rate error vs slots */
+    uint64_t clk_drift_base;      /* slot epoch of the drift residue */
+    int clk_fhs_derived;          /* offset from FHS-slot derivation */
     uint32_t sniff_dsniff;
     uint8_t sniff_init2;
     uint16_t hold_interval, hold_max_iv, hold_min_iv;
@@ -5768,6 +5782,7 @@ typedef struct {
     uint8_t addr[6];
     uint32_t cod;
     uint16_t clock_offset;
+    int32_t clock_drift_ppm;      /* fake peer clock drift (test hook) */
     char name[32];
     uint8_t pin[16];
     int pin_len;
@@ -5971,7 +5986,9 @@ static bt_classic_link_t *bt_classic_link_alloc(const uint8_t peer[6],
              * Peripheral-role link's master clock comes from the
              * peer; a Central link's CLK is our own native clock. */
             L->clk_peer_offset15 = (uint16_t)(P->clock_offset & 0x7FFFu);
+            L->clk_drift_ppm = outgoing ? 0 : P->clock_drift_ppm;
         }
+        L->clk_drift_base = bt_classic_slots;
         L->master_clk_offset = outgoing ? 0
             : ((uint32_t)L->clk_peer_offset15 << 1);
         if (bt_classic_ssp_default) L->ssp_enabled = 1;
@@ -6299,10 +6316,82 @@ static void bt_classic_defq_flush(bt_classic_link_t *L) {
 }
 /* Master CLK27-1 (Vol 2 Part B 1.1: the 27-bit slot-ticking part of
  * the 28-bit CLK; CLK0 half-slot phase is 0 at slot boundaries in
- * this slot-granular model). Advances 1 per virtual slot. */
+ * this slot-granular model). Advances 1 per virtual slot, plus the
+ * per-link drift correction (clk_drift_ppm since clk_drift_base)
+ * when a drift is configured; zero for undrifted links, so the
+ * undrifted path is byte-identical to the plain slot+offset sum. */
+static int64_t bt_classic_link_drift_correction_at(bt_classic_link_t *L,
+                                                   uint64_t slot) {
+    if (!L->clk_drift_ppm || slot <= L->clk_drift_base) return 0;
+    uint64_t elapsed = slot - L->clk_drift_base;
+    uint64_t mag = L->clk_drift_ppm < 0
+        ? (uint64_t)(-(int64_t)L->clk_drift_ppm)
+        : (uint64_t)L->clk_drift_ppm;
+    /* Split at 1e6 slots so neither partial product overflows u64
+     * for any realistic slot count. */
+    uint64_t corr = (elapsed / 1000000u) * mag +
+                    ((elapsed % 1000000u) * mag) / 1000000u;
+    return L->clk_drift_ppm < 0 ? -(int64_t)corr : (int64_t)corr;
+}
+static uint32_t bt_classic_master_clk27_1_at(bt_classic_link_t *L,
+                                             uint64_t slot) {
+    int64_t v = (int64_t)slot + (int64_t)L->master_clk_offset +
+                bt_classic_link_drift_correction_at(L, slot);
+    return (uint32_t)v & 0x7FFFFFFu;
+}
 static uint32_t bt_classic_master_clk27_1(bt_classic_link_t *L) {
-    return (uint32_t)(bt_classic_slots + L->master_clk_offset) &
-           0x7FFFFFFu;
+    return bt_classic_master_clk27_1_at(L, bt_classic_slots);
+}
+/* Fold accumulated drift into the base offset and restart the drift
+ * epoch at the current slot (used when the offset is replaced or
+ * the ppm changes, so the effective CLK is continuous). */
+static void bt_classic_link_clk_rebase(bt_classic_link_t *L) {
+    int64_t corr = bt_classic_link_drift_correction_at(L, bt_classic_slots);
+    if (corr) {
+        int64_t v = (int64_t)L->master_clk_offset + corr;
+        L->master_clk_offset = (uint32_t)(v & 0x7FFFFFF);
+    }
+    L->clk_drift_base = bt_classic_slots;
+}
+/* Sniff init-2 transform of a CLK27-1 value (§8.7): {~CLK27,CLK26-1}
+ * when CLK27=1, identity otherwise. */
+static uint32_t bt_classic_clk_transformed(uint32_t clk) {
+    return ((clk >> 26) & 1u) ? (clk ^ (1u << 26)) : clk;
+}
+/* Smallest slot >= min_slot whose transformed master CLK satisfies
+ * CLK mod eff == d, under the link's drifted clock. The unwrapped
+ * CLK (slot + offset + drift correction) is monotonic for
+ * ppm > -1e6, so: take the residue at min_slot, compute the next
+ * unwrapped CLK value carrying residue d, and binary-search the
+ * first slot reaching it. (If an increment-2 drift step skips the
+ * exact residue value, the first slot at/after it is returned —
+ * the slot-granular approximation of the crossing; init-2
+ * transform-region crossings keep the pre-existing approximation.) */
+static int64_t bt_classic_master_clk_unwrapped_at(bt_classic_link_t *L,
+                                                  uint64_t slot) {
+    return (int64_t)slot + (int64_t)L->master_clk_offset +
+           bt_classic_link_drift_correction_at(L, slot);
+}
+static uint64_t bt_classic_sniff_find_residue_slot(bt_classic_link_t *L,
+                                                   uint32_t eff, uint32_t d,
+                                                   uint64_t min_slot) {
+    uint32_t clk0 = bt_classic_master_clk27_1_at(L, min_slot);
+    uint32_t r0 = bt_classic_clk_transformed(clk0) % eff;
+    if (r0 == d) return min_slot;
+    int64_t target = bt_classic_master_clk_unwrapped_at(L, min_slot) +
+                     (int64_t)((d + eff - r0) % eff);
+    uint64_t lo = min_slot, hi = min_slot + eff + 64;
+    while (bt_classic_master_clk_unwrapped_at(L, hi) < target &&
+           hi < min_slot + 64ull * eff + 1024ull)
+        hi = min_slot + (hi - min_slot) * 2 + 64;
+    while (lo < hi) {
+        uint64_t mid = lo + (hi - lo) / 2;
+        if (bt_classic_master_clk_unwrapped_at(L, mid) >= target)
+            hi = mid;
+        else
+            lo = mid + 1;
+    }
+    return lo;
 }
 /* (Re)anchor the sniff schedule one effective interval ahead on the
  * master clock (Vol 2 Part B 8.7): the sending device picks the
@@ -6315,17 +6404,21 @@ static uint32_t bt_classic_master_clk27_1(bt_classic_link_t *L) {
  * so the first anchor is the next slot boundary carrying that
  * residue, strictly in the future. sniff_anchor_phase reports
  * Dsniff (the CLK residue), NOT a slot-counter residue.
- * Approximation vs silicon: the Peripheral-role offset comes from
- * the peer's inquiry clock_offset (HCI bits[16:2] of the
- * difference), refreshed live when that value updates (2.2.4
- * peripheral_clock_offset tracking; a sniffing link re-anchors).
- * Exact derivation would add the FHS clock_offset to the Central
- * CLK27 at the FHS reception slot — this packet model carries no
- * FHS air timing, so the registry value stands in for it, and
- * per-link drift/clock-dragging are not modelled (one global
- * virtual slot clock). The init-2 transform is applied to the
- * residue computation; anchor spacing stays eff slots, and
- * crossing the 2^27 day wrap re-anchors (bt_classic_power_process)
+ * Offset provenance: links created from a scripted FHS reception
+ * carry the FHS-slot derivation (bt_classic_test_fhs_reception,
+ * Vol 2 Part B 2.2.4/6.5.1.4: Central CLK27-1 at reception =
+ * FHS CLK27-2 << 1, CLK1=0 on even Central slots, minus our native
+ * CLK27-1 at the reception slot); synthetic links without an FHS
+ * reception fall back to the peer's inquiry clock_offset (HCI
+ * bits[16:2] of the difference), refreshed live when that value
+ * updates (2.2.4 peripheral_clock_offset tracking; a sniffing link
+ * re-anchors). Per-link drift (clk_drift_ppm, test hook — this
+ * packet model has no drift wire source) shifts the effective CLK
+ * by (slot - epoch) * ppm / 1e6; a drifted link's anchors are
+ * placed by residue search on the drifted clock instead of the
+ * fixed eff slot spacing. The init-2 transform is applied to the
+ * residue computation; anchor spacing stays eff slots (undrifted),
+ * and crossing the 2^27 day wrap re-anchors (bt_classic_power_process)
  * so the CLK residue survives the wrap. */
 static void bt_classic_sniff_reanchor(bt_classic_link_t *L) {
     uint32_t eff = bt_classic_sniff_effective(L);
@@ -6334,10 +6427,15 @@ static void bt_classic_sniff_reanchor(bt_classic_link_t *L) {
     L->sniff_init2 = (uint8_t)((clk >> 26) & 1u);  /* CLK27 of CLK28 */
     a = L->sniff_init2 ? (clk ^ (1u << 26)) : clk; /* {~CLK27,CLK26-1} */
     d = (a % eff) & ~1u;
-    delta = (d + eff - (a % eff)) % eff;
-    if (delta == 0) delta = eff;
     L->sniff_dsniff = d;
     L->sniff_anchor_phase = d;
+    if (L->clk_drift_ppm) {
+        L->sniff_next_anchor = bt_classic_sniff_find_residue_slot(
+            L, eff, d, bt_classic_slots + 1);
+        return;
+    }
+    delta = (d + eff - (a % eff)) % eff;
+    if (delta == 0) delta = eff;
     L->sniff_next_anchor = bt_classic_slots + delta;
 }
 /* Enter a low-power mode: state + Mode Change + Max Slots Change(1). */
@@ -6390,8 +6488,40 @@ static void bt_classic_power_process(void) {
         if (L->power_mode == BT_CLASSIC_MODE_SNIFF) {
             uint32_t eff = bt_classic_sniff_effective(L);
             if (eff && bt_classic_slots >= L->sniff_next_anchor) {
-                uint64_t missed =
-                    (bt_classic_slots - L->sniff_next_anchor) / eff + 1;
+                uint64_t missed;
+                int wrap;
+                if (L->clk_drift_ppm) {
+                    /* Drifted CLK: count anchors by elapsed CLK
+                     * (not slot) distance and advance to the next
+                     * slot carrying the preserved Dsniff residue on
+                     * the drifted clock — the drifted schedule. The
+                     * 2^27 day-wrap test uses unwrapped drifted CLK
+                     * sums; a wrap still re-anchors (new Dsniff). */
+                    int64_t clkdiff =
+                        (int64_t)(bt_classic_slots - L->sniff_next_anchor) +
+                        bt_classic_link_drift_correction_at(L, bt_classic_slots) -
+                        bt_classic_link_drift_correction_at(L, L->sniff_next_anchor);
+                    missed = clkdiff > 0 ? (uint64_t)clkdiff / eff + 1 : 1;
+                    int64_t day_a =
+                        (int64_t)L->sniff_next_anchor +
+                        (int64_t)L->master_clk_offset +
+                        bt_classic_link_drift_correction_at(L, L->sniff_next_anchor);
+                    int64_t day_b =
+                        (int64_t)bt_classic_slots +
+                        (int64_t)L->master_clk_offset +
+                        bt_classic_link_drift_correction_at(L, bt_classic_slots);
+                    wrap = (day_a >> 27) != (day_b >> 27);
+                    L->sniff_anchors += missed;
+                    if (wrap) {
+                        bt_classic_sniff_reanchor(L);
+                    } else {
+                        L->sniff_next_anchor = bt_classic_sniff_find_residue_slot(
+                            L, eff, L->sniff_dsniff, bt_classic_slots + 1);
+                    }
+                    bt_classic_defq_flush(L);
+                    continue;
+                }
+                missed = (bt_classic_slots - L->sniff_next_anchor) / eff + 1;
                 L->sniff_anchors += missed;
                 /* 2^27 day wrap (CLK27-1 wraps at 2^27 slots): slot-
                  * space anchor spacing no longer matches the CLK
@@ -12387,18 +12517,79 @@ void bt_classic_test_set_peer_clock_offset(const uint8_t addr[6],
      * Peripheral-role link to this peer, and a sniffing link
      * re-anchors its schedule on the corrected master CLK
      * (Vol 2 Part B 8.7). Central-role links keep offset 0 (our
-     * native clock is the piconet CLK). Per-link oscillator drift
-     * remains unmodelled: the virtual slot clock is a single global
-     * counter, so there is no rate error to track. */
+     * native clock is the piconet CLK). Per-link drift is tracked
+     * separately (bt_classic_test_set_peer_clock_drift_ppm); the
+     * drift epoch restarts here so the correction residue does not
+     * jump across the offset replacement. */
     for (int i = 0; i < BT_CLASSIC_MAX_LINKS; i++) {
         bt_classic_link_t *L = &bt_classic_links[i];
         if (!L->in_use || L->outgoing) continue;
         if (memcmp(L->peer, addr, 6) != 0) continue;
         L->clk_peer_offset15 = (uint16_t)(clock_offset & 0x7FFFu);
         L->master_clk_offset = (uint32_t)L->clk_peer_offset15 << 1;
+        L->clk_fhs_derived = 0;
+        L->clk_drift_base = bt_classic_slots;
         if (L->power_mode == BT_CLASSIC_MODE_SNIFF)
             bt_classic_sniff_reanchor(L);
     }
+}
+static int32_t bt_classic_clamp_drift_ppm(int32_t ppm) {
+    /* Spec-average drift is <=20ppm; the hook accepts exaggerated
+     * values for test observability, clamped below the -1e6 point
+     * where the drifted CLK would stop advancing monotonically. */
+    if (ppm > 1000000) ppm = 1000000;
+    if (ppm < -999999) ppm = -999999;
+    return ppm;
+}
+void bt_classic_test_set_peer_clock_drift_ppm(const uint8_t addr[6],
+                                              int32_t ppm) {
+    ppm = bt_classic_clamp_drift_ppm(ppm);
+    bt_classic_peer_t *P = bt_classic_peer_ensure(addr);
+    if (P) P->clock_drift_ppm = ppm;
+    /* Live Peripheral-role links pick the drift up at once: fold
+     * the old residue into the base offset (continuous CLK), then
+     * restart the epoch under the new rate; a sniffing link
+     * re-anchors on the drifted schedule. */
+    for (int i = 0; i < BT_CLASSIC_MAX_LINKS; i++) {
+        bt_classic_link_t *L = &bt_classic_links[i];
+        if (!L->in_use || L->outgoing) continue;
+        if (memcmp(L->peer, addr, 6) != 0) continue;
+        bt_classic_link_clk_rebase(L);
+        L->clk_drift_ppm = ppm;
+        if (L->power_mode == BT_CLASSIC_MODE_SNIFF)
+            bt_classic_sniff_reanchor(L);
+    }
+}
+int bt_classic_test_fhs_reception(const uint8_t addr[6],
+                                  uint32_t fhs_clk27_2) {
+    bt_classic_peer_t *P = bt_classic_peer_ensure(addr);
+    bt_classic_link_t *L = bt_classic_link_alloc(addr, 0);
+    if (!L) return -1;
+    /* FHS clock derivation (Vol 2 Part B 2.2.4/6.5.1.4): the FHS
+     * CLK27-2 field (26 bits) is the sender's native CLK[27:2]
+     * sampled at the beginning of the access-code transmission.
+     * The Central transmits in even slots only, so at reception
+     * CLK1=CLK0=0 and the Central's CLK27-1 at the reception slot
+     * is (CLK27-2 << 1). The Peripheral adds peripheral_clock_offset
+     * = Central CLK27-1(reception) - CLKN(reception) (mod 2^27) to
+     * its native clock; in this model's slot units that offset is
+     * exactly master_clk_offset. The HCI inquiry clock_offset for
+     * the same difference is bits [16:2] of it, i.e. offset >> 1
+     * in slot units (truncated to 15 bits), recorded in the peer
+     * registry. The registry snapshot taken by link_alloc stands
+     * only as the fallback for links created without an FHS
+     * reception (synthetic/test links). */
+    uint32_t master27_1 = (fhs_clk27_2 & 0x3FFFFFFu) << 1;
+    uint32_t native27_1 = (uint32_t)bt_classic_slots & 0x7FFFFFFu;
+    uint32_t offset = (master27_1 - native27_1) & 0x7FFFFFFu;
+    L->master_clk_offset = offset;
+    L->clk_peer_offset15 = (uint16_t)((offset >> 1) & 0x7FFFu);
+    L->clk_fhs_derived = 1;
+    L->clk_drift_base = bt_classic_slots;
+    if (P) P->clock_offset = L->clk_peer_offset15;
+    if (L->power_mode == BT_CLASSIC_MODE_SNIFF)
+        bt_classic_sniff_reanchor(L);
+    return (int)L->handle;
 }
 int bt_classic_test_handle_for_peer(const uint8_t addr[6]) {
     bt_classic_link_t *L = bt_classic_link_by_peer(addr);
@@ -12684,6 +12875,8 @@ int bt_classic_test_power_info(int handle, bt_classic_power_info_t *out) {
     out->master_clk_offset = L->master_clk_offset;
     out->sniff_dsniff = L->sniff_dsniff;
     out->sniff_init2 = L->sniff_init2;
+    out->clk_drift_ppm = L->clk_drift_ppm;
+    out->clk_fhs_derived = (uint8_t)(L->clk_fhs_derived ? 1 : 0);
     return 0;
 }
 int bt_classic_test_power_mode(int handle) {

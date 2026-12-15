@@ -105,6 +105,7 @@ void rv_membus_init(rv_membus_state_t *bus, uint8_t *flash, uint32_t flash_size,
     bus->rom_size = 32 * 1024;
     bus->is_riscv = 1;
     bus->current_hart = 0;
+    bus->current_privilege = 3;   /* Machine mode (reset privilege) */
     /* Hart-launch mailbox storage is keyed to THIS bus (personality),
      * never the ARM-path TMDS statics in membus.c; reset it here so a
      * reused bus struct cannot inherit a stale launch image. */
@@ -236,6 +237,11 @@ static int rv_sio_write(rv_membus_state_t *bus, uint32_t offset, uint32_t val) {
     if (membus_rp2350_mode && offset >= 0x180 && offset <= 0x1FC &&
         (offset & 3u) == 0)
         spinlock_release((offset - 0x180) / 4);
+    /* Secure-SIO-only timer/softirq block (0x1A0-0x1BC): User-mode
+     * accesses fall through to the shared NS bank (no such regs
+     * there), per SS3.1.1/MTIME_CTRL description. */
+    if (bus->current_privilege != 3 && offset >= 0x1A0 && offset <= 0x1BC)
+        return 0;
     /* RP2350 INTERLEAVES the SIO GPIO map: 0x30/0x38/0x40/0x48 are
      * OE/OE_SET/OE_CLR/OE_XOR for GPIO0-31; the HI GPIO OE registers
      * sit at 0x34/0x3C/0x44/0x4C. The legacy switch below uses RP2040
@@ -345,21 +351,36 @@ static int rv_xip_offset(rv_membus_state_t *bus, uint32_t addr, uint32_t *off) {
  * the RV current hart around those accesses; RV harts previously all
  * aliased core 0 there (hart1 FIFO reads popped core0's queue, hart1
  * FIFO writes landed in core1's queue, hart1 interp state was core0's). */
-/* Personality pinning for the shared bridge: RV accesses always use
- * the Secure SIO bank (datasheet §3.1.1: RV Machine mode -> Secure
- * bank; this model does not bank RV User mode to the NS bank), and
- * the hart-launch mailbox range is NEVER forwarded to the ARM bus —
- * its storage is keyed to this rv_membus_state_t, so RV mailbox
- * writes cannot clobber ARM TMDS_CTRL (and vice versa: ARM-path
- * TMDS writes land in membus.c statics, unreachable from here). */
+/* Personality pinning for the shared bridge: the SIO bank follows
+ * the executing RV privilege per datasheet SS3.1.1 ("accesses from
+ * ... RISC-V Machine mode will access the Secure SIO bank, and
+ * accesses from ... RISC-V User mode will access the Non-secure
+ * SIO bank"): duplicated hardware (mailbox FIFOs, doorbells,
+ * spinlocks, IRQ lines) and the PERI_NONSEC-attached INTERP/TMDS
+ * then follow the shared ARM model's bank logic. The hart-launch
+ * mailbox range is NEVER forwarded to the ARM bus in either
+ * privilege — its storage is keyed to this rv_membus_state_t, so
+ * RV mailbox writes cannot clobber ARM TMDS_CTRL (and vice versa:
+ * ARM-path TMDS writes land in membus.c statics, unreachable from
+ * here). GPIO registers are shared (not banked, SS3.1.1) and are
+ * handled by the local paths / shared NS filtering as before. */
+#ifndef RV_SIO_NONSEC_BASE
+#define RV_SIO_NONSEC_BASE 0xD0020000u
+#endif
+static int rv_sio_bank_ns(rv_membus_state_t *bus) {
+    /* Machine (3) -> Secure bank (0); User (0; Hazard3 has no S
+     * mode on RP2350) -> Non-secure bank (1). */
+    return bus->current_privilege == 3 ? 0 : 1;
+}
 static uint32_t rv_sio_shared_read32(rv_membus_state_t *bus, uint32_t addr) {
     uint32_t off = addr - RP2350_SIO_BASE;
-    if (off >= RV_SIO_HART1_BOOT_ENTRY && off <= RV_SIO_HART1_BOOT_LAUNCH)
+    if (addr < RV_SIO_NONSEC_BASE &&
+        off >= RV_SIO_HART1_BOOT_ENTRY && off <= RV_SIO_HART1_BOOT_LAUNCH)
         return rv_sio_read(bus, off);
     int saved = get_active_core();
     int saved_bank = sio_bank_override;
     set_active_core(bus->current_hart & 1);
-    sio_set_bank_override(0); /* Secure bank (RV Machine mode) */
+    sio_set_bank_override(rv_sio_bank_ns(bus));
     uint32_t v = mem_read32(addr);
     sio_set_bank_override(saved_bank);
     set_active_core(saved);
@@ -369,14 +390,15 @@ static uint32_t rv_sio_shared_read32(rv_membus_state_t *bus, uint32_t addr) {
 static void rv_sio_shared_write32(rv_membus_state_t *bus, uint32_t addr,
                                   uint32_t val) {
     uint32_t off = addr - RP2350_SIO_BASE;
-    if (off >= RV_SIO_HART1_BOOT_ENTRY && off <= RV_SIO_HART1_BOOT_LAUNCH) {
+    if (addr < RV_SIO_NONSEC_BASE &&
+        off >= RV_SIO_HART1_BOOT_ENTRY && off <= RV_SIO_HART1_BOOT_LAUNCH) {
         rv_sio_write(bus, off, val);
         return;
     }
     int saved = get_active_core();
     int saved_bank = sio_bank_override;
     set_active_core(bus->current_hart & 1);
-    sio_set_bank_override(0); /* Secure bank (RV Machine mode) */
+    sio_set_bank_override(rv_sio_bank_ns(bus));
     mem_write32(addr, val);
     sio_set_bank_override(saved_bank);
     set_active_core(saved);
@@ -401,8 +423,8 @@ static void rv_sio_sync_irqs(rv_membus_state_t *bus) {
 }
 
 /* ACCESSCTRL gate for RV harts (see rp2350_periph_accessctrl_blocked
- * in rp2350_periph.c): suppress accesses to endpoints whose NSP bit
- * is clear in this bus's accessctrl_regs. Defaults are open (0xFF),
+ * in rp2350_periph.c): privilege-aware per datasheet SS10.6.2
+ * (Machine = SP level, User = NSU level). Defaults are open (0xFF),
  * so unprogrammed RV firmware/tests are unchanged. Checked before
  * every fast path (SRAM/ROM/flash/peripherals) on all widths; the
  * ACCESSCTRL window itself has no endpoint and stays programmable.
@@ -410,7 +432,9 @@ static void rv_sio_sync_irqs(rv_membus_state_t *bus) {
  * endpoint reads back 0 (documented simplification — no load-fault
  * injection on the RV bus). */
 static int rv_ac_blocked(rv_membus_state_t *bus, uint32_t addr) {
-    return rp2350_periph_accessctrl_blocked(&bus->periph, addr);
+    return rp2350_periph_accessctrl_blocked(&bus->periph, addr,
+                                            bus->current_hart,
+                                            bus->current_privilege);
 }
 
 uint32_t rv_mem_read32(rv_membus_state_t *bus, uint32_t addr) {
@@ -544,12 +568,28 @@ uint32_t rv_mem_read32(rv_membus_state_t *bus, uint32_t addr) {
             return spi_read32(spi_num, addr & 0xFFFu);
     }
 
+    /* SIO NS mirror window (0xD0020000, SS3.1.1): Machine-mode
+     * (Secure) accesses reach the NS bank via the shared model;
+     * User-mode (Non-secure) mirror accesses bus-fault (read 0). */
+    if (addr >= RV_SIO_NONSEC_BASE && addr < RV_SIO_NONSEC_BASE + 0x200) {
+        if (bus->current_privilege != 3) return 0;
+        { uint32_t v = rv_sio_shared_read32(bus, addr);
+          rv_sio_sync_irqs(bus);
+          return v; }
+    }
+
     /* SIO: handle RP2350-specific registers, fall through for standard */
     if (addr >= RP2350_SIO_BASE && addr < RP2350_SIO_BASE + 0x200) {
         uint32_t offset = addr - RP2350_SIO_BASE;
         uint32_t sio_val = rv_sio_read(bus, offset);
-        /* If CPUID or GPIO_HI or hart launch, return directly */
-        if (offset == RV_SIO_CPUID || (offset >= 0x1A0 && offset <= 0x1BC) || offset == 0x30 ||
+        /* If CPUID or GPIO_HI or hart launch, return directly.
+         * MTIME/MTIMECMP/MTIME_CTRL/RISCV_SOFTIRQ (0x1A0-0x1BC) are
+         * Secure-SIO-only (SS3.1.1: MTIME "present only in the
+         * Secure SIO"; MTIME_CTRL register description: accessible
+         * only to RISC-V Machine mode) — in User mode they fall
+         * through to the shared NS bank, which has no such regs. */
+        if (offset == RV_SIO_CPUID ||
+            (bus->current_privilege == 3 && offset >= 0x1A0 && offset <= 0x1BC) || offset == 0x30 ||
             offset == 0x38 || offset == 0x40 ||
             (membus_rp2350_mode && (offset == 0x14 || offset == 0x34 || offset == 0x48)) ||
             (offset >= RV_SIO_HART1_BOOT_ENTRY && offset <= RV_SIO_HART1_BOOT_LAUNCH))
@@ -721,6 +761,16 @@ void rv_mem_write32(rv_membus_state_t *bus, uint32_t addr, uint32_t val) {
         }
     }
 
+    /* SIO NS mirror window (SS3.1.1): Machine-mode writes reach
+     * the NS bank; User-mode mirror writes bus-fault (dropped). */
+    if (addr >= RV_SIO_NONSEC_BASE && addr < RV_SIO_NONSEC_BASE + 0x200) {
+        if (bus->current_privilege == 3) {
+            rv_sio_shared_write32(bus, addr, val);
+            rv_sio_sync_irqs(bus);
+        }
+        return;
+    }
+
     /* SIO: try RP2350-specific first */
     if (addr >= RP2350_SIO_BASE && addr < RP2350_SIO_BASE + 0x200) {
         uint32_t offset = addr - RP2350_SIO_BASE;
@@ -821,7 +871,8 @@ uint16_t rv_mem_read16(rv_membus_state_t *bus, uint32_t addr) {
     /* M6: 16-bit CLINT/SIO access composes via the 32-bit path so halfword
      * firmware accesses see the same registers as word accesses. */
     if (rv_clint_match(addr & ~3u) ||
-        (addr >= RP2350_SIO_BASE && addr < RP2350_SIO_BASE + 0x200)) {
+        (addr >= RP2350_SIO_BASE && addr < RP2350_SIO_BASE + 0x200) ||
+        (addr >= RV_SIO_NONSEC_BASE && addr < RV_SIO_NONSEC_BASE + 0x200)) {
         uint32_t w = rv_mem_read32(bus, addr & ~3u);
         return (uint16_t)((w >> ((addr & 2) * 8)) & 0xFFFF);
     }
@@ -849,7 +900,8 @@ void rv_mem_write16(rv_membus_state_t *bus, uint32_t addr, uint16_t val) {
     /* M6: 16-bit CLINT/SIO stores are read-modify-write through the 32-bit
      * path (same rule as the ARM H7 subword fix). */
     if (rv_clint_match(addr & ~3u) ||
-        (addr >= RP2350_SIO_BASE && addr < RP2350_SIO_BASE + 0x200)) {
+        (addr >= RP2350_SIO_BASE && addr < RP2350_SIO_BASE + 0x200) ||
+        (addr >= RV_SIO_NONSEC_BASE && addr < RV_SIO_NONSEC_BASE + 0x200)) {
         uint32_t base = addr & ~3u;
         uint32_t shift = (addr & 2) * 8;
         uint32_t w = rv_mem_read32(bus, base);
@@ -894,7 +946,8 @@ uint8_t rv_mem_read8(rv_membus_state_t *bus, uint32_t addr) {
         return rp2350_periph_read8(&bus->periph, addr);
     /* M6: byte CLINT/SIO access composes via the 32-bit path. */
     if (rv_clint_match(addr & ~3u) ||
-        (addr >= RP2350_SIO_BASE && addr < RP2350_SIO_BASE + 0x200)) {
+        (addr >= RP2350_SIO_BASE && addr < RP2350_SIO_BASE + 0x200) ||
+        (addr >= RV_SIO_NONSEC_BASE && addr < RV_SIO_NONSEC_BASE + 0x200)) {
         uint32_t w = rv_mem_read32(bus, addr & ~3u);
         return (uint8_t)((w >> ((addr & 3) * 8)) & 0xFF);
     }
@@ -924,7 +977,8 @@ void rv_mem_write8(rv_membus_state_t *bus, uint32_t addr, uint8_t val) {
     }
     /* M6: byte CLINT/SIO stores are read-modify-write through the 32-bit path. */
     if (rv_clint_match(addr & ~3u) ||
-        (addr >= RP2350_SIO_BASE && addr < RP2350_SIO_BASE + 0x200)) {
+        (addr >= RP2350_SIO_BASE && addr < RP2350_SIO_BASE + 0x200) ||
+        (addr >= RV_SIO_NONSEC_BASE && addr < RV_SIO_NONSEC_BASE + 0x200)) {
         uint32_t base = addr & ~3u;
         uint32_t shift = (addr & 3) * 8;
         uint32_t w = rv_mem_read32(bus, base);

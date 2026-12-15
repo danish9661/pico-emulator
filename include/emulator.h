@@ -543,6 +543,9 @@ int cpu_is_halted_core(int core_id);
 
 /* Synchronized execution */
 void dual_core_step(void);
+/* dual_core_step with an instruction quantum per core per call
+ * (one bind/unbind per quantum instead of per instruction). */
+void dual_core_step_q(int quantum);
 
 /* Host-poll hook run from dual_core_step's WFI/WFE fast-forward path
  * (cooperative mode only). Lets the owner service sockets/TAP during
@@ -566,6 +569,12 @@ void rcp_bootrom_init(void);
  * delayed non-*2 forms, 0 for *2/random_byte): cleared by cpu_step
  * before each Thumb-2 instruction and added to its cycle tick. */
 extern uint32_t rcp_delay_cycles;
+/* Cycles remaining on core c's RCP delay countdown (SS3.6.3.6
+ * abandonment state; 0 = none/expired). */
+uint32_t rcp_delay_remaining(int c);
+/* Advance shared guest-cycle time by n cycles (timing_tick hook in
+ * cpu.c; also ticks timers/SysTick). */
+void timing_advance_cycles(uint32_t cycles);
 
 /* ND address-resolution wait window (wall ms, monotonic; 0 = inactive).
  * Armed by cyw43.c when guest transmits an ICMPv6 Neighbor Solicitation;

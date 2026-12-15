@@ -365,13 +365,27 @@ is the normal XIP window (2 MB default).
   updates for that peer (a sniffing link re-anchors on the
   corrected CLK), and anchor processing re-anchors across the
   2^27 day wrap so the CLK residue survives it
-  (test_bt54_clk_offset_update_and_day_wrap). Remaining limits:
-  negotiated windows above the 1024-frame ring leave the excess
-  pending (above); the exact FHS-reception-slot derivation of the
-  Peripheral offset is not carried by this packet model (the
-  registry clock_offset stands in for it); and per-link
-  drift/clock-dragging are not modelled (one global virtual slot
-  clock).
+  (test_bt54_clk_offset_update_and_day_wrap). The FHS-reception-slot
+  derivation is now carried for links created from a scripted FHS
+  reception (`bt_classic_test_fhs_reception`, test hook): the
+  Central's CLK27-1 at the reception slot is the FHS CLK27-2 field
+  (sender native CLK[27:2] sampled at access-code transmission,
+  Vol 2 Part B 6.5.1.4) shifted left by 1 (CLK1=0: the Central
+  transmits in even slots only), and peripheral_clock_offset is
+  that minus our native CLK27-1 at the reception slot (mod 2^27,
+  2.2.4); the registry clock_offset stands in only as the fallback
+  for synthetic links created without an FHS reception
+  (test_bt54_fhs_offset_and_drift). Per-link drift is modelled as
+  a residue correction on the shared slot clock (test hook
+  `bt_classic_test_set_peer_clock_drift_ppm`; this packet model
+  has no clock-manipulation wire source, so the ppm comes from the
+  hook/registry snapshot): each link's effective CLK adds
+  (slot - epoch) * ppm / 1e6 to its base offset, and a drifted
+  Peripheral's sniff anchors are placed by residue search on the
+  drifted clock (slot spacing shortened/lengthened by the rate
+  error, Dsniff preserved in CLK space), while the global virtual
+  slot clock stays shared. Remaining limit: negotiated windows
+  above the 1024-frame ring leave the excess pending (above).
 - BLE: full in-engine stack over the CYW43 bus — GATT responder
   (loopback + room), legacy + Secure Connections (P-256 ECDH, f4/f5/f6)
   + OOB SMP pairing with file-backed bonding (`-bond-file`), and HCI
@@ -453,18 +467,39 @@ modes: `-net-live` (W5500), `-net-live6300` (W6300).
   defaults to GP10, this board wires GP20): PSRAM init, RAM test
   and image load pass, and the nested RV32 Linux kernel boots
   through Memory/SLUB/clint/clocksource/calibration/devtmpfs.
-  It then stalls before the `workingset:` line (no new kernel
-  output over 250–500 s wall while both ARM cores execute
+  It then appeared to stall before the `workingset:` line (no new
+  kernel output over 250–500 s wall while both ARM cores execute
   billions of instructions; at the default `-clock 1` it stalls
-  even earlier). ARM-side timing paths were audited with
-  temporary instrumentation: TIMER us advancing, alarm3 armed
-  with INTE set, IRQ3 enabled+pending on both cores, and the
-  SDK sleep_until alarm→SEV→WFE wake chain modeled; core1's
-  zeroed SysTick is normal SDK behavior (sleep_until uses the
-  alarm pool, not SysTick). No emulator bug was pinpointed —
-  the stall sits in the guest-nested RV kernel's own timer-wait
-  (mini-rv32ima CLINT fed by elapsedUs deltas of the ARM TIMER),
-  so pico-linux remains blocked at this nested-boot stage.
+  even earlier). Deep re-investigation 2026-12-15 (temporary
+  nested-state tracing of the guest `MiniRV32IMAState` struct in
+  outer SRAM, plus a DTB-bootargs-patched `initcall_debug loglevel=8`
+  UF2) rules out the nested CLINT contract: `mtime` advances at
+  the ARM-TIMER/3 rate the DTB timebase (1 MHz) expects,
+  `timermatch` is programmed ~now+12–16k ticks, MTIP fires
+  (mcause 0x80000007), and `mie` toggles 0x88↔0x08 as the handler
+  reprograms — scaling, compare-latch and level/edge delivery are
+  all intact. `initcall_debug` shows steady initcall progress
+  with no hang, except initcall `0x801789c4`, which itself waits
+  12,579,744 µs of nested time (12 entries × ~1 s timeouts):
+  legitimate on hardware, but in the old cooperative loop virtual
+  time only advances while the host executes guest instructions,
+  stretching that one wait past 170 s wall. Root cause was
+  throughput, not a timer deadlock: `dual_core_step()` bound and
+  unbound the full core context (~80 fields plus register/VFP
+  files) around *every* instruction (~6M guest instr/s), and
+  pico-linux needs ~500 ARM instructions per nested instruction,
+  so the nested kernel advanced only ~2k instructions per
+  million dual steps. Fixed with `dual_core_step_q(quantum)`
+  (`src/cpu.c`): the cooperative main loop now runs 256
+  instructions per core under one bind (quantum=1 under GDB;
+  break on WFI/halt/bkpt), reaching ~65M instr/s (200M in 3.1 s
+  measured). Re-verified with the stock v1.0.0 UF2 + partitioned
+  FAT32 SD image: boot passes `workingset: timestamp_bits=30
+  max_order=12 bucket_order=0` within a bounded 300 s run
+  (devtmpfs at ~60 s wall under host load) and continues into
+  further initcalls past it. Regression test
+  `test_dual_core_step_quantum` covers exact-quantum execution,
+  the quantum=1 wrapper, and WFI breaking the quantum.
 
 ## Flash / UF2 loading
 
@@ -527,12 +562,22 @@ modes: `-net-live` (W5500), `-net-live6300` (W6300).
   and TMDS attach to one bank at a time via PERI_NONSEC (wrong-bank
   access reads 0 / drops writes — the emulator's bus-error
   approximation); MTIME/MTIMECMP/MTIME_CTRL and RISCV_SOFTIRQ stay
-  Secure-bank only, and the RV path always uses the Secure bank
-  (Machine mode; RV User-mode banking not modelled). The RV
+  Secure-bank only. The RV path banks by hart privilege
+  (datasheet §3.1.1: RISC-V Machine mode -> Secure SIO bank,
+  RISC-V User mode -> Non-secure bank; `rv_cpu` publishes
+  `cpu->privilege` to the membus per access): duplicated
+  FIFO/doorbell/spinlock windows, PERI_NONSEC-attached INTERP/TMDS
+  and the Secure-only MTIME/RISCV_SOFTIRQ block follow the bank,
+  the `SIO_NONSEC_BASE` mirror is Machine-only (User mirror
+  accesses fault-drop), and the RV ACCESSCTRL endpoint gate uses
+  the §10.6.2 RISC-V mapping (Machine = SP level, User = NSU
+  level, Machine on hart 1 under FORCE_CORE_NS = NSP) —
+  `test_rv_user_mode_sio_banking` + the rewritten
+  `test_rv_accessctrl_endpoints` pin the table. The RV
   hart-launch mailbox at SIO+0x1C0–0x1CC and ARM TMDS_CTRL at the
   same offsets now have **personality-keyed separate storages**
   (`rv_membus_state_t` vs the membus TMDS statics, with the RV
-  shared-bus bridge pinned to the Secure bank and never forwarding
+  shared-bus bridge banked by privilege (above) and never forwarding
   the mailbox range), so neither side's writes clobber the other.
 
 ## DMA
@@ -586,7 +631,8 @@ modes: `-net-live` (W5500), `-net-live6300` (W6300).
   unchanged. **CPACR is banked by world** (ED88 follows the executing
   world; 0xE002ED88 aliases the NS bank; NSACR additionally gates NS
   FPU access). The RV32 personality enforces ACCESSCTRL endpoints too
-  (hart modelled as Non-secure privileged; denied accesses read 0 /
+  with the §10.6.2 RISC-V privilege mapping (Machine = SP, User =
+  NSU, forced-NS hart1 Machine = NSP; denied accesses read 0 /
   drop writes, no fault injection on the RV bus).
 - **Secure boot** (`secureboot.c`, opt-in `-secure-boot` /
   `-otp-pubkey-hash <hex64>`, WASM `_picoemu_set_secure_boot`):
@@ -645,8 +691,15 @@ modes: `-net-live` (W5500), `-net-live6300` (W6300).
     delay is sampled and the PRNG does not advance, and invalid
     encodings report UNDEFINSTR instead of RCP faults. Documented
     assumptions: parity rule taken as odd popcount (all 20 valid
-    datasheet encodings), canary formula from datasheet snippet,
-    delay abandonment by interrupts unmodelled. RV32 cores have no
+    datasheet encodings), canary formula from datasheet snippet.
+    Delay abandonment by interrupts is modelled per §3.6.3.6
+    (per-core countdown on the shared cycle clock: an instruction
+    issued whilst an abandoned countdown still runs — handler or
+    re-presented insn — waits out the remainder with no new
+    sample/PRNG advance; after expiry the next delayed form
+    resamples; `*2` forms bypass. Residual: effects apply
+    atomically at execution, so a handler cannot observe pre-delay
+    architectural state mid-countdown). RV32 cores have no
     M33 coprocessor access on silicon and none is modelled.
 
 ## HSTX (RP2350)
@@ -828,18 +881,56 @@ modes: `-net-live` (W5500), `-net-live6300` (W6300).
   perso handling is structured for lifecycle (validated enum),
   I2C parameters (2-byte fields + lock bit), password, host-key
   and command-AC/encryption-flag tags (QUERY 0x24 table in STSELib
-  record format, flag bit1=cmd/bit0=rsp), with the remaining
-  defined subject tags on a generic blob store (model);
-  STSAFE WRAP/UNWRAP use a documented CTR+CMAC8 envelope (the
-  overhead is exactly 8 for every payload, matching silicon's
-  STSAFEA_WRAP_OVERHEAD_SIZE; no host-side envelope builder exists
-  in STSELib and no public silicon encoding was found);
-  DERIVE_LORA_KEY and UNWRAP_ISSUER_ENVELOPE are likewise
-  documented model formats in `sdd_secelem.c` (pinned by
-  roundtrip/overhead/rejection tests in-suite).
+  record format, flag bit1=cmd/bit0=rsp), plus (mapped tag-by-tag
+  against the current STSELib `stsafea_put_query.h` et seq.)
+  private-key slot mode 0x13 ([slot][2B operation-mode struct]
+  validated: filler/reserved/EdDSA-variant/genkey-AC rules,
+  ephemeral-slot restriction; QUERY reflects stored mode),
+  host-key provisioning ctrl 0x4A (2B struct, filler validation)
+  and product-data records 0x11 (subtag 0x01 mask id factory
+  QUERY-only; other [subtag][len][data] records structured). The
+  remaining defined tags stay on a generic blob store (model,
+  per-tag reasons at `stsafe_tag_generic` in `sdd_secelem.c`:
+  0x01/0x02/0x04/0x07/0x0C/0x35-37/0x3C are enum-name-only in
+  STSELib with no struct/builder in any tag; 0x3F-0x46 patch tags
+  have only TODO stubs in `stsafea_patch.c`).
+  Authenticated-establish signature tails (volatile KEK ext 0x03,
+  establish-sym ext 0x04, establish-host-key ext 0x18) now verify
+  the real STSELib TBS framing (api layer
+  `stse_sign_for_generic_public_key_slot`: hash-id OID from the
+  tail per `stsafea_hash.h`, TBS = curve_id || host ECDHE point ||
+  device-ephemeral point, both in `[0x04][len][X][len][Y]` form;
+  in-suite host signer via P-256 test hooks, end-to-end through
+  wrapped-host-key / CONFIRM / C-MAC-echo flows).
+  STSAFE WRAP/UNWRAP remain a documented CTR+CMAC8 **model**
+  envelope (overhead exactly 8 for payloads 1..480 and wrapped
+  8..488 per the STSELib sender bounds, pinned at boundaries and
+  against python CTR/CMAC + RFC 3394 divergence vectors):
+  deeper search (STSELib full history/tags v1.0.0–v1.1.11 — only
+  the frame sender `stsafea_wrap_payload`, never an envelope
+  builder; DS13039 §3.2/§4 + DS14609 §2/§4.5 say only "AES key
+  wrap algorithm" + envelope MAC, UM2646 likewise; AN4999/UM2399
+  not public) found no octet-level silicon envelope, and exact
+  +8-at-any-size excludes both RFC 3394 (multiple-of-8) and
+  RFC 5649 (variable padding) — **not silicon-interoperable**.
+  DERIVE_LORA_KEY likewise keeps its model framing ([slot][16B
+  block] -> AES-ECB; the ECB primitive is the public LoRaWAN 1.0
+  session-key core, python-oracle vectors for the 0x01/0x02
+  blocks in-suite, but no public chip framing/KDF was found in
+  STSELib history, DS13039/UM2646, or AN5233 (unrelated ST25DV
+  note)). UNWRAP_ISSUER_ENVELOPE keeps its ECDH+SHA256+CTR/CMAC8
+  model framing with the A100 datasheet (DS12911 §3.2.1) search
+  trail recorded at the handler: silicon uses service-session
+  keys (QUERY base-key record + START_SESSION counter; envelope
+  = cryptogram+MAC, no ECDH point) with no published octet-level
+  derivation — **not silicon-interoperable**. (Incidental fix
+  found by oracle testing: `aes_shift_left128` shifted the wrong
+  way, so in-tree CMAC differed from SP 800-38B; fixed and the
+  two hard-coded CMAC vectors corrected to the standard values,
+  complete-block K1 vector added.)
   Fidelity-style unit tests (timing/WFE SysTick accounting, NVIC
   W1C side effects, virtual time monotonicity) live in the native
-  suite alongside the harness/element tests above (912 tests).
+  suite alongside the harness/element tests above (920 tests).
 - **Devtools** (`devtools.c`): coverage bitmap/heatmap, VCD trace,
   execution tracing — used by the test/tooling flows, not guest-visible.
 - **SWD debug responder** (`swd.c`, `-swd [clk[,dio]]` /
@@ -912,10 +1003,33 @@ modes: `-net-live` (W5500), `-net-live6300` (W6300).
   goes DWT->ITM instead: the ITM window at 0xE0000000 is
   modelled minimally (pico-sdk m33.h M33_ITM_* map) — stimulus
   writes emit Instrumentation packets sized by the access size
-  into the trace FIFO (gated by ITMENA/TER0/TPR), and
-  ACTION=0b10 DWT comparators emit Data Trace Match packets;
-  ACTION=0b11 PC-Value/Data-Address/Data-Value forms are not
-  modelled (no PC/value sampling hook in either membus path).
+  into the trace FIFO (gated by ITMENA/TER0/TPR), ACTION=0b10 DWT
+  comparators emit Data Trace Match packets, and the ACTION=0b11
+  sampled forms are emitted from a PC/value sampling point at the
+  ARM membus entry hooks: the accessing instruction's PC
+  (cpu.r[15], held at the executing instruction by cpu_step; the
+  JIT is bypassed while DWT->ITM tracing is armed, mirroring the
+  ETM gate) and the transferred value (write value at entry; read
+  value sampled by post-access wrappers in the read paths, gated
+  on the armed flag so the untraced path pays one branch). Forms
+  (Armv8-M ARM F1.2.2/F1.2.3/F1.2.4, single-comparator rows):
+  data-address ACTION=0b11 -> Long PC Value packet;
+  data-address-with-value (MATCH=0b11xx) ACTION=0b10 -> Data Value
+  packet, ACTION=0b11 -> PC Value + Data Value; instruction-address
+  ACTION=0b11 -> PC Value packet at the retire observe (documented
+  deviation: the valid-combination table lists ACTION=0b11 PC Value
+  only for Cycle/Limit/Data-Address types, so the single
+  instruction-address form is modelled as the silicon-decodable
+  sampled-PC packet). Still unmodelled, with reasons: linked
+  limit-pair forms (MATCH=0b0011/0b0111/0b1111, linked data value
+  0b1011 — the minimal DWT model has no pair-linking semantics, so
+  no Data Address packets for limit comparators); cycle-counter
+  ACTION=0b11 PC samples (no CYCCNT comparator source modelled);
+  data-value comparators MATCH=0b10xx (value comparison against
+  COMPn not in the minimal model). No RV32 sampling point exists
+  or is needed: Hazard3 has no DWT/ITM and the RV membus does not
+  route the DWT window. Test: test_etm6_dwt_action11_pc_value
+  (scripted guest STR/LDRB, sampled PC/value bytes asserted).
   No full 16-byte formatter framing/CSPSR repacking: on
   silicon the trace FIFO captures the post-TPIU stream
   (datasheet §3.5.7), but this emulator keeps its established
@@ -1072,15 +1186,33 @@ modes: `-net-live` (W5500), `-net-live6300` (W6300).
   injection + stdin-drip protocol: mode 2 right-limit GP3 seek →
   `IP:600`, `IH:0`; mode 3 stall-left GP12 → `IP:0`, `IH:0`;
   mode 4 stall-right GP12 → `IP:600`, `IH:0`; no `!E:` errors, no
-  emulator divergence found). On RP2350/M33 a mode-2 attempt
-  entered homing and reached the backoff phase (scripted assert
-  landed early relative to the slower M33 guest-time dilation)
-  but had not finished within the 330 s wall bound; plain
-  `MT 10`/`MT 0` direction/position verified correct on M33
-  (`IP:10`→`IP:0`), so no M33 divergence is evidenced — the
-  M33 homing completion is merely unobserved within bound.
-  Cooperative guest-time dilation (guest runs at emulator MIPS
-  vs its 125/150 MHz clock) makes all SliderMC runs slow.
+  emulator divergence found). M33 homing completion is now
+  observed on RP2350/M33 (v1.0.0 pico2 UF2, cooperative,
+  `-clock 125`, fully guest-time-scheduled `-script` — UART
+  commands and GPIO limit/stall pulses on one guest-ms timeline,
+  no wall-clock drip): mode 2 (LIMIT_R GP3 pulse during seek →
+  backoff → `IP:600`, `IH:0`), mode 3 (stall-left GP12 pulse →
+  `IP:0`, `IH:0`) and mode 4 (stall-right GP12 pulse → `IP:600`)
+  all complete with no `!E:` errors. Two recipe facts found
+  en route: (1) `-script` UART injection now drips bytes at a
+  fixed 115200-baud pace (and `\n` in script files is LF): an
+  instant burst overflowed the 16-deep PL011 RX FIFO and corrupted
+  every line over 16 bytes (the earlier stdin-drip workaround),
+  and CR-instead-of-LF never satisfied the banner unlock. (2) At
+  the default home_accel of 20mm/s² the M33 seek ramps to a stuck
+  reported velocity (0.198mm/s, measured accel 814.87 constant —
+  reproduced with plain `MT` at SS25/SA20 on M33, while SS50/SA200
+  and RP2040 runs ramp correctly) and the backoff-out finish gate
+  stalls (velocity never falls below its 0.01mm/s threshold);
+  raising `home_accel_1` to 200 via CS (firmware config, seek at
+  home_speed 25mm/s) makes the seek/backoff/finish sequence run
+  to completion as on RP2040. The default-accel crawl is pinned
+  here as a characterised M33 planner/PIO-cadence interaction,
+  not pursued further in this pass. Cooperative guest-time
+  dilation (guest runs at emulator MIPS vs its 125/150 MHz clock,
+  ~16 guest-ms per wall-second under load) makes all SliderMC
+  runs slow: each M33 homing run above took ~4-6 minutes wall
+  for ~20 guest-seconds.
 - **No public RP2350 MAXRAM firmware exists** (release asset
   inventories checked; pico2-debug ships gimmecache only): RP2350
   XIP-window execution is verified with a self-built bare-metal
@@ -1117,14 +1249,33 @@ modes: `-net-live` (W5500), `-net-live6300` (W6300).
   no latch / no IRQ armed), `usbhost_pump` endpoint-count hoist,
   `mem_set_ram_ptr` unchanged-window early-out,
   `get_active_core()` made a header inline over
-  `cpu_active_core_id`. The cooperative loop remains
-  1-instruction-per-core-per-iteration by design (larger RV
-  block budgets starved the CYW43 join handshake when measured
-  previously — see `rv_run_block` call-site note in main.c), so
-  the native cooperative path is still far from 1.0x realtime
-  against the 125/150 MHz guest clocks; the ~1x paced figures
-  above are the WASM block/JIT paths. Full suite green after
-  the optimisations (912/912 merged tree).
+  `cpu_active_core_id`. RV cooperative quantum, re-investigated:
+  the old "larger block budgets starve the CYW43 join" measurement
+  was a naive budget bump that kept the per-iteration servicing at
+  1 tick per block. Measured mechanism (wifi_join_rv32 at naive
+  budget 1024): guest time dilated ~1024x — CLINT mtime advanced
+  43792us per 1.31e9 instructions (SDK join timeouts/delays keyed
+  on CLINT/TIMER0 never matured), PIO system cycles (which
+  `pio_step()` advances exactly 1 per call) and UART RX-timeout
+  countdowns dilated by the same factor. The landed form batches
+  blocks of 256 instructions/hart (`rv_run_block`) but services
+  catch-up ticks by instructions executed at the block boundary:
+  `rv_clint_tick` by insn count, TIMER0/TIMER1 by elapsed guest us
+  (mtime delta), `uart_tick_cycles` / `pio_step_cycles` batched
+  equivalents (idle PIO blocks accrue dividers arithmetically),
+  `usb_step` looped per instruction; step_count still counts guest
+  instructions (max-steps/poll cadences unchanged). Same method,
+  this host under load ~19-24: littleos RV32 cooperative
+  (-max-steps 30000000) 2.72s -> 0.92s wall; wifi_join_rv32 reaches
+  `JOIN DONE` (IP 192.168.4.2) at budget 256 and timed out without
+  it at budget 1 in the same wall bound; pio/dma/timer/usb/
+  dualcore RV32 sweep guests still pass. The ARM cooperative loop
+  is the analogous remaining 1-insn-per-core-per-iteration path in
+  this tree (a batched bind quantum landed in the main tree needs
+  the same catch-up servicing for PIO-paced guests — see
+  `pio_step_cycles`); native cooperative remains far from 1.0x
+  realtime against the 125/150 MHz guest clocks; the ~1x paced
+  figures above are the WASM block/JIT paths.
 - Engine process RSS (node, wasm module + one boot): ~90–160 MB.
   Full simulator page + Pico run in Chromium: ~0.8 GB renderer
   (watchdog-observed) — within the ≤512 MB engine / ≤2 GB page

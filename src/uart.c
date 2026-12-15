@@ -64,16 +64,22 @@ static uint32_t rx_trigger_level(uart_state_t *u) {
 #define UART_RT_TIMEOUT_STEPS 32768
 
 /* Per-step maintenance: RX-timeout countdown for both UARTs. */
-void uart_tick(void) {
+void uart_tick_cycles(uint32_t n) {
+    if (!n) return;
     for (int i = 0; i < 2; i++) {
         uart_state_t *u = &uart_state[i];
-        if (u->rx_rt_ctr > 0 && --u->rx_rt_ctr == 0 && u->rx_count > 0 &&
-            !(u->ris & UART_INT_RT)) {
-            u->ris |= UART_INT_RT;
-            uart_check_irq(i);
+        if (u->rx_rt_ctr > n) {
+            u->rx_rt_ctr -= n;
+        } else if (u->rx_rt_ctr > 0) {
+            u->rx_rt_ctr = 0;
+            if (u->rx_count > 0 && !(u->ris & UART_INT_RT)) {
+                u->ris |= UART_INT_RT;
+                uart_check_irq(i);
+            }
         }
     }
 }
+void uart_tick(void) { uart_tick_cycles(1); }
 
 /* Signal NVIC if any masked interrupt is active */
 static void uart_check_irq(int uart_num) {

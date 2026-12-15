@@ -91,6 +91,9 @@ void uart_init(void);
 /* Per-step timeout maintenance (M26 RX-timeout countdown). Call once per
  * emulated step alongside pio_step()/usb_step(). */
 void uart_tick(void);
+/* Batched uart_tick(): advance the RX-timeout countdowns by n cycles
+ * at once (exact equivalent of n uart_tick() calls). */
+void uart_tick_cycles(uint32_t n);
 
 /* Register access */
 uint32_t uart_read32(int uart_num, uint32_t offset);

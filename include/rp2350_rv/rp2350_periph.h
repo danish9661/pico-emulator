@@ -220,10 +220,14 @@ void rp2350_periph_write32(rp2350_periph_state_t *state, uint32_t addr, uint32_t
 uint8_t rp2350_periph_read8(rp2350_periph_state_t *state, uint32_t addr);
 void rp2350_periph_write8(rp2350_periph_state_t *state, uint32_t addr, uint8_t val);
 
-/* RV32 ACCESSCTRL gate: 1 = RV hart access to addr denied by the
- * endpoint register in this bus's accessctrl_regs (NSP clear).
- * Used by rv_membus.c; defaults (0xFF-filled) never block. */
-int rp2350_periph_accessctrl_blocked(rp2350_periph_state_t *state, uint32_t addr);
+/* RV32 ACCESSCTRL gate (datasheet SS10.6.2 privilege mapping):
+ * hart privilege 3 (Machine) needs the endpoint SP bit, privilege
+ * !=3 (User) needs NSP+NSU; Machine on hart 1 with FORCE_CORE_NS
+ * set needs NSP. 1 = access denied. Used by rv_membus.c; defaults
+ * (0xFF-filled) never block. CORE0/CORE1 master bits are stored
+ * but, as before, do not gate RV harts in this model. */
+int rp2350_periph_accessctrl_blocked(rp2350_periph_state_t *state, uint32_t addr,
+                                     int hart, int privilege);
 
 /* POWMAN brown-out stimulus. The host supply rail defaults to
  * 3300mV (or PICOEMU_VDD_MV at rp2350_periph_init) and is compared

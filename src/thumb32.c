@@ -2621,11 +2621,12 @@ static int t32_gpioc(uint32_t pc, uint16_t upper, uint16_t lower, int ext2) {
  * an invalid salt faults, as does writing an already-valid salt.
  *
  * Delays: plain (non-*2) Secure forms sample the PRNG for a
- * 0..127 cycle delay on hardware (SS3.6.3.6). The emulator does not
- * model the cycles, but does advance the PRNG state on delayed
- * Secure forms (and on Secure rcp_random_byte) so random_byte
- * sequences stay in step; Non-secure execution never delays and
- * never advances the PRNG (see above).
+ * 0..127 cycle delay on hardware (SS3.6.3.6), charged against the
+ * instruction tick by cpu_step. The per-core countdown and its
+ * abandonment-by-interrupt semantics (counter keeps running; next
+ * delayed form waits out the remainder without resampling, or
+ * resamples after expiry) are modelled in rcp_sample_delay below;
+ * Non-secure execution never delays and never advances the PRNG.
  * ======================================================================== */
 static uint64_t rcp_salt[2];
 static uint8_t rcp_valid[2];
@@ -2633,6 +2634,12 @@ static uint8_t rcp_count[2];
 static uint8_t rcp_faulted[2];
 static uint32_t rcp_prng24[2];
 uint8_t rcp_nmi_pending[2];
+/* Delay countdown (SS3.6.3.6): deadline on the shared
+ * global_cycle_count clock at which the current pseudorandom
+ * countdown expires; active flag cleared by rcp_reset. Exported
+ * getter below lets tests observe abandonment state. */
+static uint64_t rcp_delay_until[2];
+static uint8_t rcp_delay_active[2];
 
 void rcp_reset(void) {
     for (int c = 0; c < 2; c++) {
@@ -2642,7 +2649,17 @@ void rcp_reset(void) {
         rcp_faulted[c] = 0;
         rcp_prng24[c] = 0;
         rcp_nmi_pending[c] = 0;
+        rcp_delay_until[c] = 0;
+        rcp_delay_active[c] = 0;
     }
+}
+
+/* Cycles left on core c's RCP delay countdown (0 if none/expired).
+ * Datasheet SS3.6.3.6 abandonment state, for tests. */
+uint32_t rcp_delay_remaining(int c) {
+    if (c < 0 || c > 1 || !rcp_delay_active[c]) return 0;
+    uint64_t now = global_cycle_count;
+    return now < rcp_delay_until[c] ? (uint32_t)(rcp_delay_until[c] - now) : 0;
 }
 
 void rcp_bootrom_init(void) {
@@ -2731,13 +2748,46 @@ uint32_t rcp_delay_cycles;
  * the state; *2 forms, Non-secure execution (SS3.6.3.6: "In the
  * NonSecure state, RCP instructions always execute without delay")
  * and rcp_random_byte never delay. cpu_step adds rcp_delay_cycles
- * to the instruction tick; the PRNG state evolution matches
- * hardware either way. */
+ * to the instruction tick.
+ *
+ * Delay abandonment by interrupts (SS3.6.3.6, modelled here at the
+ * sampling level): silicon stalls the coprocessor opcode interface
+ * during the opcode phase; the Cortex-M33 may abandon a stalled
+ * instruction when an interrupt arrives, the delay counter keeps
+ * counting down in the background, and the next RCP instruction
+ * issued whilst it is still running (in the handler, or the
+ * re-presented interrupted instruction after return) executes
+ * once the existing countdown completes — it does NOT sample a
+ * new delay. Only if the counter has already expired does the
+ * next instruction sample a fresh count. rcp_sample_delay below
+ * implements exactly that against global_cycle_count: while a
+ * countdown is active, a delayed form charges only the remaining
+ * cycles and does not advance the PRNG; after expiry it samples.
+ * *2 forms take no delay at all (SS3.6.3.6: bit 12 "disables the
+ * pseudorandom delay for that instruction only... executes in a
+ * single cycle"); whether a *2 form also waits out a pending
+ * countdown from an abandoned predecessor is not stated — read
+ * literally, bit 12 bypasses it, modelled that way here.
+ * Residual simplification: instruction *effects* are applied
+ * atomically at execution in this interpreter (the countdown is
+ * charged as tick cycles afterwards), so a handler cannot observe
+ * the pre-delay architectural state mid-countdown the way silicon's
+ * opcode-phase stall allows; the countdown/PRNG/abandonment
+ * accounting above is the observable timing contract. */
 static void rcp_sample_delay(int c, int ext2) {
     if (ext2) return;
     if (membus_rp2350_mode && tz_core_is_nonsecure()) return;
+    uint64_t now = global_cycle_count;
+    if (rcp_delay_active[c] && now < rcp_delay_until[c]) {
+        /* Abandoned countdown still running: wait out the rest,
+         * no new sample, PRNG untouched (SS3.6.3.6). */
+        rcp_delay_cycles = (uint32_t)(rcp_delay_until[c] - now);
+        return;
+    }
     rcp_delay_cycles = rcp_prng_output(rcp_prng24[c]) & 0x7Fu;
     rcp_prng_advance(c);
+    rcp_delay_until[c] = now + rcp_delay_cycles;
+    rcp_delay_active[c] = 1;
 }
 
 static int rcp_fail(uint32_t pc) {

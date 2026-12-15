@@ -528,6 +528,25 @@ void bt_classic_test_set_peer_sc(const uint8_t addr[6], int on);
  * the CLK model in cyw43.c. */
 void bt_classic_test_set_peer_clock_offset(const uint8_t addr[6],
                                            uint16_t clock_offset);
+/* Per-peer master-clock drift (ppm vs the virtual slot clock),
+ * test hook only — this packet model has no clock-manipulation wire
+ * source. Snapshotted at Peripheral-role link allocation and
+ * applied live to existing Peripheral-role links (folding the old
+ * residue into the base offset first); sniff anchors of a drifted
+ * link land on the drifted CLK schedule. Clamped to (-1e6, 1e6]. */
+void bt_classic_test_set_peer_clock_drift_ppm(const uint8_t addr[6],
+                                              int32_t ppm);
+/* Scripted FHS packet reception at the current virtual slot
+ * (Vol 2 Part B 6.5.1.4/2.2.4): fhs_clk27_2 is the sender's native
+ * CLK[27:2] field from the FHS payload. Derives the Peripheral
+ * link's master-clock offset from the reception slot — Central
+ * CLK27-1 at reception = (fhs_clk27_2 << 1) (CLK1=0, even Central
+ * slots) minus our native CLK27-1 at the reception slot — and
+ * creates/updates the Peripheral-role link to addr. Returns its
+ * handle, or -1. Links created without an FHS reception keep the
+ * registry clock_offset snapshot as fallback. */
+int bt_classic_test_fhs_reception(const uint8_t addr[6],
+                                  uint32_t fhs_clk27_2);
 void bt_classic_test_set_peer_io_cap(const uint8_t addr[6], uint8_t io_cap);
 int bt_classic_test_handle_for_peer(const uint8_t addr[6]);
 int bt_classic_test_is_authenticated(int handle);
@@ -659,8 +678,9 @@ typedef struct {
      * effective sniff interval at the anchor slot. Dsniff is even
      * (anchors fall on Central slots). The master CLK27-1 value and
      * the slot offset behind it are reported alongside; see the
-     * CLK model notes in cyw43.c for the offset derivation and its
-     * documented approximation (no FHS slot timing in this model). */
+     * CLK model notes in cyw43.c (FHS-slot derivation where an FHS
+     * reception was scripted, registry clock_offset fallback
+     * otherwise; per-link drift via the drift test hook). */
     uint32_t sniff_anchor_phase;
     uint64_t sniff_next_anchor;
     uint32_t master_clk27_1;        /* master CLK[27:1] at probe time */
@@ -668,6 +688,8 @@ typedef struct {
                                      * counter for master CLK27-1 */
     uint32_t sniff_dsniff;          /* chosen Dsniff (= anchor phase) */
     uint8_t sniff_init2;            /* 1 when CLK27=1 selected init 2 */
+    int32_t clk_drift_ppm;          /* per-link drift vs slot clock */
+    uint8_t clk_fhs_derived;        /* 1 = offset from FHS-slot derivation */
 } bt_classic_power_info_t;
 int bt_classic_test_power_info(int handle, bt_classic_power_info_t *out);
 int bt_classic_test_power_mode(int handle);

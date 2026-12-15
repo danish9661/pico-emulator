@@ -47,6 +47,11 @@ static inline void rv_bus_set_hart(rv_cpu_state_t *cpu) {
         int h = cpu->hart_id;
         ((rv_membus_state_t *)cpu->bus)->current_hart =
             (h >= 0 && h < 2) ? h : 0;
+        /* Privilege for SIO banking / ACCESSCTRL (datasheet
+         * SS3.1.1 + SS10.6.2): cpu->privilege is 3 (Machine) or
+         * 0 (User) on Hazard3/RP2350 (mret maps non-M to U). */
+        ((rv_membus_state_t *)cpu->bus)->current_privilege =
+            cpu->privilege;
     }
 }
 static inline uint32_t rv_read32(rv_cpu_state_t *cpu, uint32_t addr) {

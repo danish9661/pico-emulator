@@ -1153,6 +1153,46 @@ void pio_step(void) {
     }
 }
 
+/* Batched pio_step(): advance n system cycles. Exact equivalent of n
+ * pio_step() calls: when every block is idle (the pio_step fast path:
+ * no SM enabled, no latch pending, no IRQ armed) the divider accrual
+ * is done arithmetically in one step — nothing else can change state
+ * without a guest register write, and no writes happen mid-batch.
+ * Otherwise loop the per-cycle step (active SM work is identical). */
+void pio_step_cycles(uint32_t n) {
+    if (!n) return;
+    if (n == 1) { pio_step(); return; }
+    int nblocks = num_pio_blocks_active();
+    int all_idle = 1;
+    for (int b = 0; b < nblocks; b++) {
+        pio_block_t *p = &pio_state[b];
+        if (!(p->ctrl == 0 && p->irq0_inte == 0 && p->irq1_inte == 0 &&
+              !p->sm[0].exec_latch_kind && !p->sm[1].exec_latch_kind &&
+              !p->sm[2].exec_latch_kind && !p->sm[3].exec_latch_kind)) {
+            all_idle = 0;
+            break;
+        }
+    }
+    if (all_idle) {
+        for (int b = 0; b < nblocks; b++) {
+            pio_block_t *p = &pio_state[b];
+            for (int sm = 0; sm < PIO_NUM_SM; sm++) {
+                pio_sm_t *s = &p->sm[sm];
+                uint16_t clk_int = (s->clkdiv >> 16) & 0xFFFF;
+                uint8_t clk_frac = (s->clkdiv >> 8) & 0xFF;
+                if (clk_int != 1 || clk_frac != 0) {
+                    uint32_t effective_int = (clk_int == 0) ? 65536u : clk_int;
+                    uint32_t divisor_fp = (effective_int << 8) | clk_frac;
+                    s->clk_frac_acc =
+                        (uint32_t)(((uint64_t)s->clk_frac_acc + 256ull * n) % divisor_fp);
+                }
+            }
+        }
+        return;
+    }
+    for (uint32_t i = 0; i < n; i++) pio_step();
+}
+
 /* ========================================================================
  * Init
  * ======================================================================== */

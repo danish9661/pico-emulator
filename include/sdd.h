@@ -147,6 +147,13 @@ int sdd_secelem_test_hmac_sha256(const uint8_t *key, int klen, const uint8_t *ms
                                  int len, uint8_t out[32]);
 int sdd_secelem_test_aes_kw_wrap(const uint8_t *key, int klen, const uint8_t *in,
                                  int len, uint8_t *out);
+/* Host-side P-256 signer/ECDH for the authenticated-establish tests
+ * (STSELib api-layer TBS signing: hash(TBS) then ECDSA-sign). */
+int sdd_secelem_test_p256_pubkey(const uint8_t priv[32], uint8_t pub[64]);
+int sdd_secelem_test_p256_sign(const uint8_t priv[32], const uint8_t digest[32],
+                               uint8_t sig[64]);
+int sdd_secelem_test_p256_ecdh(const uint8_t priv[32], const uint8_t peer_pub[64],
+                               uint8_t secret[32]);
 
 /* SPI-mirror ring: 0x100|spi = CS assert, 0x200|spi = CS deassert,
  * 0x00-0xFF = MOSI byte. MISO replies come from the inject queue

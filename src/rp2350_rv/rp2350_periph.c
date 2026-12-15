@@ -1621,15 +1621,18 @@ void rp2350_periph_write32(rp2350_periph_state_t *state, uint32_t addr, uint32_t
     }
 }
 
-/* RV32 ACCESSCTRL gate (round-2): the Hazard3 harts have no
- * TrustZone security state; silicon treats RV bus accesses as
- * Non-secure masters (the ARM bootrom runs the NS client image via
- * RV emulation, and opens ACCESSCTRL NSP bits before launching RV
- * firmware). So an RV access is blocked iff the endpoint's NSP bit
- * is clear in THIS bus's accessctrl_regs — the same endpoint
- * semantics as the ARM path's accessctrl_blocked() for a
- * Non-secure Privileged master (CORE0/CORE1 master-enable bits
- * address the ARM cores, not the RV harts, and do not gate here).
+/* RV32 ACCESSCTRL gate. Privilege/security mapping per RP2350
+ * datasheet SS10.6.2 (bus access control register bit definitions):
+ *   SP  allows Machine-mode RISC-V software;
+ *   NSP allows Machine-mode RISC-V on core 1 when
+ *       FORCE_CORE_NS.CORE1 is set;
+ *   NSU (in addition to NSP) allows User-mode RISC-V software.
+ * (An earlier model treated all RV accesses as Non-secure
+ * Privileged / NSP-gated; that contradicts SS10.6.2 and is replaced
+ * here — test_rv_accessctrl_endpoints pins the datasheet table.)
+ * FORCE_CORE_NS is this bus's accessctrl_regs[0x04>>2] bit1.
+ * CORE0/CORE1/DMA/DBG master bits are stored but do not gate RV
+ * harts in this model (pre-existing simplification, unchanged).
  * Defaults are open: rp2350_periph_init() fills accessctrl_regs
  * with 0xFF, so unprogrammed RV firmware is unchanged. Blocked
  * accesses are suppressed by the caller (read data 0 / write
@@ -1638,12 +1641,21 @@ void rp2350_periph_write32(rp2350_periph_state_t *state, uint32_t addr, uint32_t
  * ARM gate. NOTE: this storage is the pre-existing RV-path copy;
  * ARM-path programming lives in the devtools ACCESSCTRL model
  * (round-1 split, unchanged here). */
-int rp2350_periph_accessctrl_blocked(rp2350_periph_state_t *state, uint32_t addr) {
+int rp2350_periph_accessctrl_blocked(rp2350_periph_state_t *state, uint32_t addr,
+                                     int hart, int privilege) {
     if (!state) return 0;
     int off = accessctrl_endpoint_offset(addr);
     if (off < 0) return 0;
     uint32_t reg = state->accessctrl_regs[(off >> 2) & 0x3F];
-    return !(reg & 2u); /* NSP */
+    if (privilege == 3) {
+        /* Machine mode: Secure-Privileged (SP), unless hart 1 is
+         * forced Non-secure, in which case NSP (SS10.6.2). */
+        if ((hart & 1) && (state->accessctrl_regs[0x04 >> 2] & 2u))
+            return !(reg & 2u); /* NSP */
+        return !(reg & 8u);     /* SP */
+    }
+    /* User mode: NSU level — NSP and NSU both required (SS10.6.2). */
+    return !((reg & 2u) && (reg & 1u));
 }
 
 
