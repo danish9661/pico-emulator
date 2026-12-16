@@ -1297,6 +1297,44 @@ static void t32_ldst_single(uint32_t pc, uint16_t upper, uint16_t lower) {
     /* Simplification: use upper[11:8] to determine form */
     int upper_hi = (upper >> 4) & 0xF;  /* bits[11:8] */
 
+    /* LDR (literal) T2 (ARMv7-M ARM, Load/store single data item):
+     * encoding 1111 1000/1001 U<op> 1111 Rt imm12 with U=0 — a LOAD
+     * with Rn=PC and upper[7]=0 (bits[7:4] in {0001,0011,0101}) loads
+     * from Align(PC,4)-imm12. The U=1 form is the T3 path below
+     * (Rn==15 base = Align(PC,4), +imm12). The imm8/register forms
+     * with Rn=PC are unpredictable on silicon, so intercepting every
+     * Rn==15 load here is encoding-exact. Without this they fell into
+     * the T4/register paths (Rm = imm12&0xF, offset = r[Rm]<<imm2),
+     * loading a garbage mask/value: c64-pico2-w's PLL_USB lock poll
+     * (flash 0x10000BDE: ldr.w r0,[pc,#-0x114] -> 0x80000000) never
+     * saw bit31, spun until its early ~8s watchdog expired, and
+     * reboot-looped with no banner. Rt=15 mirrors the T3 LDR.W case
+     * (literal veneers load PC; PLD-literal sharing the encoding is
+     * treated the same, as in the T3 path). */
+    if (L && Rn == 15 && ((upper >> 7) & 1) == 0) {
+        uint32_t addr = ((pc + 4) & ~3u) - (uint32_t)(lower & 0xFFF);
+        int bits74 = (upper >> 4) & 0xF;
+        int is_signed = ((upper >> 8) & 0xF) == 9;
+        switch (bits74) {
+        case 0x1: /* LDRB / LDRSB literal */
+            cpu.r[Rt] = is_signed ? (uint32_t)(int32_t)(int8_t)mem_read8(addr)
+                                  : (uint32_t)mem_read8(addr);
+            break;
+        case 0x3: /* LDRH / LDRSH literal */
+            cpu.r[Rt] = is_signed ? (uint32_t)(int32_t)(int16_t)mem_read16(addr)
+                                  : (uint32_t)mem_read16(addr);
+            break;
+        case 0x5: /* LDR.W literal */
+            cpu.r[Rt] = (Rt == 15) ? (mem_read32(addr) & ~1u)
+                                   : mem_read32(addr);
+            if (Rt == 15) pc_updated = 1;
+            break;
+        default:
+            goto unhandled_ldst;
+        }
+        return;
+    }
+
     if (upper_hi & 0x8) {
         /* T3: 12-bit unsigned offset. lower = Rt(4):imm12(12) */
         int imm12 = lower & 0xFFF;
@@ -3670,6 +3708,33 @@ static int t32_vfp(uint32_t pc, uint16_t upper, uint16_t lower) {
                 }
                 return 1;
             }
+            /* VCVT (floating-point to integer) family (ARMv8-M ARM
+             * C2.4.328/331-336): plain VCVT rounds toward zero and
+             * VCVTR rounds to nearest-even REGARDLESS of FPSCR.RMode
+             * (plain is the C cast form); VCVTA/N/P/M (U[12]=1) carry
+             * their own RM in opD[1:0] and signedness in L[7]. The
+             * old decode lumped all of these into FPSCR-mode
+             * conversion, so a C cast of e.g. 63.855 rounded to 64
+             * under the default RN FPSCR (SliderMC's planner_sin
+             * LUT index ran one past the table end on M33 at low
+             * accel, sticking reported velocity at -0.198mm/s). */
+            if ((((opD >> 1) & 7) == 6) ||
+                (((upper >> 12) & 1) && opD >= 0xC)) {
+                int unsig, mode;
+                if ((upper >> 12) & 1) {
+                    static const int rm_map[4] = {4, 0, 1, 2}; /* A,N,P,M */
+                    mode = rm_map[opD & 3];
+                    unsig = !((lower >> 7) & 1);
+                } else {
+                    mode = ((lower >> 7) & 1) ? 3 : 0; /* RZ vs RN-even */
+                    unsig = !(opD & 1);
+                }
+                if (!sz64)
+                    vfp_s_set(Sd, vfp_to_int((double)vfp_in32s(Sm), mode, unsig));
+                else
+                    vfp_s_set(Sd, vfp_to_int(vfp_in64d(Dm), mode, unsig));
+                return 1;
+            }
             /* VCVT fixed-point: opD[3]=1, opD[1]=1 (Sd==Sm; imm5
              * shares the Vm/M fields: imm5=(L[4:0]<<1)|L[5], fbits=32-imm5) */
             if ((opD & 0xA) == 0xA) {
@@ -4201,8 +4266,8 @@ static double vfp_maxnm64(double a, double b, int is_min) {
 }
 
 /* FE-space F32/F64 ops (group 0x1F): VSEL (U[7]=0), VMAXNM/VMINNM
- * (U[7]=1, U[5:4]=00, 3-reg), VRINTN/P/M + VCVTA/N (U[7:4] 1111
- * D-masked, opD=U[3:0] 9/10/11/12/13). Returns 1 if FE FPU-shaped. */
+ * (U[7]=1, U[5:4]=00, 3-reg), VRINTN/P/M + VCVTA/N/P/M (U[7:4] 1111
+ * D-masked, opD=U[3:0] 9/10/11/12/13/14/15). Returns 1 if FE FPU-shaped. */
 /* CPACR gate for VFP (CP10/CP11): raise UsageFault NOCP when the
  * current world's bank (or NSACR in Non-secure state) denies access.
  * Default reset state allows everything (see cpacr_vfp_allowed). */
@@ -4260,10 +4325,12 @@ static int t32_vsel(uint32_t pc, uint16_t upper, uint16_t lower) {
             }
             return 1;
         }
-        if ((opD == 12 || opD == 13) && !sz64) {
-            /* VCVTA (12, ties away) / VCVTN (13, ties even) to int;
-             * unsigned = !L[7] */
-            int mode = (opD == 12) ? 4 : 0;
+        if (opD >= 12 && !sz64) {
+            /* VCVTA (12, ties away) / VCVTN (13, ties even) /
+             * VCVTP (14, toward +inf) / VCVTM (15, toward -inf) to
+             * int; unsigned = !L[7] (ARMv8-M ARM C2.4.331-334) */
+            static const int vcvt_rm[4] = {4, 0, 1, 2};
+            int mode = vcvt_rm[opD - 12];
             int unsig = !((lower >> 7) & 1);
             vfp_s_set(Sd, vfp_to_int((double)vfp_in32s(Sm), mode, unsig));
             return 1;

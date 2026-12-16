@@ -14,9 +14,11 @@
 
 #include <string.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include "pio.h"
 #include "gpio.h"
 #include "cyw43.h"
+#include "sdcard.h"
 
 /* L39: chip pin count lives in the membus (declared here to avoid pulling
  * in emulator.h, whose SIO fifo_push/pop clash with the PIO FIFO helpers) */
@@ -332,6 +334,39 @@ static void write_pins(int pio_num, pio_block_t *p, uint8_t base, uint8_t count,
         if (sys >= 0 && !gpio_blocked(pio_num, sys))
             gpio_set_pin((uint8_t)sys, (uint8_t)((val >> i) & 1u));
     }
+}
+
+/* PIO-SPI SD bridge shape check: does this SM run the pico-sdk
+ * spi_cpha0 program (the one pico_shared's tf_card uses for SD cards
+ * wired to non-PL022 pin sets)? Signature: 2-instruction wrap,
+ * OUT PINS,1 / IN PINS,1, 1 side-set pin (SCK), 8-bit frames with
+ * autopull+autopush and left shifts both ways, distinct SCK/MOSI/MISO
+ * system pins. Only consulted when an SD card is attached; the
+ * bridge further gates on the card's CS level in sdcard.c, so other
+ * SPI-shaped PIO users are unaffected while CS is high. */
+static int pio_sm_is_pio_spi(int pio_num, int sm_num) {
+    if (!sdcard_pio_bridge_attached()) return 0;
+    pio_block_t *p = &pio_state[pio_num];
+    pio_sm_t *s = &p->sm[sm_num];
+    if (((s->pinctrl >> 29) & 0x07) != 1) return 0; /* SIDESET_COUNT */
+    if (sm_out_count(s) != 1) return 0;
+    if (sm_pull_thresh(s) != 8 || sm_push_thresh(s) != 8) return 0;
+    if (!sm_autopull(s) || !sm_autopush(s)) return 0;
+    if (sm_in_shift_right(s) || sm_out_shift_right(s)) return 0;
+    uint8_t wb = sm_wrap_bottom(s), wt = sm_wrap_top(s);
+    if ((((wt - wb) & 0x1F) != 1)) return 0;
+    uint16_t i0 = (uint16_t)(p->instr_mem[wb] & 0xFFFFu);
+    uint16_t i1 = (uint16_t)(p->instr_mem[wt] & 0xFFFFu);
+    if (((i0 >> 13) & 0x07) != PIO_OP_OUT) return 0;
+    if (((i0 >> 5) & 0x07) != 0 || (i0 & 0x1F) != 1) return 0; /* OUT PINS,1 */
+    if (((i1 >> 13) & 0x07) != PIO_OP_IN) return 0;
+    if (((i1 >> 5) & 0x07) != 0 || (i1 & 0x1F) != 1) return 0; /* IN PINS,1 */
+    int sck = internal_to_system_pin(p, (uint8_t)((s->pinctrl >> 10) & 0x1F));
+    int mosi = internal_to_system_pin(p, sm_out_base(s));
+    int miso = internal_to_system_pin(p, sm_in_base(s));
+    if (sck < 0 || mosi < 0 || miso < 0) return 0;
+    if (sck == mosi || sck == miso || mosi == miso) return 0;
+    return 1;
 }
 
 static void write_pindirs(int pio_num, pio_block_t *p, uint8_t base, uint8_t count, uint32_t val) {
@@ -1298,6 +1333,21 @@ uint32_t pio_read32(int pio_num, uint32_t offset) {
                     continue;
                 }
             }
+            /* SD PIO-SPI bridge: same treatment — TX always accepts,
+             * RX non-empty while card responses are queued. Without
+             * this the guest's FIFO polls burn its millisecond
+             * timeouts on SM-clocked garbage words (cooperative
+             * stepping) and SD init aborts mid-sequence. */
+            if (pio_sm_is_pio_spi(pio_num, sm)) {
+                fstat |= (1u << (PIO_FSTAT_TXEMPTY_SHIFT + sm));
+                /* RX empty only while CS asserted with no response
+                 * queued; with CS high the guest still clocks dummy
+                 * bytes whose RX reads are discarded (HW FIFO path). */
+                if (sdcard_pio_bridge_cs_active() &&
+                    sdcard_pio_bridge_rx_count(pio_num, sm) == 0)
+                    fstat |= (1u << (PIO_FSTAT_RXEMPTY_SHIFT + sm));
+                continue;
+            }
             if (fifo_full(&p->sm[sm].tx_fifo))
                 fstat |= (1u << (PIO_FSTAT_TXFULL_SHIFT + sm));
             if (fifo_empty(&p->sm[sm].tx_fifo))
@@ -1341,6 +1391,13 @@ uint32_t pio_read32(int pio_num, uint32_t offset) {
                 int q = w6300_pio_rx_level(pio_num, sm);
                 if (q >= 0) rx_lvl = (uint32_t)(q & 0x0F);
             }
+            /* SD PIO-SPI bridge: report bridge ring depth/TX drained */
+            if (pio_sm_is_pio_spi(pio_num, sm)) {
+                int q = sdcard_pio_bridge_rx_count(pio_num, sm);
+                rx_lvl = (uint32_t)((q > 0 ? q :
+                                     (sdcard_pio_bridge_cs_active() ? 0 : 1)) & 0x0F);
+                tx_lvl = 0;
+            }
             flevel |= (tx_lvl << (sm * 8)) | (rx_lvl << (sm * 8 + 4));
         }
         return flevel;
@@ -1370,6 +1427,19 @@ uint32_t pio_read32(int pio_num, uint32_t offset) {
             extern uint32_t w6300_pio_rx_read(int pio_num, int sm);
             if (w6300_pio_rx_ready(pio_num, sm))
                 return w6300_pio_rx_read(pio_num, sm);
+        }
+        /* SD PIO-SPI bridge: serve queued card responses in TX
+         * order. Discard one HW FIFO word (the SM-clocked pin
+         * garbage) per byte served so the SM never wedges on a full
+         * RX FIFO; when no response is queued, fall through to the
+         * normal FIFO pop. */
+        if (pio_sm_is_pio_spi(pio_num, sm)) {
+            uint8_t b;
+            if (sdcard_pio_bridge_rx(pio_num, sm, &b)) {
+                uint32_t dummy = 0;
+                (void)fifo_pop(&p->sm[sm].rx_fifo, &dummy);
+                return b;
+            }
         }
         uint32_t val = 0;
         if (!fifo_pop(&p->sm[sm].rx_fifo, &val))
@@ -1619,6 +1689,22 @@ void pio_write32(int pio_num, uint32_t offset, uint32_t val) {
             extern void w6300_pio_tx_write(int pio_num, int sm, uint32_t val);
             w6300_pio_tx_write(pio_num, sm, val);
         }
+        /* SD PIO-SPI bridge: forward TXF bytes to the SD card model
+         * on spi_cpha0-shaped SMs (byte in the low lane for the
+         * narrow-store path, top byte for MSB-justified pushes).
+         * The push still lands in the HW FIFO below so the SM keeps
+         * clocking (guest flow control polls FIFO status). */
+        if (pio_sm_is_pio_spi(pio_num, sm)) {
+            uint8_t b = (val & 0xFFFFFFu) ? (uint8_t)(val & 0xFFu)
+                                          : (uint8_t)(val >> 24);
+            sdcard_pio_bridge_tx(pio_num, sm, b);
+        } else if (sdcard_pio_bridge_attached()) {
+            static int sdtr = -1;
+            if (sdtr < 0) sdtr = getenv("PICOEMU_SD_TRACE") ? 1 : 0;
+            if (sdtr)
+                fprintf(stderr, "[SD-PIO] TXF pio%d sm%d val=0x%08x not-shaped\n",
+                        pio_num, sm, val);
+        }
         if (!fifo_push(&p->sm[sm].tx_fifo, val))
             fdebug_set(p, sm, PIO_FDEBUG_TXOVER_SHIFT);
         break;
@@ -1712,12 +1798,32 @@ void pio_write32(int pio_num, uint32_t offset, uint32_t val) {
                     break;
                 }
             }
-            /* Latch the forced instruction (overwrites any EXEC latch).
-             * It executes on the next pio_step even if the SM is disabled
-             * or its clock divider is not due; delay cycles are ignored. */
-            s->exec_latch_instr = val & 0xFFFF;
-            s->exec_latch_kind = 1;
-            s->exec_pending = 1;
+            /* Datasheet: "Write to execute an instruction immediately
+             * (including jumps) and then resume execution." Execute it
+             * NOW, under the PINCTRL in effect at the write: the SDK's
+             * pio_sm_set_pins/pindirs helpers rely on this — they write a
+             * temporary PINCTRL, exec SET PINS/PINDIRS via SM_INSTR, then
+             * immediately restore PINCTRL, all within one CPU quantum.
+             * Deferring to the next pio_step ran the forced instruction
+             * under the restored PINCTRL (SET_COUNT=0), silently dropping
+             * the pin/direction write (ws2812 OE on pin 2 never set, so
+             * the side-set pin read back constant pull-up). Only a
+             * stalling forced instruction stays latched for stepper
+             * retry (EXEC_STALLED semantics); delay cycles are ignored
+             * either way. */
+            pio_sm_exec_internal(pio_num, sm, (uint16_t)(val & 0xFFFF),
+                                 PIO_EXEC_FORCED);
+            if (s->exec_latch_kind == 2) {
+                /* OUT EXEC just latched an executee for next cycle;
+                 * leave that latch alone. */
+            } else if (s->stalled) {
+                s->exec_latch_instr = (uint16_t)(val & 0xFFFF);
+                s->exec_latch_kind = 1;
+                s->exec_pending = 1;
+            } else {
+                s->exec_latch_kind = 0;
+                s->exec_pending = 0;
+            }
             break;
         case 0x14:
             s->pinctrl = val;

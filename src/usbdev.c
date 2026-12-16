@@ -117,13 +117,40 @@ static void usbhost_store32le(uint8_t *b, uint32_t v) {
     b[0] = v; b[1] = v >> 8; b[2] = v >> 16; b[3] = v >> 24;
 }
 
+static int usbhost_keys_on;
+static int gh_active; /* guest-host keyboard configured (see below) */
+
+/* Scripted-key hold: a key is delivered as its press report repeated
+ * for this many bInterval polls, then one release report. One poll
+ * (10 ms) is shorter than a guest frame (16.7 ms at 60 fps), so a
+ * single-poll press is routinely processed-and-released between two
+ * of the guest's per-frame HID samples and never seen (PicoPeanutGB
+ * menu: press+release both queued before the next tuh_task, pad
+ * sample reads the release). A held key on real hardware repeats
+ * its report at every poll, and a human tap lasts ~50-150 ms;
+ * 10 polls = 100 ms models that faithfully while keeping the
+ * bInterval poll cadence. */
+#define USBHOST_KEY_HOLD_POLLS 10
+static uint8_t usbhost_held_key;
+static int usbhost_hold_left;
+
 void usbhost_set_keys(const char *text) {
-    if (!text) { usbhost_keys_len = 0; usbhost_keys_pos = 0; return; }
+    usbhost_held_key = 0;
+    usbhost_hold_left = 0;
+    if (!text) { usbhost_keys_len = 0; usbhost_keys_pos = 0; usbhost_keys_on = 0; gh_active = 0; return; }
     strncpy(usbhost_keys, text, sizeof(usbhost_keys) - 1);
     usbhost_keys[sizeof(usbhost_keys) - 1] = 0;
     usbhost_keys_len = (int)strlen(usbhost_keys);
     usbhost_keys_pos = 0;
+    usbhost_keys_on = usbhost_keys_len > 0;
+    /* Keys-off also drops the guest-host personality: usb.c's pump
+     * gates the legacy registry loop on gh_active, so a stale 1
+     * would suppress device-mode endpoint servicing for the rest of
+     * the process (observable in the test suite). */
+    if (!usbhost_keys_on) gh_active = 0;
 }
+
+int usbhost_keys_enabled(void) { return usbhost_keys_on; }
 
 static void msc_clear_guest_host_state(void) {
     usbhost_msc_data_len = usbhost_msc_data_pos = 0;
@@ -328,6 +355,109 @@ int usbhost_hid_class_request(uint8_t bmReq, uint8_t bReq, uint16_t wVal,
     if (bReq == 0x0B) { usbhost_hid_proto = wVal & 1; return 0; }
     if (bReq == 0x09) { usbhost_hid_leds = (uint8_t)wVal; return 0; } /* SET_REPORT (leds in wValue for boot kbd) */
     return -1;
+}
+
+/* ---- Guest-as-host virtual boot keyboard (-usb-keys) ----
+ * TinyUSB-host guests (tuh) enumerate a device on their bus; without a
+ * device-side responder their port-reset/EP0 sequence stalls forever
+ * (no CONNECTED, no descriptors), so scripted keys never arrived.
+ * usb.c's EP0 poll feeds SETUP packets here; we answer with a minimal
+ * boot-HID keyboard (device/config/string/report descriptors, HID
+ * class requests) and register its interrupt-IN endpoint in the usual
+ * registry so usbhost_pump delivers key reports to the guest host. */
+static const uint8_t gh_dev_desc[] = {
+    18, 1, 0x00, 0x02, 0, 0, 0, 64,
+    0x09, 0x12, 0x01, 0x00, 0, 0, 1, 2, 3, 1
+};
+static const uint8_t gh_cfg_desc[] = {
+    9, 2, 34, 0, 1, 1, 0, 0xA0, 50,
+    9, 4, 0, 0, 1, 3, 1, 1, 0,
+    9, 0x21, 0x11, 0x01, 0, 1, 0x22, 63, 0,
+    7, 5, 0x81, 3, 8, 0, 10
+};
+static const uint8_t gh_hid_desc[] = { 9, 0x21, 0x11, 0x01, 0, 1, 0x22, 63, 0 };
+/* Standard 63-byte boot-keyboard report descriptor. */
+static const uint8_t gh_report_desc[] = {
+    0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7,
+    0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0x95, 0x01,
+    0x75, 0x08, 0x81, 0x01, 0x95, 0x05, 0x75, 0x01, 0x05, 0x08, 0x19, 0x01,
+    0x29, 0x05, 0x91, 0x02, 0x95, 0x01, 0x75, 0x03, 0x91, 0x01, 0x95, 0x06,
+    0x75, 0x08, 0x15, 0x00, 0x25, 0x65, 0x05, 0x07, 0x19, 0x00, 0x29, 0x65,
+    0x81, 0x00, 0xC0
+};
+int usbhost_guesthost_active(void) { return gh_active; }
+
+static int gh_string(const char *s, uint16_t wlen, uint8_t *out) {
+    int n = 0;
+    out[n++] = 0; out[n++] = 3; out[n++] = 0x09; out[n++] = 0x04;
+    for (const char *p = s; *p && n + 2 <= 64; p++) {
+        out[n++] = (uint8_t)*p; out[n++] = 0;
+    }
+    out[0] = (uint8_t)n;
+    if (n > (int)wlen) n = wlen;
+    return n;
+}
+
+/* Stage return: 0=STATUS_IN, 1=DATA_IN, 2=DATA_OUT. */
+int usbhost_guesthost_setup(const uint8_t setup[8], uint8_t *data, int *len_out) {
+    uint8_t bm = setup[0], breq = setup[1];
+    uint16_t wval = setup[2] | (setup[3] << 8);
+    uint16_t wlen = setup[6] | (setup[7] << 8);
+    *len_out = 0;
+    if ((bm & 0x60) == 0x20) { /* HID class */
+        if (bm & 0x80) {
+            if (breq == 0x01 && ((wval >> 8) & 3) == 1) { /* GET_REPORT input */
+                int n = usbhost_ep_in(1, 3, data, 8);
+                if (n != 8) { memset(data, 0, 8); n = 8; }
+                *len_out = n;
+                return 1;
+            }
+            int n = usbhost_hid_class_request(bm, breq, wval, 0, wlen, data);
+            if (n > 0) { *len_out = n; return 1; }
+            return 0;
+        }
+        if (breq == 0x09 && wlen > 0) return 2; /* SET_REPORT with data stage */
+        (void)usbhost_hid_class_request(bm, breq, wval, 0, wlen, data);
+        return 0;
+    }
+    if (bm & 0x80) { /* standard IN */
+        if (breq == 6) { /* GET_DESCRIPTOR */
+            int type = wval >> 8, idx = wval & 0xFF;
+            const uint8_t *src = NULL;
+            int slen = 0;
+            if (type == 1) { src = gh_dev_desc; slen = (int)sizeof(gh_dev_desc); }
+            else if (type == 2) { src = gh_cfg_desc; slen = (int)sizeof(gh_cfg_desc); }
+            else if (type == 0x21) { src = gh_hid_desc; slen = (int)sizeof(gh_hid_desc); }
+            else if (type == 0x22) { src = gh_report_desc; slen = (int)sizeof(gh_report_desc); }
+            else if (type == 3) {
+                if (idx == 0) {
+                    static const uint8_t lang[] = { 4, 3, 0x09, 0x04 };
+                    int n = (int)wlen < 4 ? wlen : 4;
+                    memcpy(data, lang, n); *len_out = n; return 1;
+                }
+                const char *s = idx == 1 ? "Pico-emu" : idx == 2 ? "HID Keyboard" : "1";
+                *len_out = gh_string(s, wlen, data);
+                return 1;
+            }
+            if (src) {
+                int n = slen < (int)wlen ? slen : (int)wlen;
+                memcpy(data, src, n);
+                *len_out = n;
+                return 1;
+            }
+            return 0;
+        }
+        if (breq == 8) { data[0] = gh_active ? 1 : 0; *len_out = 1; return 1; }
+        if (breq == 10) { data[0] = 0; *len_out = 1; return 1; }
+        if (breq == 0) { data[0] = data[1] = 0; *len_out = 2; return 1; }
+        return 0;
+    }
+    /* standard OUT (no data stage in our whitelist) */
+    if (breq == 9 && (wval & 0xFF) == 1) { /* SET_CONFIGURATION */
+        usbhost_parse_config(gh_cfg_desc, (int)sizeof(gh_cfg_desc));
+        gh_active = 1;
+    }
+    return 0;
 }
 
 /* ---- MSC Bulk-Only Transport (guest-as-host servicing) ---- */
@@ -686,13 +816,25 @@ int usbhost_ep_out_pending(int epnum, int iface_class) {
  * OUT: consume bytes from host (guest). */
 int usbhost_ep_in(int epnum, int iface_class, uint8_t *buf, int cap) {
     if (iface_class == 3) { /* HID interrupt IN: 8-byte boot reports */
-        static int held;
         if (cap < 8) return 0;
         memset(buf, 0, 8);
-        if (held) { held = 0; return 8; } /* release report */
+        if (usbhost_held_key) {
+            if (usbhost_hold_left > 0) { /* key still held: repeat press */
+                buf[2] = usbhost_held_key;
+                usbhost_hold_left--;
+                return 8;
+            }
+            usbhost_held_key = 0; /* hold expired: release report */
+            return 8;
+        }
         if (usbhost_keys_pos < usbhost_keys_len) {
             uint8_t u = hid_ascii_to_usage(usbhost_keys[usbhost_keys_pos++]);
-            if (u) { buf[2] = u; held = 1; return 8; }
+            if (u) {
+                buf[2] = u;
+                usbhost_held_key = u;
+                usbhost_hold_left = USBHOST_KEY_HOLD_POLLS - 1;
+                return 8;
+            }
         }
         return 0;
     }

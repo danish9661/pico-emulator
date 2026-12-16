@@ -190,6 +190,13 @@ typedef struct {
     pll_state_t pll_sys;
     pll_state_t pll_usb;
 
+    /* CLK_SYS resuscitation (RESUS_CTRL/STATUS + INTE bit0) */
+    uint32_t resus_ctrl;        /* ENABLE/TIMEOUT/FRCE/CLEAR bits as last applied */
+    uint32_t resus_status;      /* bit0 RESUSSED */
+    uint32_t clocks_inte;       /* INTE bit0 (CLK_SYS_RESUS) */
+    uint32_t resus_countdown_us;/* µs until the pending resus event fires */
+    uint8_t resus_pending;      /* 1 while a resus detection is counting down */
+
     /* Watchdog */
     uint32_t wdog_ctrl;         /* ENABLE/PAUSE/TRIGGER bits (TIME composed on read) */
     uint32_t wdog_load;         /* Last TIMELOAD value (also reloaded into wdog_time) */
@@ -219,6 +226,8 @@ void clocks_init(void);
 void clocks_reset(void);
 uint32_t clocks_read32(uint32_t addr);
 void clocks_write32(uint32_t addr, uint32_t val);
+/* CLK_SYS resus detector tick (emulated µs), driven from timer_tick. */
+void clocks_resus_tick(uint32_t us);
 /* PSM direct access (shared by ARM bus and RV bus; RV must bypass the
  * shared-bus translation whose RP2040 PSM address collides with RP2350
  * CLOCKS). addr is canonical (offset = addr & 0xFFF). */

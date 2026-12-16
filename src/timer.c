@@ -74,6 +74,7 @@ void timer_tick(uint32_t cycles) {
      * when this timer block is paused). Arg is microseconds at every
      * call site (timing_tick converts cycles first). */
     watchdog_tick(cycles);
+    clocks_resus_tick(cycles);
     if (timer_state.paused) {
         return;
     }

@@ -26,6 +26,7 @@
 #include "qspidev.h"
 #include "rp2350_rv/rp2350_memmap.h"
 #include "harness.h"
+#include "dma.h"
 
 /* ========================================================================
  * Single-Core Global State
@@ -2529,6 +2530,11 @@ static void __attribute__((hot)) timing_tick(uint32_t cycles) {
     systick_tick(cycles);
     /* SIO divider compute window counts executing-core cycles. */
     sio_advance_cycles(owner_core, cycles);
+    /* Paced DMA (HSTX / DMA-timer TREQ channels) advances one beat per
+     * DREQ pulse earned over these cycles; no-op when none are armed. */
+    dma_service_cycles(cycles);
+    /* Aged deferred DREQ-paced chain hops (synchronous partners). */
+    dma_deferred_step(cycles);
 }
 
 /* ========================================================================
@@ -3420,11 +3426,30 @@ void cpu_step_core(int core_id) {
  * Set by the owner (main.c cooperative loop); NULL in threaded mode. */
 void (*picoemu_ff_poll_hook)(void) = NULL;
 
-void dual_core_step_q(int quantum) {
+/* Cooperative WFE-park SysTick accounting (mirrors the threaded
+ * corepool_wfe_sleep_* delta scheme): global_cycle_count snapshot taken
+ * when a core parks in WFI/WFE and refreshed at each servicing while it
+ * stays parked, so the parked core's SysTick free-runs by the cycles its
+ * peer actually executed instead of a flat 1 cycle per call. The flat
+ * tick was correct only at quantum=1; at quantum=256 the parked core's
+ * tick ran 256x slow (SliderMC cooperative pre-banner stall: core0
+ * parked in __wfe while core1 busy-spun its idle loop, so core0's
+ * SysTick advanced 1 cycle per 256 peer instructions and scheduler
+ * delays never expired in any bounded run). */
+static uint64_t coop_wfe_sleep_snap[NUM_CORES] = {0, 0};
+static int coop_wfe_sleep_valid[NUM_CORES] = {0, 0};
+
+uint64_t dual_core_step_q(int quantum) {
     static int current = 0;
     /* Fast-forwarded microseconds since the last forced WFE re-evaluation
      * wakeup (see below). */
     static uint32_t wfe_wake_acc_us = 0;
+    /* Executed-cycle accounting for the caller's cycle-paced peripheral
+     * servicing (see emulator.h): global_cycle_count delta minus the
+     * WFI fast-forward span added below, which is slept time, not
+     * executed instructions. */
+    uint64_t start_cycles = global_cycle_count;
+    uint64_t ff_cycles = 0;
 
     for (int i = 0; i < num_active_cores; i++) {
         int c = current % num_active_cores;
@@ -3484,8 +3509,17 @@ void dual_core_step_q(int quantum) {
                 /* Slept time is guest time: advance the shared cycle
                  * counter (vtime/monitors/script clocks) by the
                  * fast-forwarded span, which timing_tick never sees. */
+                ff_cycles += (uint64_t)chunk_us *
+                    (timing_config.cycles_per_us ? timing_config.cycles_per_us : 1);
                 global_cycle_count += (uint64_t)chunk_us *
                     (timing_config.cycles_per_us ? timing_config.cycles_per_us : 1);
+                /* The FF span above already ticked both cores' SysTick;
+                 * re-sync park snapshots so the peer-delta path below
+                 * does not tick it a second time. */
+                for (int sc = 0; sc < NUM_CORES; sc++) {
+                    if (coop_wfe_sleep_valid[sc])
+                        coop_wfe_sleep_snap[sc] = global_cycle_count;
+                }
                 /* Service host I/O while the guest sleeps: without this,
                  * the main loop's step-count polls starve across multi-ms
                  * fast-forward chunks (socket accepts/RX delayed seconds). */
@@ -3493,8 +3527,30 @@ void dual_core_step_q(int quantum) {
                     picoemu_ff_poll_hook();
                 ff_us = chunk_us;
             } else {
-                /* SysTick keeps running while the core is asleep. */
-                systick_tick_for_core(c, 1);
+                /* Peer still running: the parked core's SysTick free-runs
+                 * by the peer-executed cycle delta since its last
+                 * servicing (see coop_wfe_sleep_snap above). A zero delta
+                 * (peer halted / executed nothing) keeps the old 1-cycle
+                 * liveness trickle. */
+                if (!coop_wfe_sleep_valid[c]) {
+                    coop_wfe_sleep_snap[c] = global_cycle_count;
+                    coop_wfe_sleep_valid[c] = 1;
+                    systick_tick_for_core(c, 1);
+                } else {
+                    uint64_t now = global_cycle_count;
+                    uint64_t delta = now - coop_wfe_sleep_snap[c];
+                    coop_wfe_sleep_snap[c] = now;
+                    if (delta == 0) {
+                        systick_tick_for_core(c, 1);
+                    } else {
+                        while (delta > 0) {
+                            uint32_t chunk = (delta > 0xFFFFFFFFu)
+                                ? 0xFFFFFFFFu : (uint32_t)delta;
+                            systick_tick_for_core(c, chunk);
+                            delta -= chunk;
+                        }
+                    }
+                }
             }
 
             /* Check for pending interrupt that would wake this core */
@@ -3506,13 +3562,18 @@ void dual_core_step_q(int quantum) {
                        nvic_states[c].pendsv_pending ||
                        harness_deadline_peek();
             set_active_core(saved_core);
-            if (!wake && c == CORE0 && ff_us > 0) {
+            if (!wake && c == CORE0 && ff_us > 0 && !timer_state.armed) {
                 /* Bounded spurious wakeup: real HW wakes WFE on SEV and
                  * other events we don't model (e.g. an alarm-pool
                  * callback whose timer IRQ was never programmed). SDK WFE
                  * loops always re-check their condition, so waking every
                  * ~5ms of fast-forwarded time is harmless and prevents
-                 * eternal sleep. */
+                 * eternal sleep. Gated on no TIMER alarm being armed:
+                 * with an alarm armed the FF chunk above already lands
+                 * exactly on its deadline and the IRQ pending check wakes
+                 * the core — silicon has no 5ms spurious wakeups, and
+                 * pico-sdk's pico_sync_test counts them (≤5 expected;
+                 * the unconditional hack produced 7 for a 50ms wait). */
                 wfe_wake_acc_us += ff_us;
                 if (wfe_wake_acc_us >= 5000) {
                     wfe_wake_acc_us = 0;
@@ -3521,6 +3582,7 @@ void dual_core_step_q(int quantum) {
             }
             if (!wake) continue;
             cores[c].is_wfi = 0;  /* Wake up */
+            coop_wfe_sleep_valid[c] = 0;
             /* WFI fast-forward elapsed time above is low-power time:
              * the ETM cycle counter stops there, so route the wake
              * through the observer (emits a U=1 cycle-count packet
@@ -3551,7 +3613,15 @@ void dual_core_step_q(int quantum) {
                 break;
         }
         cpu_unbind_core_context(c, &ctx);
+        /* Park snapshot: a core that just slept in WFI/WFE starts its
+         * SysTick free-run delta from here (its own executed cycles up
+         * to the sleep instruction already ticked its SysTick). */
+        if (cores[c].is_wfi) {
+            coop_wfe_sleep_snap[c] = global_cycle_count;
+            coop_wfe_sleep_valid[c] = 1;
+        }
     }
+    return (global_cycle_count - start_cycles) - ff_cycles;
 }
 
 void dual_core_step(void) {

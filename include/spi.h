@@ -53,6 +53,7 @@
 #define SPI_INT_TX      (1u << 3)   /* TX FIFO half-empty */
 
 /* CR1 bits */
+#define SPI_CR1_LBM     (1u << 0)   /* Loopback mode: MOSI feeds MISO internally */
 #define SPI_CR1_SSE     (1u << 1)   /* SPI enable */
 
 #define SPI_FIFO_SIZE   8   /* PL022 has 8-deep FIFOs */

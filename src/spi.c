@@ -98,7 +98,21 @@ static void spi_execute_transfers(spi_state_t *s) {
     int spi_num = (int)(s - spi_state);
     while (s->tx_count > 0) {
         uint16_t mosi = tx_pop(s);
-        if (s->device.xfer) {
+        if (s->cr1 & SPI_CR1_LBM) {
+            /* PL022 loopback (CR1.LBM): TX data is fed back as RX data
+             * on-chip; no external device is clocked and MISO is ignored.
+             * pico-sdk spi_dma depends on this for its loopback test. */
+            if (wide) {
+                int fed_hi = dma_spi_rx_feed(spi_num, (uint8_t)(mosi >> 8));
+                int fed_lo = dma_spi_rx_feed(spi_num, (uint8_t)(mosi & 0xFF));
+                if (!fed_hi && !fed_lo) rx_push(s, mosi);
+                else if (!fed_hi) rx_push(s, (uint16_t)(mosi >> 8));
+                else if (!fed_lo) rx_push(s, (uint16_t)(mosi & 0xFF));
+            } else {
+                if (!dma_spi_rx_feed(spi_num, (uint8_t)mosi))
+                    rx_push(s, (uint16_t)(mosi & 0xFF));
+            }
+        } else if (s->device.xfer) {
             if (wide) {
                 uint16_t m1 = s->device.xfer(s->device.ctx, (uint8_t)(mosi >> 8));
                 uint16_t m0 = s->device.xfer(s->device.ctx, (uint8_t)(mosi & 0xFF));

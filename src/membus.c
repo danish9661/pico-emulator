@@ -679,11 +679,43 @@ static void xip_ssi_write(uint32_t offset, uint32_t val) {
     }
 }
 
+/* RP2040 XIP cache counter model (datasheet §4.12 / xip.h):
+ * CTR_ACC is a saturating counter incremented on every XIP access
+ * (cacheable and non-cacheable aliases alike); CTR_HIT increments when
+ * a cacheable access hits a resident 64-byte line. Writes to a
+ * CTR register clear it (any value). A direct-mapped tag store stands
+ * in for the 16KB cache for counter purposes only -- read data still
+ * comes straight from the flash backing store, and writes through the
+ * cacheable alias invalidate the line without allocating (matching
+ * the pico-sdk flash/cache_perfctr sequence). RP2350 has its own
+ * XIP_CTRL at 0x400C8000 (qdev) and no counting here. */
+static uint32_t xip_cache_tag[256];
+static uint8_t xip_cache_valid[256];
+
+static void xip_cache_count_access(uint32_t addr, int cacheable) {
+    if (membus_rp2350_mode) return;
+    if (xip_ctr_acc != 0xFFFFFFFFu) xip_ctr_acc++;
+    if (!cacheable) return;
+    uint32_t line = addr >> 6;
+    uint32_t idx = line & 0xFFu;
+    if (xip_cache_valid[idx] && xip_cache_tag[idx] == line) {
+        if (xip_ctr_hit != 0xFFFFFFFFu) xip_ctr_hit++;
+    } else {
+        xip_cache_tag[idx] = line;
+        xip_cache_valid[idx] = 1;
+    }
+}
+
+static void xip_cache_invalidate_line(uint32_t addr) {
+    if (membus_rp2350_mode) return;
+    xip_cache_valid[(addr >> 6) & 0xFFu] = 0;
+}
+
 static uint32_t xip_ctrl_read(uint32_t offset) {
     switch (offset) {
     case XIP_CTRL_OFFSET:    return xip_ctrl_reg;
     case XIP_FLUSH_OFFSET:   return 0;  /* Always reads as 0 (strobe register) */
-    case XIP_STAT_OFFSET:    return (1u << 2) | (1u << 1);  /* FIFO_EMPTY=1, FLUSH_READY=1 */
+    case XIP_STAT_OFFSET:    return 0x03;  /* FLUSH_READY=bit0, FIFO_EMPTY=bit1 (xip.h) */
     case XIP_CTR_HIT_OFFSET: return xip_ctr_hit;
     case XIP_CTR_ACC_OFFSET: return xip_ctr_acc;
     case XIP_STREAM_ADDR:    return xip_stream_addr;
@@ -696,9 +728,9 @@ static uint32_t xip_ctrl_read(uint32_t offset) {
 static void xip_ctrl_write(uint32_t offset, uint32_t val) {
     switch (offset) {
     case XIP_CTRL_OFFSET:    xip_ctrl_reg = val & 0x0B; break;  /* EN, ERR_BADWRITE, POWER_DOWN */
-    case XIP_FLUSH_OFFSET:   break;  /* Strobe: accept and ignore (no actual cache) */
-    case XIP_CTR_HIT_OFFSET: xip_ctr_hit = val; break;
-    case XIP_CTR_ACC_OFFSET: xip_ctr_acc = val; break;
+    case XIP_FLUSH_OFFSET:   memset(xip_cache_valid, 0, sizeof(xip_cache_valid)); break;
+    case XIP_CTR_HIT_OFFSET: xip_ctr_hit = 0; break;   /* WC: any write clears */
+    case XIP_CTR_ACC_OFFSET: xip_ctr_acc = 0; break;   /* WC: any write clears */
     case XIP_STREAM_ADDR:    xip_stream_addr = val; break;
     case XIP_STREAM_CTR:     xip_stream_ctr = val; break;
     default: break;
@@ -1882,8 +1914,10 @@ void mem_write32(uint32_t addr, uint32_t val) {
         return;
     }
 
-    /* Writes to XIP flash (and uncached aliases) are ignored */
+    /* Writes to XIP flash (and uncached aliases) are ignored, but a
+     * cacheable-alias write invalidates the cache line (datasheet). */
     if (addr >= FLASH_BASE && addr < FLASH_BASE + qdev_flash_window_size()) {
+        xip_cache_invalidate_line(addr);
         return;
     }
     if (addr >= XIP_NOALLOC_BASE && addr < XIP_NOALLOC_BASE + qdev_flash_window_size()) return;
@@ -1893,21 +1927,27 @@ void mem_write32(uint32_t addr, uint32_t val) {
      * (flash), NOT XIP_CTRL (moved to APB 0x400C8000). Writes ignored. */
     if (membus_rp2350_mode && addr >= 0x14000000 && addr < 0x14000000 + qdev_flash_window_size()) return;
 
-    /* RP2350 XIP_CTRL (0x400C8000): WRITABLE_M1 gates PSRAM writes */
-    if (membus_rp2350_mode && addr >= 0x400C8000u && addr < 0x400C8020u) {
-        qdev_xip_ctrl_write32(addr & 0xFFFu, val);
+    /* RP2350 XIP_CTRL (0x400C8000, incl. atomic aliases): WRITABLE_M1
+     * gates PSRAM writes. The SDK sets it via hw_set_bits, i.e. a store
+     * to the SET alias (0x400CA000); a plain-range check alone missed
+     * that store, WRITABLE_M1 never latched, and every PSRAM XIP write
+     * was dropped (PSRAM-heap objects silently corrupt: PicoPeanutGB's
+     * RomLister DIR failed FatFs validate()). Apply alias RMW. */
+    if (membus_rp2350_mode && (addr & ~0x3000u) >= 0x400C8000u &&
+        (addr & ~0x3000u) < 0x400C8020u) {
+        uint32_t off = (addr & ~0x3000u) & 0xFFFu;
+        uint32_t alias = addr & 0x3000u;
+        uint32_t cur = qdev_xip_ctrl_read32(off);
+        uint32_t nv = (alias == 0x1000u) ? (cur ^ val) :
+                      (alias == 0x2000u) ? (cur | val) :
+                      (alias == 0x3000u) ? (cur & ~val) : val;
+        qdev_xip_ctrl_write32(off, nv);
         return;
     }
 
     /* RP2350 QMI (0x400D0000): direct-mode flash/PSRAM + M0/M1 regs */
     if (membus_rp2350_mode && addr >= 0x400D0000u && addr < 0x400D1000u) {
         qdev_qmi_write32(addr - 0x400D0000u, val);
-        return;
-    }
-
-    /* RP2350 XIP_CTRL (0x400C8000): WRITABLE_M1 gates PSRAM writes */
-    if (membus_rp2350_mode && addr >= 0x400C8000u && addr < 0x400C8020u) {
-        qdev_xip_ctrl_write32(addr & 0xFFFu, val);
         return;
     }
 
@@ -2286,7 +2326,21 @@ void mem_write32(uint32_t addr, uint32_t val) {
     }
 
     /* RP2350-specific peripherals (both shared stubs and M33-mode routing) */
-    if (sha256_match(addr)) { sha256_write(addr & 0xFFF, val); return; }
+    if (sha256_match(addr)) {
+        uint32_t soff = addr & 0xFFF;
+        uint32_t salias = addr & 0x3000;
+        /* CSR is configured with hw_set_bits/hw_clear_bits (SET/CLR
+         * atomic aliases) by the SDK: resolve the alias RMW against the
+         * current CSR here, as the rp2350_periph path does generically.
+         * WDATA writes are never aliased (data, not a config register). */
+        if (soff == SHA256_CSR && salias != 0) {
+            uint32_t cur = sha256_read(soff);
+            val = (salias == 0x2000) ? (cur | val) :
+                  (salias == 0x3000) ? (cur & ~val) : (cur ^ val);
+        }
+        sha256_write(soff, val);
+        return;
+    }
     if (hstx_match(addr)) {
         uint32_t base = addr & ~0x3000u;
         if (base >= HSTX_FIFO_BASE && base < HSTX_FIFO_BASE + HSTX_FIFO_SIZE)
@@ -2350,6 +2404,13 @@ void mem_write16(uint32_t addr, uint16_t val) {
      * size): route halfword writes here, the 32-bit path cannot. */
     if (itm_match(addr)) { itm_write(addr, val, 2); return; }
 
+    /* SHA-256 WDATA accepts halfword writes (little-endian assembly
+     * into message words; datasheet), incl. DMA-fed byte/half streams. */
+    if (sha256_match(addr) && (addr & 0xFFF) == SHA256_WDATA) {
+        sha256_wdata_write_sub(val, 2);
+        return;
+    }
+
     /* XIP SRAM window first (see mem_write32). */
     {
         uint32_t offset;
@@ -2361,7 +2422,30 @@ void mem_write16(uint32_t addr, uint16_t val) {
         }
     }
 
+    /* PSRAM XIP window (RP2350 QMI CS1, 0x11000000+): subword accesses
+     * take the same WRITABLE_M1 gate as the 32-bit path (mem_write32).
+     * Without this branch, byte/halfword STRB/STRH to PSRAM were
+     * silently dropped: TLSF-backed guest heaps (pico-lutionX dx_heap
+     * Header) store their per-block header fields with byte stores, so
+     * the fields stayed at the 0xFF memset fill, the pool field read
+     * back 0xFF, and dx_free took the RefBlock recursion path on
+     * interior pointers -- walking a string pointer as a child count
+     * until the stack overwrote the malloc spinlock ticket
+     * (pico-lutionX early spinlock deadlock, Campaign C). */
+    if (qdev_psram_size() &&
+        ((addr >= QDEV_PSRAM_XIP_BASE && addr < QDEV_PSRAM_XIP_BASE + QDEV_PSRAM_XIP_MAX) ||
+         (addr >= QDEV_PSRAM_XIP_BASE2 && addr < QDEV_PSRAM_XIP_BASE2 + QDEV_PSRAM_XIP_MAX))) {
+        if (qdev_writable_m1() && qdev_psram_contains(addr)) {
+            uint32_t off = addr - (addr >= QDEV_PSRAM_XIP_BASE2 ? QDEV_PSRAM_XIP_BASE2 : QDEV_PSRAM_XIP_BASE);
+            uint32_t n = 2;
+            if (off + n > qdev_psram_size()) n = qdev_psram_size() - off;
+            memcpy(qdev_psram_data() + off, &val, n);
+        }
+        return;
+    }
+
     if (addr >= FLASH_BASE && addr < FLASH_BASE + qdev_flash_window_size()) {
+        xip_cache_invalidate_line(addr);
         return;
     }
 
@@ -2512,6 +2596,13 @@ void mem_write8(uint32_t addr, uint8_t val) {
     /* ITM stimulus: byte writes are the printf-style common case. */
     if (itm_match(addr)) { itm_write(addr, val, 1); return; }
 
+    /* SHA-256 WDATA accepts byte writes (little-endian assembly into
+     * message words; the SDK DMA path streams bytes here). */
+    if (sha256_match(addr) && (addr & 0xFFF) == SHA256_WDATA) {
+        sha256_wdata_write_sub(val, 1);
+        return;
+    }
+
     /* XIP SRAM window first (see mem_write32). */
     {
         uint32_t offset;
@@ -2523,8 +2614,42 @@ void mem_write8(uint32_t addr, uint8_t val) {
         }
     }
 
+    /* PSRAM XIP window (see mem_write32) */
+    if (qdev_psram_size() &&
+        ((addr >= QDEV_PSRAM_XIP_BASE && addr < QDEV_PSRAM_XIP_BASE + QDEV_PSRAM_XIP_MAX) ||
+         (addr >= QDEV_PSRAM_XIP_BASE2 && addr < QDEV_PSRAM_XIP_BASE2 + QDEV_PSRAM_XIP_MAX))) {
+        if (qdev_writable_m1() && qdev_psram_contains(addr)) {
+            uint32_t off = addr - (addr >= QDEV_PSRAM_XIP_BASE2 ? QDEV_PSRAM_XIP_BASE2 : QDEV_PSRAM_XIP_BASE);
+            qdev_psram_data()[off] = val;
+        }
+        return;
+    }
+
     if (addr >= FLASH_BASE && addr < FLASH_BASE + qdev_flash_window_size()) {
+        xip_cache_invalidate_line(addr);
         return;  /* Flash writes ignored */
+    }
+
+    /* PSRAM XIP window (RP2350 QMI CS1, 0x11000000+): subword accesses
+     * take the same WRITABLE_M1 gate as the 32-bit path (mem_write32).
+     * Without this branch, byte/halfword STRB/STRH to PSRAM were
+     * silently dropped: TLSF-backed guest heaps (pico-lutionX dx_heap
+     * Header) store their per-block header fields with byte stores, so
+     * the fields stayed at the 0xFF memset fill, the pool field read
+     * back 0xFF, and dx_free took the RefBlock recursion path on
+     * interior pointers -- walking a string pointer as a child count
+     * until the stack overwrote the malloc spinlock ticket
+     * (pico-lutionX early spinlock deadlock, Campaign C). */
+    if (qdev_psram_size() &&
+        ((addr >= QDEV_PSRAM_XIP_BASE && addr < QDEV_PSRAM_XIP_BASE + QDEV_PSRAM_XIP_MAX) ||
+         (addr >= QDEV_PSRAM_XIP_BASE2 && addr < QDEV_PSRAM_XIP_BASE2 + QDEV_PSRAM_XIP_MAX))) {
+        if (qdev_writable_m1() && qdev_psram_contains(addr)) {
+            uint32_t off = addr - (addr >= QDEV_PSRAM_XIP_BASE2 ? QDEV_PSRAM_XIP_BASE2 : QDEV_PSRAM_XIP_BASE);
+            uint32_t n = 1;
+            if (off + n > qdev_psram_size()) n = qdev_psram_size() - off;
+            memcpy(qdev_psram_data() + off, &val, n);
+        }
+        return;
     }
 
     /* XIP SRAM */
@@ -2709,6 +2834,7 @@ static uint32_t mem_read32_impl(uint32_t addr) {
         uint32_t offset = (addr - FLASH_BASE) & (qdev_flash_window_size() - 1);
         uint32_t val;
         memcpy(&val, &cpu.flash[offset], 4);
+        xip_cache_count_access(addr, 1);
         timing_advance_cycles(2); /* XIP cache-miss class latency */
         return val;
     }
@@ -2716,24 +2842,28 @@ static uint32_t mem_read32_impl(uint32_t addr) {
         uint32_t offset = (addr - XIP_NOALLOC_BASE) & (qdev_flash_window_size() - 1);
         uint32_t val;
         memcpy(&val, &cpu.flash[offset], 4);
+        xip_cache_count_access(addr, 0);
         return val;
     }
     if (addr >= XIP_NOCACHE_BASE && addr < XIP_NOCACHE_BASE + 0x1000000u) {
         uint32_t offset = (addr - XIP_NOCACHE_BASE) & (qdev_flash_window_size() - 1);
         uint32_t val;
         memcpy(&val, &cpu.flash[offset], 4);
+        xip_cache_count_access(addr, 0);
         return val;
     }
     if (addr >= XIP_NOCACHE_NOALLOC && addr < XIP_NOCACHE_NOALLOC + 0x1000000u) {
         uint32_t offset = (addr - XIP_NOCACHE_NOALLOC) & (qdev_flash_window_size() - 1);
         uint32_t val;
         memcpy(&val, &cpu.flash[offset], 4);
+        xip_cache_count_access(addr, 0);
         return val;
     }
 
-    /* RP2350 XIP_CTRL (0x400C8000) */
-    if (membus_rp2350_mode && addr >= 0x400C8000u && addr < 0x400C8020u) {
-        return qdev_xip_ctrl_read32(addr & 0xFFFu);
+    /* RP2350 XIP_CTRL (0x400C8000; alias reads return the base value) */
+    if (membus_rp2350_mode && (addr & ~0x3000u) >= 0x400C8000u &&
+        (addr & ~0x3000u) < 0x400C8020u) {
+        return qdev_xip_ctrl_read32((addr & ~0x3000u) & 0xFFFu);
     }
 
     /* RP2350 QMI (0x400D0000) */
@@ -3034,8 +3164,21 @@ static uint16_t mem_read16_impl(uint32_t addr) {
         uint32_t offset = (addr - FLASH_BASE) & (qdev_flash_window_size() - 1);
         uint16_t val;
         memcpy(&val, &cpu.flash[offset], 2);
+        xip_cache_count_access(addr, 1);
         return val;
     }
+    /* PSRAM XIP window (see mem_read32_impl): subword reads returned
+     * the unmapped value (0xFF byte / 0 halfword) before this branch,
+     * which made guest TLSF header fields in PSRAM read as 0xFF. */
+    if (qdev_psram_size() &&
+        ((addr >= QDEV_PSRAM_XIP_BASE && addr < QDEV_PSRAM_XIP_BASE + QDEV_PSRAM_XIP_MAX) ||
+         (addr >= QDEV_PSRAM_XIP_BASE2 && addr < QDEV_PSRAM_XIP_BASE2 + QDEV_PSRAM_XIP_MAX))) {
+        uint16_t v = 0;
+        if (qdev_psram_contains(addr))
+            memcpy(&v, qdev_psram_data() + (addr - (addr >= QDEV_PSRAM_XIP_BASE2 ? QDEV_PSRAM_XIP_BASE2 : QDEV_PSRAM_XIP_BASE)), 2);
+        return v;
+    }
+
     if (membus_rp2350_mode && addr >= 0x14000000 && addr < 0x18000000) {
         uint16_t val;
         memcpy(&val, &cpu.flash[(addr - 0x14000000) & (qdev_flash_window_size() - 1)], 2);
@@ -3156,8 +3299,21 @@ static uint8_t mem_read8_impl(uint32_t addr) {
     }
 
     if (addr >= FLASH_BASE && addr < FLASH_BASE + 0x1000000u) {
+        xip_cache_count_access(addr, 1);
         return cpu.flash[(addr - FLASH_BASE) & (qdev_flash_window_size() - 1)];
     }
+    /* PSRAM XIP window (see mem_read32_impl): subword reads returned
+     * the unmapped value (0xFF byte / 0 halfword) before this branch,
+     * which made guest TLSF header fields in PSRAM read as 0xFF. */
+    if (qdev_psram_size() &&
+        ((addr >= QDEV_PSRAM_XIP_BASE && addr < QDEV_PSRAM_XIP_BASE + QDEV_PSRAM_XIP_MAX) ||
+         (addr >= QDEV_PSRAM_XIP_BASE2 && addr < QDEV_PSRAM_XIP_BASE2 + QDEV_PSRAM_XIP_MAX))) {
+        uint8_t v = 0;
+        if (qdev_psram_contains(addr))
+            memcpy(&v, qdev_psram_data() + (addr - (addr >= QDEV_PSRAM_XIP_BASE2 ? QDEV_PSRAM_XIP_BASE2 : QDEV_PSRAM_XIP_BASE)), 1);
+        return v;
+    }
+
     if (membus_rp2350_mode && addr >= 0x14000000 && addr < 0x18000000) {
         return cpu.flash[(addr - 0x14000000) & (qdev_flash_window_size() - 1)];
     }
@@ -3251,6 +3407,7 @@ void mem_write32_dual(int core_id, uint32_t addr, uint32_t val) {
     if (tz_gate(addr)) return;
 
     if (addr >= FLASH_BASE && addr < FLASH_BASE + qdev_flash_window_size()) {
+        xip_cache_invalidate_line(addr);
         return;  /* Flash writes ignored */
     }
 
@@ -3329,6 +3486,7 @@ uint32_t mem_read32_dual(int core_id, uint32_t addr) {
         uint32_t offset = (addr - FLASH_BASE) & (qdev_flash_window_size() - 1);
         uint32_t val = 0;
         memcpy(&val, &cpu.flash[offset], 4);
+        xip_cache_count_access(addr, 1);
         return val;
     }
 

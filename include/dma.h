@@ -25,7 +25,7 @@
 /* 16 channels: RP2350 has 16, RP2040 has 12 (upper 4 simply unused there) */
 #define DMA_NUM_CHANNELS    16
 #define DMA_CH_STRIDE       0x40    /* 64 bytes per channel */
-#define DMA_BLOCK_SIZE      0x4C0   /* channels (0x300) + global regs */
+#define DMA_BLOCK_SIZE      0x4D4   /* channels + globals incl. RP2350 SECCFG (to 0x4D0) */
 
 /* ========================================================================
  * Per-Channel Register Offsets (within 0x40-byte channel block)
@@ -132,6 +132,22 @@ typedef struct {
     uint32_t write_addr;
     uint32_t trans_count;
     uint32_t ctrl;          /* CTRL_TRIG minus the read-only bits */
+    /* Paced-DMA state (TREQ_SEL = HSTX / DMA_TIMERn channels only):
+     * paced_active channels advance one beat per DREQ pulse from
+     * dma_service_cycles() instead of completing at trigger time.
+     * TRANS_COUNT follows the datasheet reload model for these
+     * channels: a write sets reload_count; each trigger (register,
+     * MULTI or CHAIN_TO) copies reload_count into the live counter
+     * (live_count). Address registers are likewise snapshotted into
+     * live_read/live_write at arm time, so handler writes to a
+     * channel that a too-early chain trigger has already started
+     * take effect on its next arming — exactly as on hardware. */
+    uint32_t pace_credit;   /* beats earned from DREQ pulses, not yet run */
+    uint32_t reload_count;  /* masked COUNT from last TRANS_COUNT write */
+    uint32_t live_count;    /* transfers remaining in flight */
+    uint32_t live_read;     /* READ_ADDR snapshot while active */
+    uint32_t live_write;    /* WRITE_ADDR snapshot while active */
+    uint8_t  paced_active;  /* 1 while a paced transfer is in flight */
 } dma_channel_t;
 
 /* ========================================================================
@@ -152,6 +168,12 @@ typedef struct {
     uint32_t timer[4];      /* Pacing timers */
     uint32_t sniff_ctrl;
     uint32_t sniff_data;
+
+    /* Paced-DMA generators (dma_service_cycles): fractional X/Y
+     * accumulators per pacing timer + HSTX word-drain accumulator. */
+    uint32_t paced_mask;    /* bitmask of channels with paced_active */
+    uint32_t timer_acc[4];
+    uint32_t hstx_acc;
 } dma_state_t;
 
 extern dma_state_t dma_state;
@@ -164,5 +186,17 @@ void     dma_init(void);
 int      dma_match(uint32_t addr);   /* Returns 1 if addr is in DMA range */
 uint32_t dma_read32(uint32_t offset);
 void     dma_write32(uint32_t offset, uint32_t val);
+/* Advance paced (HSTX / DMA-timer TREQ) channels by n guest cycles:
+ * one transfer beat per DREQ pulse. Called from the CPU timing tick
+ * (cpu.c timing_tick) and directly by unit tests. */
+void     dma_service_cycles(uint32_t cycles);
+
+/* TREQ_SEL values with a modelled pace generator (RP2350 DREQ
+ * numbering, SDK hardware/regs/dreq.h; DMA_TIMERn/FORCE numbering is
+ * identical on RP2040). 0x3f = PERMANENT (unpaced, synchronous). */
+#define DMA_TREQ_HSTX        52
+#define DMA_TREQ_DMA_TIMER0  59
+#define DMA_TREQ_FORCE       63
+void     dma_deferred_step(uint32_t cycles); /* timing_tick hook: aged DREQ chain hops */
 
 #endif /* DMA_H */

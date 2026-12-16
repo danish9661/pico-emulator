@@ -1834,13 +1834,23 @@ TEST(test_xosc_status_stable) {
 
 TEST(test_pll_sys_lock) {
     clocks_init();
-    ASSERT_TRUE(clocks_read32(PLL_SYS_BASE) & (1u << 31), "PLL_SYS LOCK");
+    /* Silicon reset state has PLL_SYS powered down (PWR=0x2D), so
+     * LOCK reads 0 until the PLL is powered (PD=VCOPD=0). The old
+     * hardwired LOCK broke SDK pll_init's already-configured check
+     * after pll_deinit (hello_resus callback never re-powered). */
+    ASSERT_EQ(0, clocks_read32(PLL_SYS_BASE) & (1u << 31),
+              "PLL_SYS LOCK=0 while powered down at reset");
+    clocks_write32(PLL_SYS_BASE + PLL_PWR_OFFSET, 0);
+    ASSERT_TRUE(clocks_read32(PLL_SYS_BASE) & (1u << 31), "PLL_SYS LOCK once powered");
     PASS();
 }
 
 TEST(test_pll_usb_lock) {
     clocks_init();
-    ASSERT_TRUE(clocks_read32(PLL_USB_BASE) & (1u << 31), "PLL_USB LOCK");
+    ASSERT_EQ(0, clocks_read32(PLL_USB_BASE) & (1u << 31),
+              "PLL_USB LOCK=0 while powered down at reset");
+    clocks_write32(PLL_USB_BASE + PLL_PWR_OFFSET, 0);
+    ASSERT_TRUE(clocks_read32(PLL_USB_BASE) & (1u << 31), "PLL_USB LOCK once powered");
     PASS();
 }
 
@@ -2022,6 +2032,45 @@ TEST(test_watchdog_pause_on_debug) {
     ASSERT_EQ(1, clocks_read32(base) & WATCHDOG_CTRL_TIME_MASK, "WDOG resumes after debug hold");
     timer_tick(1);
     ASSERT_EQ(1, watchdog_reboot_pending, "WDOG fires after debug hold released");
+    membus_rp2350_mode = saved_mode;
+    clocks_init();
+    watchdog_reboot_pending = 0;
+    PASS();
+}
+
+/* RP2350 expiry sequencing with c64-pico2-w's actual early-boot
+ * program (TIMELOAD=0x7A1200, CTRL=ENABLE|PAUSE_* = 0x47000000):
+ * TRIGGER must read back set on guest polls at/after expiry —
+ * repeatedly — before any reboot is consumed (datasheet §12.9
+ * Watchdog: counter reaching zero sets TRIGGER and resets; the
+ * emulator latches TRIGGER+pending in watchdog_fire and the main
+ * loop consumes pending only between guest quanta). Pins that the
+ * countdown does not fire early: one tick before expiry there is
+ * no TRIGGER and no pending reboot. */
+TEST(test_watchdog_trigger_readback_rp2350) {
+    int saved_mode = membus_rp2350_mode;
+    membus_rp2350_mode = 1;
+    const uint32_t base = RP2350_WATCHDOG_BASE;
+    clocks_init();
+    timer_reset();
+    watchdog_reboot_pending = 0;
+    clocks_write32(base + 0x0C, 0);          /* SCRATCH0, as firmware */
+    clocks_write32(base + 0x00, 0);          /* CTRL=0, as firmware */
+    clocks_write32(base + 0x04, 0x7A1200u);  /* TIMELOAD (~8s at 1MHz) */
+    clocks_write32(base + 0x00, 0x47000000u);/* ENABLE|PAUSE_DBG0/1|JTAG */
+    timer_tick(0x7A1200u - 1);
+    ASSERT_TRUE(!(clocks_read32(base) & WATCHDOG_CTRL_TRIGGER),
+                "WDOG TRIGGER clear one tick before expiry");
+    ASSERT_EQ(0, watchdog_reboot_pending, "WDOG no reboot pending before expiry");
+    ASSERT_EQ(1, clocks_read32(base) & WATCHDOG_CTRL_TIME_MASK, "WDOG TIME=1 pre-expiry");
+    timer_tick(1);
+    ASSERT_TRUE(clocks_read32(base) & WATCHDOG_CTRL_TRIGGER,
+                "WDOG TRIGGER readable at expiry (first poll)");
+    ASSERT_TRUE(clocks_read32(base) & WATCHDOG_CTRL_TRIGGER,
+                "WDOG TRIGGER still readable (second poll, pre-reboot-consume)");
+    ASSERT_EQ(0, clocks_read32(base) & WATCHDOG_CTRL_TIME_MASK, "WDOG TIME=0 at expiry");
+    ASSERT_EQ(1, watchdog_reboot_pending, "WDOG reboot pending latched at expiry");
+    ASSERT_EQ(WATCHDOG_REASON_TIMER, clocks_read32(base + 0x08), "WDOG REASON=TIMER");
     membus_rp2350_mode = saved_mode;
     clocks_init();
     watchdog_reboot_pending = 0;
@@ -2582,6 +2631,25 @@ TEST(test_spi_periph_id) {
     PASS();
 }
 
+TEST(test_spi_loopback_cr1_lbm) {
+    /* PL022 CR1.LBM loopback: TX byte must come back on RX with no
+     * external device attached (pico-examples spi/spi_dma relies on it;
+     * before the fix RX read 0x00 and the example PANIC'd). */
+    reset_cpu();
+    mem_write32(SPI0_BASE + SPI_SSPCR0, 0x0007);   /* DSS=7: 8-bit frames */
+    mem_write32(SPI0_BASE + SPI_SSPCPSR, 2);
+    mem_write32(SPI0_BASE + SPI_SSPCR1, SPI_CR1_LBM | SPI_CR1_SSE);
+    mem_write32(SPI0_BASE + SPI_SSPDR, 0x2D);
+    mem_write32(SPI0_BASE + SPI_SSPDR, 0xA5);
+    ASSERT_EQ(0x2D, mem_read32(SPI0_BASE + SPI_SSPDR) & 0xFF, "LBM loops TX byte 0 back");
+    ASSERT_EQ(0xA5, mem_read32(SPI0_BASE + SPI_SSPDR) & 0xFF, "LBM loops TX byte 1 back");
+    /* Clearing LBM restores open-bus MISO=0 behaviour. */
+    mem_write32(SPI0_BASE + SPI_SSPCR1, SPI_CR1_SSE);
+    mem_write32(SPI0_BASE + SPI_SSPDR, 0x5A);
+    ASSERT_EQ(0x00, mem_read32(SPI0_BASE + SPI_SSPDR) & 0xFF, "LBM off: RX reads 0x00");
+    PASS();
+}
+
 /* ========================================================================
  * I2C Tests
  * ======================================================================== */
@@ -2983,26 +3051,65 @@ TEST(test_rv32_tick_serial) {
     PASS();
 }
 
-TEST(test_rom_float_table_v1) {
-    /* RP2040 ROM float contract (Arduino analogWrite hang): the version
-     * byte at 0x13 must read 1 (B0) so float_init takes the V1 branch;
-     * soft_float/double tables hold 32-bit stub addresses in V1 order
-     * (the SDK copies them word-wise); stubs intercept to native ops. */
+TEST(test_rom_float_table_v2) {
+    /* RP2040 ROM float contract (Arduino analogWrite hang + the
+     * ble_temp_sensor panic): the version byte at 0x13 must read 2
+     * (B1) so float_init copies the full 32-entry V2 tables;
+     * soft_float/double tables hold 32-bit stub addresses in silicon
+     * order (the SDK copies them word-wise); stubs intercept to
+     * native ops. Reporting version 1 left the V2-only slots
+     * (FLOAT2DOUBLE at 0x7C etc.) filled with the SDK's
+     * missing-function panic shim in guests built without the
+     * ROM_V1 on-use shim — ble_temp_server panicked in poll_temp()
+     * on its first __aeabi_f2d. */
     reset_cpu();  /* runs rom_init */
-    ASSERT_EQ(0x0101754Du, mem_read32(0x10), "ROM magic 'Mu' + version 1");
-    ASSERT_EQ(0x01u, mem_read8(0x13), "ROM version byte reads 1 (B0)");
+    ASSERT_EQ(0x0201754Du, mem_read32(0x10), "ROM magic 'Mu' + version 2");
+    ASSERT_EQ(0x02u, mem_read8(0x13), "ROM version byte reads 2 (B1)");
     ASSERT_EQ(0x04004653u, mem_read32(0x180), "data table 'SF' -> 0x0400");
-    ASSERT_EQ(0x00000509u, mem_read32(0x400 + 2 * 4), "float FMUL slot -> stub");
-    ASSERT_EQ(0x00000569u, mem_read32(0x460 + 2 * 4), "double FMUL slot -> stub");
+    ASSERT_EQ((uint32_t)(ROM_FLOAT_FUNC_BASE + 2 * 4) | 1u,
+              mem_read32(ROM_FLOAT_TABLE_BASE + 2 * 4), "float FMUL slot -> stub");
+    ASSERT_EQ((uint32_t)(ROM_DOUBLE_FUNC_BASE + 2 * 4) | 1u,
+              mem_read32(ROM_DOUBLE_TABLE_BASE + 2 * 4), "double FMUL slot -> stub");
+    /* V2 size headers the SDK asserts on (words*4 >= SF_TABLE_V2_SIZE). */
+    ASSERT_EQ(32u, mem_read16(ROM_FLOAT_TABLE_BASE - 2) & 0xFFu, "SF size words");
+    ASSERT_EQ(32u, mem_read16(ROM_DOUBLE_TABLE_BASE - 2) & 0xFFu, "SD size words");
+    /* The exact slot ble_temp_server died on: FLOAT2DOUBLE (0x7C). */
+    ASSERT_EQ((uint32_t)(ROM_FLOAT_FUNC_BASE + 31 * 4) | 1u,
+              mem_read32(ROM_FLOAT_TABLE_BASE + 31 * 4), "FLOAT2DOUBLE slot -> stub");
+    ASSERT_EQ((uint32_t)(ROM_DOUBLE_FUNC_BASE + 31 * 4) | 1u,
+              mem_read32(ROM_DOUBLE_TABLE_BASE + 31 * 4), "DOUBLE2FLOAT slot -> stub");
     {
         /* Functional: 2.0 * 3.0 through the FMUL stub intercept. */
         uint32_t f2, f3, f6;
         float fa = 2.0f, fb = 3.0f, fc = 6.0f;
         memcpy(&f2, &fa, 4); memcpy(&f3, &fb, 4); memcpy(&f6, &fc, 4);
         cpu.r[0] = f2; cpu.r[1] = f3; cpu.r[14] = 0x10008001u;
-        ASSERT_EQ(1, rom_intercept(0x0508), "FMUL stub intercepts");
+        ASSERT_EQ(1, rom_intercept(ROM_FLOAT_FUNC_BASE + 2 * 4), "FMUL stub intercepts");
         ASSERT_EQ(f6, cpu.r[0], "2.0*3.0 == 6.0");
         ASSERT_EQ(0x10008000u, cpu.r[15], "intercept returns via lr");
+    }
+    {
+        /* Functional: __aeabi_f2d (poll_temp's first failing call):
+         * 1.5f -> double 1.5 in r0:r1 via the FLOAT2DOUBLE stub. */
+        uint32_t f15, lo, hi;
+        float f15f = 1.5f;
+        double d15 = 1.5;
+        memcpy(&f15, &f15f, 4);
+        memcpy(&lo, &d15, 4);
+        memcpy(&hi, (const char *)&d15 + 4, 4);
+        cpu.r[0] = f15; cpu.r[1] = 0xDEADBEEFu; cpu.r[14] = 0x10008001u;
+        ASSERT_EQ(1, rom_intercept(ROM_FLOAT_FUNC_BASE + 31 * 4), "F2D stub intercepts");
+        ASSERT_EQ(lo, cpu.r[0], "f2d lo word");
+        ASSERT_EQ(hi, cpu.r[1], "f2d hi word");
+    }
+    {
+        /* Functional: INT64->float V2 slot: -2^40 -> -1099511627776.0f. */
+        uint32_t fexp;
+        float want = -1099511627776.0f;
+        memcpy(&fexp, &want, 4);
+        cpu.r[0] = 0u; cpu.r[1] = 0xFFFFFF00u; cpu.r[14] = 0x10008001u;
+        ASSERT_EQ(1, rom_intercept(ROM_FLOAT_FUNC_BASE + 23 * 4), "INT64F stub intercepts");
+        ASSERT_EQ(fexp, cpu.r[0], "int64 -2^40 -> float");
     }
     reset_cpu();
     PASS();
@@ -3521,6 +3628,44 @@ TEST(test_dma_multi_chan_trigger) {
     PASS();
 }
 
+TEST(test_dma_rp2350_global_register_offsets) {
+    /* RP2350 DMA globals TIMER0..N_CHANNELS shift +0x20 vs RP2040
+     * (INTE2/3-class regs occupy 0x420-0x43F): MULTI_CHAN_TRIG is at
+     * 0x450, TIMER0 at 0x440, N_CHANNELS at 0x468. frank-c64 OL
+     * (RP2350B) starts its TMDS DMA channels only via
+     * MULTI_CHAN_TRIG@0x450; decoding it at the RP2040 offset (0x430)
+     * dropped the trigger on the floor, DMA_IRQ_0 never fired, and
+     * core0 hung in video_init until the watchdog reboot loop. */
+    int saved_rp2350 = membus_rp2350_mode;
+    reset_cpu();
+    membus_rp2350_mode = 1;
+    dma_init();
+    uint32_t src = RAM_BASE + 0x11000;
+    uint32_t dst = RAM_BASE + 0x12000;
+    mem_write32(src, 0x0BADF00D);
+    mem_write32(DMA_BASE + DMA_CH_READ_ADDR, src);
+    mem_write32(DMA_BASE + DMA_CH_WRITE_ADDR, dst);
+    mem_write32(DMA_BASE + DMA_CH_TRANS_COUNT, 1);
+    uint32_t ctrl = DMA_CTRL_EN | (DMA_SIZE_WORD << DMA_CTRL_DATA_SIZE_SHIFT)
+                  | DMA_CTRL_INCR_READ | DMA_CTRL_INCR_WRITE;
+    /* AL1_CTRL (non-trigger), exactly like the SDK configure path */
+    mem_write32(DMA_BASE + DMA_CH_AL1_CTRL, ctrl);
+    mem_write32(DMA_BASE + DMA_INTE0, 1);
+    /* Trigger at the RP2350 MULTI_CHAN_TRIG offset */
+    mem_write32(DMA_BASE + 0x450, 1);
+    ASSERT_EQ(0x0BADF00D, mem_read32(dst), "RP2350 MULTI_CHAN_TRIG@0x450 starts ch0");
+    ASSERT_TRUE(dma_state.intr & 1, "RP2350 DMA completion intr bit0 set");
+    /* TIMER0 readback at the RP2350 offset */
+    mem_write32(DMA_BASE + 0x440, 0x1234);
+    ASSERT_EQ(0x1234, mem_read32(DMA_BASE + 0x440), "RP2350 DMA TIMER0@0x440");
+    /* N_CHANNELS at the RP2350 offset */
+    ASSERT_EQ(DMA_NUM_CHANNELS, mem_read32(DMA_BASE + 0x468),
+              "RP2350 DMA N_CHANNELS@0x468");
+    membus_rp2350_mode = saved_rp2350;
+    dma_init();
+    PASS();
+}
+
 TEST(test_dma_atomic_set_clr) {
     reset_cpu();
     /* Write INTE0 normally, then use SET alias to add bits */
@@ -3559,6 +3704,180 @@ TEST(test_dma_channels_12_15) {
     /* CHAIN_TO default = self on upper channels */
     uint32_t chain_to = (dma_state.ch[15].ctrl & DMA_CTRL_CHAIN_TO_MASK) >> DMA_CTRL_CHAIN_TO_SHIFT;
     ASSERT_EQ(15, chain_to, "DMA ch15 CHAIN_TO defaults to self");
+    PASS();
+}
+TEST(test_dma_timer_paced_beats) {
+    /* DMA_TIMER0-paced channel (TREQ_SEL=59, X/Y=1/10): beats land
+     * one per 10 guest cycles, never at trigger time; INTR/BUSY
+     * track the in-flight transfer (datasheet CTRL_TRIG/TRANS_COUNT:
+     * one beat per DREQ, BUSY high while active, IRQ on completion). */
+    int saved_rp2350 = membus_rp2350_mode;
+    reset_cpu();
+    membus_rp2350_mode = 0;
+    dma_init();
+    uint32_t src = RAM_BASE + 0x13000;
+    uint32_t dst = RAM_BASE + 0x14000;
+    for (int i = 0; i < 4; i++) {
+        mem_write32(src + 4 * i, 0x1000u + (uint32_t)i);
+        mem_write32(dst + 4 * i, 0xEEEEEEEEu);
+    }
+    /* TIMER0: X=1 (bits 31:16), Y=10 (bits 15:0) -> 1 TREQ / 10 cycles */
+    mem_write32(DMA_BASE + DMA_TIMER0, (1u << 16) | 10u);
+    mem_write32(DMA_BASE + DMA_CH_READ_ADDR, src);
+    mem_write32(DMA_BASE + DMA_CH_WRITE_ADDR, dst);
+    mem_write32(DMA_BASE + DMA_CH_TRANS_COUNT, 4);
+    uint32_t ctrl = DMA_CTRL_EN | (DMA_SIZE_WORD << DMA_CTRL_DATA_SIZE_SHIFT)
+                  | DMA_CTRL_INCR_READ | DMA_CTRL_INCR_WRITE
+                  | (59u << DMA_CTRL_TREQ_SEL_SHIFT);
+    mem_write32(DMA_BASE + DMA_CH_CTRL_TRIG, ctrl);
+
+    /* Nothing transferred yet; BUSY set, live count reads 4 */
+    ASSERT_EQ(0xEEEEEEEEu, mem_read32(dst), "paced: no beat at trigger time");
+    ASSERT_TRUE(mem_read32(DMA_BASE + DMA_CH_CTRL_TRIG) & DMA_CTRL_BUSY,
+                "paced: BUSY high while active");
+    ASSERT_EQ(4, mem_read32(DMA_BASE + DMA_CH_TRANS_COUNT),
+              "paced: live TRANS_COUNT=4 before beats");
+    ASSERT_EQ(0, dma_state.intr & 1, "paced: no INTR before completion");
+
+    dma_service_cycles(9);   /* 9/10 of a beat interval */
+    ASSERT_EQ(0xEEEEEEEEu, mem_read32(dst), "paced: no beat before 10 cycles");
+    dma_service_cycles(1);   /* first DREQ pulse */
+    ASSERT_EQ(0x1000u, mem_read32(dst), "paced: beat 1 lands at cycle 10");
+    ASSERT_EQ(0xEEEEEEEEu, mem_read32(dst + 4), "paced: beat 2 not yet");
+    ASSERT_EQ(3, mem_read32(DMA_BASE + DMA_CH_TRANS_COUNT),
+              "paced: live count decrements per beat");
+
+    dma_service_cycles(30);  /* beats 2..4 -> completion */
+    ASSERT_EQ(0x1001u, mem_read32(dst + 4), "paced: beat 2");
+    ASSERT_EQ(0x1002u, mem_read32(dst + 8), "paced: beat 3");
+    ASSERT_EQ(0x1003u, mem_read32(dst + 12), "paced: beat 4 completes");
+    ASSERT_TRUE(dma_state.intr & 1, "paced: INTR on completion only");
+    ASSERT_EQ(0, mem_read32(DMA_BASE + DMA_CH_TRANS_COUNT),
+              "paced: count 0 after completion");
+    ASSERT_TRUE(!(mem_read32(DMA_BASE + DMA_CH_CTRL_TRIG) & DMA_CTRL_BUSY),
+                "paced: BUSY clear after completion");
+    membus_rp2350_mode = saved_rp2350;
+    dma_init();
+    PASS();
+}
+
+TEST(test_dma_hstx_paced_chain_restart) {
+    /* frank-c64/murm ping-pong shape (RP2350): ch0<->ch1 chained,
+     * both DREQ_HSTX-paced (TREQ=52) to the HSTX FIFO. The handler
+     * reprograms the just-completed channel (reload) while its
+     * sibling transfers; the sibling's chain trigger must then pick
+     * up the new reload/READ_ADDR. HSTX CSR: EN | N_SHIFTS=5 ->
+     * one word per 5 guest cycles in this model. */
+    int saved_rp2350 = membus_rp2350_mode;
+    reset_cpu();
+    membus_rp2350_mode = 1;
+    dma_init();
+    hstx_init();
+    mem_write32(HSTX_BASE + HSTX_CSR_OFF, 1u | (5u << 16)); /* EN, N_SHIFTS=5 */
+
+    uint32_t src_a = RAM_BASE + 0x15000, src_b = RAM_BASE + 0x16000;
+    uint32_t src_c = RAM_BASE + 0x17000;
+    uint32_t dst0  = RAM_BASE + 0x18000, dst1 = RAM_BASE + 0x19000;
+    mem_write32(src_a, 0xA0A0A0A0); mem_write32(src_a + 4, 0xA1A1A1A1);
+    mem_write32(src_b, 0xB0B0B0B0); mem_write32(src_b + 4, 0xB1B1B1B1);
+    mem_write32(src_c, 0xC0C0C0C0);
+    mem_write32(dst0, 0xEEEEEEEEu); mem_write32(dst0 + 4, 0xEEEEEEEEu);
+    mem_write32(dst1, 0xEEEEEEEEu); mem_write32(dst1 + 4, 0xEEEEEEEEu);
+
+    uint32_t ch0 = 0 * DMA_CH_STRIDE, ch1 = 1 * DMA_CH_STRIDE;
+    uint32_t ctrl0 = DMA_CTRL_EN | (DMA_SIZE_WORD << DMA_CTRL_DATA_SIZE_SHIFT)
+                   | DMA_CTRL_INCR_READ | DMA_CTRL_RP2350_INCR_WRITE
+                   | (1u << DMA_CTRL_RP2350_CHAIN_TO_SHIFT)
+                   | (DMA_TREQ_HSTX << DMA_CTRL_RP2350_TREQ_SEL_SHIFT);
+    uint32_t ctrl1 = DMA_CTRL_EN | (DMA_SIZE_WORD << DMA_CTRL_DATA_SIZE_SHIFT)
+                   | DMA_CTRL_INCR_READ | DMA_CTRL_RP2350_INCR_WRITE
+                   | (0u << DMA_CTRL_RP2350_CHAIN_TO_SHIFT)
+                   | (DMA_TREQ_HSTX << DMA_CTRL_RP2350_TREQ_SEL_SHIFT);
+    /* Configure both channels without triggering (AL1_CTRL) */
+    mem_write32(DMA_BASE + ch0 + DMA_CH_READ_ADDR, src_a);
+    mem_write32(DMA_BASE + ch0 + DMA_CH_WRITE_ADDR, dst0);
+    mem_write32(DMA_BASE + ch0 + DMA_CH_TRANS_COUNT, 2);
+    mem_write32(DMA_BASE + ch0 + DMA_CH_AL1_CTRL, ctrl0);
+    mem_write32(DMA_BASE + ch1 + DMA_CH_READ_ADDR, src_b);
+    mem_write32(DMA_BASE + ch1 + DMA_CH_WRITE_ADDR, dst1);
+    mem_write32(DMA_BASE + ch1 + DMA_CH_TRANS_COUNT, 2);
+    mem_write32(DMA_BASE + ch1 + DMA_CH_AL1_CTRL, ctrl1);
+    mem_write32(DMA_BASE + DMA_INTE0, 0x3);
+
+    /* Kick ch0 at the RP2350 MULTI_CHAN_TRIG offset */
+    mem_write32(DMA_BASE + 0x450, 0x1);
+    ASSERT_EQ(0xEEEEEEEEu, mem_read32(dst0), "hstx-paced: no beat at trigger");
+
+    dma_service_cycles(5);  /* ch0 beat 1 */
+    ASSERT_EQ(0xA0A0A0A0u, mem_read32(dst0), "hstx-paced ch0 beat1");
+    ASSERT_EQ(0xEEEEEEEEu, mem_read32(dst0 + 4), "hstx-paced ch0 beat2 pending");
+    ASSERT_EQ(0, dma_state.intr, "hstx-paced: no INTR mid-transfer");
+
+    dma_service_cycles(5);  /* ch0 beat 2 -> done, IRQ0, chain arms ch1 */
+    ASSERT_EQ(0xA1A1A1A1u, mem_read32(dst0 + 4), "hstx-paced ch0 beat2");
+    ASSERT_TRUE(dma_state.intr & 1, "hstx-paced: ch0 INTR on completion");
+    ASSERT_EQ(0xEEEEEEEEu, mem_read32(dst1), "hstx-paced: ch1 not beat yet");
+    ASSERT_TRUE(mem_read32(DMA_BASE + ch1 + DMA_CH_CTRL_TRIG) &
+                DMA_CTRL_RP2350_BUSY, "hstx-paced: chain armed ch1 (BUSY)");
+
+    /* Handler-style reprogram of completed ch0 (reload model): new
+     * source, reload count 1. No trigger write (chain will do it).
+     * WRITE_ADDR is rewritten too because INCR_WRITE advanced it
+     * past dst0 during the first run (frank's handlers skip this
+     * only because their WRITE_ADDR is the no-incr HSTX FIFO). */
+    mem_write32(DMA_BASE + DMA_INTR, 0x1);  /* handler clears ch0 INTR */
+    mem_write32(DMA_BASE + ch0 + DMA_CH_READ_ADDR, src_c);
+    mem_write32(DMA_BASE + ch0 + DMA_CH_WRITE_ADDR, dst0);
+    mem_write32(DMA_BASE + ch0 + DMA_CH_TRANS_COUNT, 1);
+
+    dma_service_cycles(10); /* ch1 beats 1-2 -> done, IRQ1, chain arms ch0 */
+    ASSERT_EQ(0xB0B0B0B0u, mem_read32(dst1), "hstx-paced ch1 beat1");
+    ASSERT_EQ(0xB1B1B1B1u, mem_read32(dst1 + 4), "hstx-paced ch1 beat2");
+    ASSERT_TRUE(dma_state.intr & 2, "hstx-paced: ch1 INTR on completion");
+
+    dma_service_cycles(5);  /* ch0 second run: 1 beat from src_c */
+    ASSERT_EQ(0xC0C0C0C0u, mem_read32(dst0),
+              "hstx-paced: chain restart uses handler-programmed reload/read");
+    ASSERT_TRUE(dma_state.intr & 1, "hstx-paced: ch0 INTR again after restart");
+
+    hstx_init();
+    membus_rp2350_mode = saved_rp2350;
+    dma_init();
+    PASS();
+}
+
+TEST(test_dma_paced_abort_stops_beats) {
+    /* CHAN_ABORT disarms a paced transfer in flight: BUSY clears and
+     * no further beats land (datasheet CHAN_ABORT/BUSY text). */
+    int saved_rp2350 = membus_rp2350_mode;
+    reset_cpu();
+    membus_rp2350_mode = 0;
+    dma_init();
+    uint32_t src = RAM_BASE + 0x1A000;
+    uint32_t dst = RAM_BASE + 0x1B000;
+    for (int i = 0; i < 8; i++) {
+        mem_write32(src + 4 * i, 0x2000u + (uint32_t)i);
+        mem_write32(dst + 4 * i, 0xEEEEEEEEu);
+    }
+    mem_write32(DMA_BASE + DMA_TIMER1, (1u << 16) | 10u);
+    mem_write32(DMA_BASE + DMA_CH_READ_ADDR, src);
+    mem_write32(DMA_BASE + DMA_CH_WRITE_ADDR, dst);
+    mem_write32(DMA_BASE + DMA_CH_TRANS_COUNT, 8);
+    uint32_t ctrl = DMA_CTRL_EN | (DMA_SIZE_WORD << DMA_CTRL_DATA_SIZE_SHIFT)
+                  | DMA_CTRL_INCR_READ | DMA_CTRL_INCR_WRITE
+                  | (60u << DMA_CTRL_TREQ_SEL_SHIFT);
+    mem_write32(DMA_BASE + DMA_CH_CTRL_TRIG, ctrl);
+    dma_service_cycles(20);  /* 2 beats */
+    ASSERT_EQ(0x2001u, mem_read32(dst + 4), "abort test: 2 beats landed");
+
+    mem_write32(DMA_BASE + DMA_CHAN_ABORT, 0x1);
+    ASSERT_TRUE(!(mem_read32(DMA_BASE + DMA_CH_CTRL_TRIG) & DMA_CTRL_BUSY),
+                "abort: BUSY clears");
+    dma_service_cycles(100);
+    ASSERT_EQ(0xEEEEEEEEu, mem_read32(dst + 8), "abort: no beats after abort");
+    ASSERT_EQ(0, dma_state.intr & 1, "abort: no completion INTR");
+    membus_rp2350_mode = saved_rp2350;
+    dma_init();
     PASS();
 }
 
@@ -3722,10 +4041,13 @@ TEST(test_xip_ctrl_defaults) {
 
 TEST(test_xip_stat_ready) {
     reset_cpu();
-    /* STAT: FIFO_EMPTY=1 (bit 2), FLUSH_READY=1 (bit 1) */
+    /* STAT (xip.h): FLUSH_READY=bit0, FIFO_EMPTY=bit1, FIFO_FULL=bit2.
+     * The old stub returned bits 2+1, so SDK code polling FLUSH_READY
+     * (flash/cache_perfctr) spun forever. */
     uint32_t stat = mem_read32(XIP_CTRL_BASE + 0x08);
-    ASSERT_TRUE(stat & (1u << 2), "XIP STAT FIFO_EMPTY");
-    ASSERT_TRUE(stat & (1u << 1), "XIP STAT FLUSH_READY");
+    ASSERT_TRUE(stat & (1u << 0), "XIP STAT FLUSH_READY");
+    ASSERT_TRUE(stat & (1u << 1), "XIP STAT FIFO_EMPTY");
+    ASSERT_TRUE(!(stat & (1u << 2)), "XIP STAT FIFO_FULL clear");
     PASS();
 }
 
@@ -3738,11 +4060,30 @@ TEST(test_xip_flush_strobe) {
 }
 
 TEST(test_xip_counter_readback) {
+    /* CTR_HIT/CTR_ACC are write-to-clear (xip.h WC): any write zeroes
+     * the counter; accesses through the cacheable XIP alias increment
+     * ACC, and a second access to a resident line increments HIT.
+     * Mirrors the pico-sdk flash/cache_perfctr check sequence. */
     reset_cpu();
-    mem_write32(XIP_CTRL_BASE + 0x0C, 100);  /* CTR_HIT */
-    mem_write32(XIP_CTRL_BASE + 0x10, 200);  /* CTR_ACC */
-    ASSERT_EQ(100, mem_read32(XIP_CTRL_BASE + 0x0C), "XIP CTR_HIT readback");
-    ASSERT_EQ(200, mem_read32(XIP_CTRL_BASE + 0x10), "XIP CTR_ACC readback");
+    uint32_t addr = FLASH_BASE + 0x1000;
+    mem_write32(XIP_CTRL_BASE + 0x04, 1);    /* FLUSH */
+    mem_write32(XIP_CTRL_BASE + 0x0C, 1);    /* clear CTR_HIT */
+    mem_write32(XIP_CTRL_BASE + 0x10, 1);    /* clear CTR_ACC */
+    ASSERT_EQ(0, mem_read32(XIP_CTRL_BASE + 0x0C), "CTR_HIT cleared by write");
+    ASSERT_EQ(0, mem_read32(XIP_CTRL_BASE + 0x10), "CTR_ACC cleared by write");
+    (void)mem_read32(addr);                  /* first access: miss */
+    ASSERT_EQ(0, mem_read32(XIP_CTRL_BASE + 0x0C), "first access misses");
+    ASSERT_EQ(1, mem_read32(XIP_CTRL_BASE + 0x10), "ACC=1 after first access");
+    (void)mem_read32(addr);                  /* second access: hit */
+    ASSERT_EQ(1, mem_read32(XIP_CTRL_BASE + 0x0C), "second access hits");
+    ASSERT_EQ(2, mem_read32(XIP_CTRL_BASE + 0x10), "ACC=2 after second access");
+    mem_write32(addr, 0);                    /* cacheable write invalidates */
+    (void)mem_read32(addr);                  /* miss again */
+    ASSERT_EQ(1, mem_read32(XIP_CTRL_BASE + 0x0C), "no hit after invalidation");
+    ASSERT_EQ(3, mem_read32(XIP_CTRL_BASE + 0x10), "ACC=3 after post-invalidate access");
+    (void)mem_read32(addr);
+    ASSERT_EQ(2, mem_read32(XIP_CTRL_BASE + 0x0C), "hits again after re-miss");
+    ASSERT_EQ(4, mem_read32(XIP_CTRL_BASE + 0x10), "ACC=4");
     PASS();
 }
 
@@ -4583,6 +4924,44 @@ TEST(test_add_pc_reads_plus4) {
     PASS();
 }
 
+/* Thumb-2 LDR (literal) with negative imm12 (U=0: F85F/F81F/F91F ...,
+ * Rn=PC) must load from Align(PC,4)-imm12 (ARMv7-M ARM, Load/store
+ * single T2 literal). Regression: t32_ldst_single fell through to the
+ * register-offset path (Rm = imm12&0xF), so c64-pico2-w's PLL_USB lock
+ * poll mask load (0x10000BDE: ldr.w r0,[pc,#-0x114] = 0x80000000)
+ * returned a garbage code word, the poll never saw LOCK, and the
+ * guest watchdog-expired into a reboot loop with no banner. */
+TEST(test_thumb2_ldr_literal_negative) {
+    reset_cpu();
+    int saved_mode = membus_rp2350_mode;
+    membus_rp2350_mode = 0;
+    const uint32_t CB = RAM_BASE + 0x400;
+    mem_write32(CB + 0x00, 0x80000000u);          /* LDR.W target */
+    mem_write16(CB + 0x08, 0xF85F);               /* ldr.w r0,[pc,-12] */
+    mem_write16(CB + 0x0A, 0x000C);
+    mem_write8(CB + 0x0C, 0xA5);                  /* LDRB target */
+    mem_write16(CB + 0x10, 0xF81F);               /* ldrb.w r1,[pc,-8] */
+    mem_write16(CB + 0x12, 0x1008);
+    mem_write16(CB + 0x14, 0xF8DF);               /* ldr.w r2,[pc,+8] (control) */
+    mem_write16(CB + 0x16, 0x2008);
+    mem_write8(CB + 0x18, 0x80);                  /* LDRSB target */
+    mem_write16(CB + 0x1C, 0xF91F);               /* ldrsb.w r4,[pc,-8] */
+    mem_write16(CB + 0x1E, 0x4008);
+    mem_write32(CB + 0x20, 0x12345678u);          /* positive target */
+
+    cpu.r[4] = 0xDEAD0000u; /* old misdecode read r4 as the offset reg */
+    cpu.r[0] = 0x11111111u; cpu.r[15] = CB + 0x08; cpu_step();
+    ASSERT_EQ(0x80000000u, cpu.r[0], "LDR.W literal -12 loads Align(PC)-imm12");
+    cpu.r[1] = 0; cpu.r[15] = CB + 0x10; cpu_step();
+    ASSERT_EQ(0xA5, cpu.r[1], "LDRB.W literal -8");
+    cpu.r[4] = 0; cpu.r[15] = CB + 0x1C; cpu_step();
+    ASSERT_EQ(0xFFFFFF80u, cpu.r[4], "LDRSB.W literal -8 sign-extends");
+    cpu.r[2] = 0; cpu.r[15] = CB + 0x14; cpu_step();
+    ASSERT_EQ(0x12345678u, cpu.r[2], "LDR.W literal +8 (U=1 control)");
+    membus_rp2350_mode = saved_mode;
+    PASS();
+}
+
 TEST(test_cpu_step_invalid_pc_enters_hardfault) {
     reset_cpu();
     uint32_t handler_addr = FLASH_BASE + 0x2A0;
@@ -4750,7 +5129,7 @@ TEST(test_rom_rp2350_sr_lookup) {
         cpu_step();
         if (cpu.r[15] >= FLASH_BASE) break;
     }
-    ASSERT_EQ(0x07DD, cpu.r[0], "SR lookup returns bootrom_state_reset stub");
+    ASSERT_EQ(0x07ED, cpu.r[0], "SR lookup returns bootrom_state_reset stub");
     ASSERT_EQ(FLASH_BASE + 0x100, cpu.r[15], "Lookup returns to caller");
     /* GS must still resolve (table walk did not regress) */
     reset_cpu();
@@ -4762,10 +5141,67 @@ TEST(test_rom_rp2350_sr_lookup) {
         cpu_step();
         if (cpu.r[15] >= FLASH_BASE) break;
     }
-    ASSERT_EQ(0x07D9, cpu.r[0], "GS lookup still returns get_sys_info stub");
+    ASSERT_EQ(0x07E9, cpu.r[0], "GS lookup still returns get_sys_info stub");
     PASS();
 }
 
+TEST(test_rom_rp2350_version_byte_dispatch) {
+    /* SDK inline rom_func_lookup (pre-2.2 pico-sdk, e.g. rp2040-doom
+     * defcon32) dispatches on the bootrom version byte at 0x13:
+     * ==2 (A2 silicon) -> lookup_val pointer at 0x16, else the
+     * lookup_entry pointer at 0x18 (datasheet Table 464). Our patch
+     * left 0x13 = 0, so firmware BX'd to 0x0180 (RP2040-layout data
+     * table bytes executed as code), corrupting callee-saved r4/r5
+     * in the init_array loop; spin_locks_init then never ran and the
+     * guest deadlocked reading a zero hw_lock pointer. The A2 model
+     * must report version 2 so the dispatch lands on the implemented
+     * lookup_val helper at 0x0701, preserving r4/r5. */
+    reset_cpu();
+    rom_patch_rp2350_arm();
+    ASSERT_EQ(0x02u, mem_read8(0x13), "RP2350 bootrom version byte = 2 (A2)");
+    uint32_t ver = mem_read8(0x13);
+    uint32_t off = (ver == 2) ? 0x16 : 0x18;
+    uint32_t fn = mem_read16(off);
+    ASSERT_EQ(0x0701, fn, "version dispatch selects lookup_val at 0x16");
+    cpu.r[0] = ROM_FUNC_BOOTROM_STATE_RESET; /* 'SR' */
+    cpu.r[1] = 4;                            /* RT_FLAG_FUNC_ARM_SEC */
+    cpu.r[4] = 0x11111111;                   /* callee-saved sentinels */
+    cpu.r[5] = 0x22222222;
+    cpu.r[14] = FLASH_BASE + 0x100;
+    cpu.r[15] = fn & ~1u;
+    for (int i = 0; i < 200 && !cpu_is_halted(); i++) {
+        cpu_step();
+        if (cpu.r[15] >= FLASH_BASE) break;
+    }
+    ASSERT_EQ(0x07ED, cpu.r[0], "SR resolves via version-dispatched lookup");
+    ASSERT_EQ(FLASH_BASE + 0x100, cpu.r[15], "Lookup returns to caller");
+    ASSERT_EQ(0x11111111, cpu.r[4], "r4 preserved across ROM lookup");
+    ASSERT_EQ(0x22222222, cpu.r[5], "r5 preserved across ROM lookup");
+    PASS();
+}
+
+TEST(test_rom_rp2350_rb_lookup_code) {
+    /* The RP2350 function table stored 'RB' byte-swapped (0x5242)
+     * instead of ROM_TABLE_CODE('R','B')=0x4252, so rom_reboot()
+     * lookup missed and firmware BX'd to 0 (frank-c64's reboot park
+     * then spun on BOOTLOCK7 with no watchdog armed). */
+    int saved_rp2350 = membus_rp2350_mode;
+    reset_cpu();
+    rom_patch_rp2350_arm();
+    membus_rp2350_mode = 1;
+    cpu.r[0] = ROM_FUNC_REBOOT; /* 'RB' = 0x4252 */
+    cpu.r[1] = 16;
+    cpu.r[14] = FLASH_BASE + 0x100;
+    cpu.r[15] = 0x0700;
+    for (int i = 0; i < 200 && !cpu_is_halted(); i++) {
+        cpu_step();
+        if (cpu.r[15] >= FLASH_BASE) break;
+    }
+    ASSERT_EQ(0x07EB, cpu.r[0], "RB lookup returns reboot stub");
+    ASSERT_EQ(FLASH_BASE + 0x100, cpu.r[15], "RB lookup returns to caller");
+    membus_rp2350_mode = saved_rp2350;
+    PASS();
+}
 TEST(test_rom_rp2350_fd_devinfo_lookup) {
     /* pico-sdk flash_devinfo_ptr(): rom_data_lookup('FD', RT_FLAG_DATA)
      * must return the ROM pointer literal for FLASH_DEVINFO16 (it
@@ -6215,18 +6651,19 @@ TEST(test_sdd_stsafe_extended_ops) {
     uint8_t wk[3] = {0x07, 0x02, 0x00};
     n = test_stsafe_cmd2(d, 0x11, wk, 3, resp, sizeof(resp), &st);
     ASSERT_EQ(0x00, st, "wrap key generate ok");
-    uint8_t wp[10] = {0x02, 's','e','c','r','e','t','1','2','3'};
-    n = test_stsafe_cmd2(d, 0x0E, wp, 10, resp, sizeof(resp), &st);
+    uint8_t wp[17] = {0x02, 's','e','c','r','e','t','1','2','3','4','5','6','7','8','9','!'};
+    n = test_stsafe_cmd2(d, 0x0E, wp, 17, resp, sizeof(resp), &st);
     ASSERT_EQ(0x00, st, "WRAP ok");
-    ASSERT_EQ(17, n, "wrapped len = data+8 overhead");
+    ASSERT_EQ(24, n, "wrapped len = data+8 overhead");
     uint8_t uw[32];
     uw[0] = 0x02;
     memcpy(uw + 1, resp, (size_t)n);
-    n = test_stsafe_cmd2(d, 0x0F, uw, 1 + 17, resp, sizeof(resp), &st);
+    n = test_stsafe_cmd2(d, 0x0F, uw, 1 + 24, resp, sizeof(resp), &st);
     ASSERT_EQ(0x00, st, "UNWRAP ok");
-    ASSERT_EQ(0, memcmp(resp, "secret123", 9), "wrapped roundtrip");
+    ASSERT_EQ(16, n, "unwrapped len");
+    ASSERT_EQ(0, memcmp(resp, "secret123456789!", 16), "wrapped roundtrip");
     uw[3] ^= 0xFF;
-    n = test_stsafe_cmd2(d, 0x0F, uw, 18, resp, sizeof(resp), &st);
+    n = test_stsafe_cmd2(d, 0x0F, uw, 25, resp, sizeof(resp), &st);
     ASSERT_EQ(0x02, st, "UNWRAP tamper rejected");
 
     /* Password lifecycle. */
@@ -7440,6 +7877,29 @@ TEST(test_rom_flash_functions_in_table) {
         if (cpu.r[15] >= FLASH_BASE) break;
     }
     ASSERT_TRUE(cpu.r[0] != 0, "flash_range_erase found in ROM table");
+    PASS();
+}
+
+TEST(test_rom_reset_usb_boot_parks) {
+    /* reset_usb_boot ('UB') is noreturn on silicon. It was missing from
+     * the func table: lookup returned 0, guests blx'd to 0 and slid
+     * through ROM zeros into whatever followed (flash_nuke looped in
+     * xosc_init after a successful nuke). The entry must resolve to
+     * the park stub (b .) at 0x03C8. */
+    reset_cpu();
+    cpu.r[0] = 0x0100;
+    cpu.r[1] = ROM_FUNC_RESET_USB_BOOT;
+    cpu.r[14] = FLASH_BASE + 0x100;
+    cpu.r[15] = 0x0200;
+    for (int i = 0; i < 200 && !cpu_is_halted(); i++) {
+        cpu_step();
+        if (cpu.r[15] >= FLASH_BASE) break;
+    }
+    ASSERT_EQ(0x03C9, cpu.r[0], "reset_usb_boot resolves to park stub");
+    ASSERT_EQ(0xE7FE, mem_read16(0x03C8) & 0xFFFF, "park stub is b .");
+    cpu.r[15] = 0x03C8;
+    for (int i = 0; i < 10; i++) cpu_step();
+    ASSERT_EQ(0x03C8, cpu.r[15], "park stub loops in place");
     PASS();
 }
 
@@ -9327,6 +9787,54 @@ TEST(test_sdcard_cmd17_read_block) {
     PASS();
 }
 
+/* frank-c64 OL regression: frank-sdk's SD driver verifies CRC16 on
+ * every read block (rd_crc_ok) but NEVER issues CMD59. Real cards
+ * always append the real CRC16, so the model must too — gating it on
+ * CMD59 sent 0x0000, every CMD17 failed the guest CRC check, and
+ * FatFs mount returned NOT_READY(1) ("SD (spi): mount FAILED (1)").
+ * CRC16-CCITT(512 x 0xAB) = 0x468F (independent python computation). */
+TEST(test_sdcard_cmd17_crc_without_cmd59) {
+    sdcard_t sd;
+    sdcard_init(&sd, "/tmp/picoemu_test_sd.img", 1024 * 1024);
+    sd.cs_active = 1;
+    sd.initialized = 1;
+    sd.state = SD_STATE_READY;
+    memset(sd.data, 0xAB, 512);
+    ASSERT_EQ(0, sd.crc_on, "no CMD59 issued: crc_on must be 0 in this cell");
+
+    static const uint8_t f17[6] = {0x51, 0x00, 0x00, 0x00, 0x00, 0x01};
+    uint8_t r1 = sd_send_cmd(&sd, f17);
+    ASSERT_EQ(0x00, r1, "CMD17 R1 should be 0x00");
+    ASSERT_EQ(0xFE, sdcard_spi_xfer(&sd, 0xFF), "data token");
+    uint16_t crc = 0;
+    for (int i = 0; i < 512; i++) {
+        uint8_t d = sdcard_spi_xfer(&sd, 0xFF);
+        ASSERT_EQ(0xAB, d, "CMD17 data byte");
+        crc ^= (uint16_t)d << 8;
+        for (int b = 0; b < 8; b++)
+            crc = (crc & 0x8000) ? (uint16_t)((crc << 1) ^ 0x1021) : (uint16_t)(crc << 1);
+    }
+    ASSERT_EQ(0x468Fu, crc, "test-side CRC16 of the block");
+    uint8_t crc_hi = sdcard_spi_xfer(&sd, 0xFF);
+    uint8_t crc_lo = sdcard_spi_xfer(&sd, 0xFF);
+    ASSERT_EQ(0x46, crc_hi, "CMD17 CRC hi must be real CRC even without CMD59");
+    ASSERT_EQ(0x8F, crc_lo, "CMD17 CRC lo must be real CRC even without CMD59");
+
+    /* CMD18 first block carries the same real CRC without CMD59 */
+    sdcard_spi_cs(&sd, 0);
+    sdcard_spi_cs(&sd, 1);
+    static const uint8_t f18[6] = {0x52, 0x00, 0x00, 0x00, 0x00, 0x01};
+    r1 = sd_send_cmd(&sd, f18);
+    ASSERT_EQ(0x00, r1, "CMD18 R1 should be 0x00");
+    ASSERT_EQ(0xFE, sdcard_spi_xfer(&sd, 0xFF), "CMD18 data token");
+    for (int i = 0; i < 512; i++) (void)sdcard_spi_xfer(&sd, 0xFF);
+    ASSERT_EQ(0x46, sdcard_spi_xfer(&sd, 0xFF), "CMD18 CRC hi");
+    ASSERT_EQ(0x8F, sdcard_spi_xfer(&sd, 0xFF), "CMD18 CRC lo");
+
+    sdcard_cleanup(&sd);
+    PASS();
+}
+
 TEST(test_sdcard_cmd24_write_block) {
     sdcard_t sd;
     sdcard_init(&sd, "/tmp/picoemu_test_sd.img", 1024 * 1024);
@@ -9500,6 +10008,124 @@ TEST(test_sdcard_cs_abort_mid_cmd24) {
     ASSERT_EQ(0x77, sd.data[512], "second CMD24 first byte");
     ASSERT_EQ(0x77, sd.data[512 + 511], "second CMD24 last byte");
 
+    sdcard_cleanup(&sd);
+    PASS();
+}
+
+/* PIO-SPI SD bridge helpers: program PIO0 SM0 as the pico-sdk
+ * spi_cpha0 SM (2-instr wrap, OUT/IN PINS,1, 8-bit auto push/pull,
+ * SCK=2 MOSI=3 MISO=4) and exchange bytes via the TXF/RXF registers
+ * exactly as pico_shared's pio_spi_write8_read8_blocking does. */
+static void sd_pio_spi_setup(uint8_t pull_thresh) {
+    pio_block_t *p = &pio_state[0];
+    memset(p, 0, sizeof(*p));
+    pio_sm_t *s = &p->sm[0];
+    s->clkdiv = (1u << 16);
+    s->execctrl = (1u << 12); /* wrap_bottom=0, wrap_top=1 */
+    s->shiftctrl = (1u << 17) | (1u << 16) | /* autopull | autopush */
+                   ((uint32_t)pull_thresh << 25) | (8u << 20);
+    s->pinctrl = 3u |                /* OUT_BASE=3 (MOSI) */
+                 (4u << 15) |        /* IN_BASE=4 (MISO) */
+                 (2u << 10) |        /* SIDESET_BASE=2 (SCK) */
+                 (1u << 20) |        /* OUT_COUNT=1 */
+                 (1u << 29);         /* SIDESET_COUNT=1 */
+    p->instr_mem[0] = pio_enc(PIO_OP_OUT, 0x01, (0 << 5) | 1); /* OUT PINS,1 side0 [1] */
+    p->instr_mem[1] = pio_enc(PIO_OP_IN, 0x11, (0 << 5) | 1);  /* IN PINS,1 side1 [1] */
+    p->ctrl = 1u; /* SM0 enabled */
+}
+static uint8_t sd_pio_xchg(uint8_t b) {
+    pio_write32(0, PIO_TXF0, b);
+    return (uint8_t)(pio_read32(0, PIO_RXF0) & 0xFFu);
+}
+static uint8_t sd_pio_cmd(const uint8_t frame[6]) {
+    for (int i = 0; i < 6; i++) (void)sd_pio_xchg(frame[i]);
+    uint8_t r1;
+    for (int i = 0; i < 16; i++) {
+        r1 = sd_pio_xchg(0xFF);
+        if (r1 != 0xFF) return r1;
+    }
+    return 0xFF;
+}
+
+TEST(test_sdcard_pio_spi_bridge) {
+    reset_cpu();
+    sdcard_t sd;
+    sdcard_init(&sd, "/tmp/picoemu_test_sd.img", 16 * 1024 * 1024);
+    for (int i = 0; i < 512; i++) sd.data[512 + i] = (uint8_t)(i & 0xFF);
+    sdcard_watch_attach(&sd);
+    sd_pio_spi_setup(8);
+    sdcard_spi_cs(&sd, 1);
+
+    static const uint8_t f0[6] = {0x40, 0, 0, 0, 0, 0x95};
+    ASSERT_EQ(0x01, sd_pio_cmd(f0), "PIO CMD0 R1 idle");
+    static const uint8_t f8[6] = {0x48, 0, 0, 0x01, 0xAA, 0x87};
+    ASSERT_EQ(0x01, sd_pio_cmd(f8), "PIO CMD8 R1 idle");
+    ASSERT_EQ(0x00, sd_pio_xchg(0xFF), "CMD8 pattern b1");
+    ASSERT_EQ(0x00, sd_pio_xchg(0xFF), "CMD8 pattern b2");
+    ASSERT_EQ(0x01, sd_pio_xchg(0xFF), "CMD8 pattern b3");
+    ASSERT_EQ(0xAA, sd_pio_xchg(0xFF), "CMD8 pattern b4");
+    static const uint8_t f55[6] = {0x77, 0, 0, 0, 0, 0xFF};
+    ASSERT_EQ(0x01, sd_pio_cmd(f55), "PIO CMD55 R1 idle");
+    static const uint8_t f41[6] = {0x69, 0x40, 0, 0, 0, 0xFF};
+    ASSERT_EQ(0x00, sd_pio_cmd(f41), "PIO ACMD41 ready");
+    static const uint8_t f58[6] = {0x7A, 0, 0, 0, 0, 0xFF};
+    ASSERT_EQ(0x00, sd_pio_cmd(f58), "PIO CMD58 R1 ready");
+    ASSERT_EQ(0xC0, sd_pio_xchg(0xFF), "OCR CCS+power-up byte");
+    ASSERT_EQ(0xFF, sd_pio_xchg(0xFF), "OCR byte2");
+    ASSERT_EQ(0x80, sd_pio_xchg(0xFF), "OCR byte3");
+    ASSERT_EQ(0x00, sd_pio_xchg(0xFF), "OCR byte4");
+    static const uint8_t f17[6] = {0x51, 0, 0, 0, 1, 0xFF};
+    ASSERT_EQ(0x00, sd_pio_cmd(f17), "PIO CMD17 R1 ready");
+    ASSERT_EQ(0xFE, sd_pio_xchg(0xFF), "CMD17 data token");
+    for (int i = 0; i < 512; i++)
+        ASSERT_EQ(i & 0xFF, sd_pio_xchg(0xFF), "CMD17 pattern byte");
+    ASSERT_EQ(0x40, sd_pio_xchg(0xFF), "CMD17 CRC hi (real CRC, CMD59 not issued)");
+
+    /* CS deassert stops the bridge (responses are pad garbage) */
+    sdcard_spi_cs(&sd, 0);
+    ASSERT_EQ(0, sdcard_pio_bridge_tx(0, 0, 0x40), "no bridge while CS high");
+
+    pio_state[0].ctrl = 0;
+    sdcard_watch_detach();
+    sdcard_cleanup(&sd);
+    PASS();
+}
+
+TEST(test_sdcard_pio_spi_bridge_gates) {
+    reset_cpu();
+    sdcard_t sd;
+    sdcard_init(&sd, "/tmp/picoemu_test_sd.img", 16 * 1024 * 1024);
+    sdcard_watch_attach(&sd);
+    /* Unshaped SM (32-bit frames): TXF pushes must not reach the card */
+    sd_pio_spi_setup(32);
+    sdcard_spi_cs(&sd, 1);
+    (void)sd_pio_xchg(0x40);
+    ASSERT_EQ(0, sd.initialized, "unshaped SM did not initialize card");
+    pio_state[0].ctrl = 0;
+    sdcard_watch_detach();
+    sdcard_cleanup(&sd);
+
+    /* No card attached: bridge inactive */
+    sdcard_init(&sd, "/tmp/picoemu_test_sd.img", 16 * 1024 * 1024);
+    reset_cpu();
+    sd_pio_spi_setup(8);
+    sdcard_spi_cs(&sd, 1);
+    ASSERT_EQ(0, sdcard_pio_bridge_attached(), "bridge inactive without attach");
+    pio_state[0].ctrl = 0;
+    sdcard_cleanup(&sd);
+    PASS();
+}
+
+TEST(test_sdcard_watch_pin_override) {
+    sdcard_watch_set_pin(22);
+    ASSERT_EQ(22, sdcard_watch_pin(), "explicit CS pin wins");
+    sdcard_watch_set_pin(-1);
+    sdcard_t sd;
+    sdcard_init(&sd, "/tmp/picoemu_test_sd.img", 1024 * 1024);
+    sdcard_watch_attach(&sd);
+    const char *e = getenv("PICOEMU_SD_CS");
+    ASSERT_EQ(e ? atoi(e) : 10, sdcard_watch_pin(), "default/env CS pin restored");
+    sdcard_watch_detach();
     sdcard_cleanup(&sd);
     PASS();
 }
@@ -10882,22 +11508,56 @@ TEST(test_vfp_cvt_fixed_and_rounding) {
     ASSERT_EQ(3u, cpu.vfp_s[1], "vcvta 2.5 -> 3");
     vfp_t_put(pc, 0xFEFD, 0x0AC1); cpu_step(); /* vcvtn.s32.f32 s1,s2 */
     ASSERT_EQ(2u, cpu.vfp_s[1], "vcvtn 2.5 -> 2");
-    /* plain vcvt.s32.f32 honors FPSCR RMode (default RN, not trunc) */
+    /* Plain VCVT.S32.F32 (EEFD 0AC1, L[7]=1) is round-toward-zero
+     * REGARDLESS of FPSCR.RMode (ARMv8-M ARM C2.4.328; this is the
+     * C (int) cast form). It must not follow FPSCR RN/RP. */
     cpu.vfp_fpscr = 0;
     cpu.vfp_s[2] = 0x40200000u;
     vfp_t_put(pc, 0xEEFD, 0x0AC1); cpu_step();
-    ASSERT_EQ(2u, cpu.vfp_s[1], "vcvt RN 2.5 -> 2 (ties even)");
+    ASSERT_EQ(2u, cpu.vfp_s[1], "vcvt RZ 2.5 -> 2");
     cpu.vfp_s[2] = 0xC0200000u; /* -2.5 */
     vfp_t_put(pc, 0xEEFD, 0x0AC1); cpu_step();
-    ASSERT_EQ(0xFFFFFFFEu, cpu.vfp_s[1], "vcvt RN -2.5 -> -2");
-    cpu.vfp_fpscr = (3u << 22); /* RZ */
+    ASSERT_EQ(0xFFFFFFFEu, cpu.vfp_s[1], "vcvt RZ -2.5 -> -2");
     cpu.vfp_s[2] = 0x4039999Au; /* 2.9 */
     vfp_t_put(pc, 0xEEFD, 0x0AC1); cpu_step();
-    ASSERT_EQ(2u, cpu.vfp_s[1], "vcvt RZ 2.9 -> 2");
+    ASSERT_EQ(2u, cpu.vfp_s[1], "vcvt RZ 2.9 -> 2 (FPSCR RN ignored)");
     cpu.vfp_fpscr = (1u << 22); /* RP */
     cpu.vfp_s[2] = 0x40066666u; /* 2.1 */
     vfp_t_put(pc, 0xEEFD, 0x0AC1); cpu_step();
-    ASSERT_EQ(3u, cpu.vfp_s[1], "vcvt RP 2.1 -> 3");
+    ASSERT_EQ(2u, cpu.vfp_s[1], "vcvt RZ 2.1 -> 2 (FPSCR RP ignored)");
+    cpu.vfp_fpscr = 0;
+    PASS();
+}
+
+TEST(test_vfp_vcvt_to_int_rounding_family) {
+    /* Regression (SliderMC M33 SA20 stuck velocity): the scalar
+     * float->int VCVT family must not use FPSCR.RMode. Plain VCVT
+     * (L[7]=1) rounds toward zero, VCVTR (L[7]=0) rounds to
+     * nearest-even, and VCVTA/N/P/M (FE space) carry their own RM
+     * in opD[1:0] with signedness in L[7]. A C cast (int)63.855f
+     * as a LUT index rounded to 64 under the old FPSCR-RN decode,
+     * reading one past k_sin_lut[64] and sticking SliderMC's sine
+     * ramp at vel=-0.198mm/s (acc_meas 814.87) at SA20 on M33. */
+    reset_cpu();
+    uint32_t pc = RAM_BASE + 0x1000;
+    cpu.vfp_fpscr = 0; /* RN */
+    cpu.vfp_s[2] = 0x427F6B85u; /* 63.855f */
+    vfp_t_put(pc, 0xEEFD, 0x0AC1); cpu_step(); /* vcvt.s32.f32 s1,s2 */
+    ASSERT_EQ(63u, cpu.vfp_s[1], "plain vcvt 63.855 -> 63 (round-zero)");
+    vfp_t_put(pc, 0xEEFD, 0x0A41); cpu_step(); /* vcvtr.s32.f32 s1,s2 */
+    ASSERT_EQ(64u, cpu.vfp_s[1], "vcvtr 63.855 -> 64 (nearest)");
+    vfp_t_put(pc, 0xEEFC, 0x0AC1); cpu_step(); /* vcvt.u32.f32 s1,s2 */
+    ASSERT_EQ(63u, cpu.vfp_s[1], "plain vcvt.u32 63.855 -> 63");
+    cpu.vfp_s[2] = 0xC0066666u; /* -2.1f */
+    vfp_t_put(pc, 0xFEFE, 0x0AC1); cpu_step(); /* vcvtp.s32.f32 s1,s2 */
+    ASSERT_EQ(0xFFFFFFFEu, cpu.vfp_s[1], "vcvtp -2.1 -> -2");
+    vfp_t_put(pc, 0xFEFF, 0x0AC1); cpu_step(); /* vcvtm.s32.f32 s1,s2 */
+    ASSERT_EQ(0xFFFFFFFDu, cpu.vfp_s[1], "vcvtm -2.1 -> -3");
+    cpu.vfp_s[2] = 0x40066666u; /* 2.1f */
+    vfp_t_put(pc, 0xFEFE, 0x0A41); cpu_step(); /* vcvtp.u32.f32 s1,s2 */
+    ASSERT_EQ(3u, cpu.vfp_s[1], "vcvtp.u32 2.1 -> 3");
+    vfp_t_put(pc, 0xFEFF, 0x0A41); cpu_step(); /* vcvtm.u32.f32 s1,s2 */
+    ASSERT_EQ(2u, cpu.vfp_s[1], "vcvtm.u32 2.1 -> 2");
     PASS();
 }
 
@@ -11742,6 +12402,78 @@ TEST(test_gatt_indicate_needs_confirm) {
 
 
 
+TEST(test_usbhost_guesthost_keyboard_setup) {
+    /* Guest-as-host virtual boot keyboard: descriptor requests answer
+     * data-stage, SET_CONFIGURATION registers the EP1 interrupt-IN so
+     * scripted (-usb-keys) reports reach a TinyUSB tuh guest, and HID
+     * class requests follow boot protocol. */
+    extern int usbhost_guesthost_setup(const uint8_t setup[8], uint8_t *data, int *len_out);
+    extern int usbhost_guesthost_active(void);
+    extern int usbhost_keys_enabled(void);
+    extern void usbhost_set_keys(const char *text);
+    extern int usbhost_ep_in(int epnum, int iface_class, uint8_t *buf, int cap);
+    extern int usbhost_ep_count_get(void);
+    uint8_t data[128];
+    int len = -1, stage;
+    usbhost_set_keys("a");
+    ASSERT_TRUE(usbhost_keys_enabled(), "keys enabled after set_keys");
+    /* GET_DESCRIPTOR device, 8-byte probe then full */
+    static const uint8_t s_dev8[8] = {0x80,6,0x00,0x01,0,0,8,0};
+    stage = usbhost_guesthost_setup(s_dev8, data, &len);
+    ASSERT_EQ(1, stage, "device desc probe is DATA_IN");
+    ASSERT_EQ(8, len, "device desc probe len 8");
+    ASSERT_EQ(18, data[0], "device desc bLength");
+    static const uint8_t s_dev[8] = {0x80,6,0x00,0x01,0,0,18,0};
+    stage = usbhost_guesthost_setup(s_dev, data, &len);
+    ASSERT_EQ(1, stage, "device desc is DATA_IN");
+    ASSERT_EQ(18, len, "device desc len 18");
+    ASSERT_EQ(64, data[7], "bMaxPacketSize0 64");
+    /* GET_DESCRIPTOR config: 9-byte header probe, then 34-byte full */
+    static const uint8_t s_cfg9[8] = {0x80,6,0x00,0x02,0,0,9,0};
+    stage = usbhost_guesthost_setup(s_cfg9, data, &len);
+    ASSERT_EQ(9, len, "config header probe len");
+    ASSERT_EQ(34, data[2] | (data[3] << 8), "wTotalLength 34");
+    static const uint8_t s_cfg[8] = {0x80,6,0x00,0x02,0,0,255,0};
+    stage = usbhost_guesthost_setup(s_cfg, data, &len);
+    ASSERT_EQ(34, len, "full config len");
+    /* GET_DESCRIPTOR string 0 (language IDs) */
+    static const uint8_t s_str0[8] = {0x80,6,0x00,0x03,0,0,255,0};
+    stage = usbhost_guesthost_setup(s_str0, data, &len);
+    ASSERT_EQ(1, stage, "lang string DATA_IN");
+    ASSERT_EQ(4, len, "lang string len");
+    ASSERT_EQ(0x09, data[2], "lang en-US low");
+    /* SET_CONFIGURATION 1: STATUS_IN, registers EP1, marks active */
+    static const uint8_t s_setcfg[8] = {0,9,1,0,0,0,0,0};
+    ASSERT_EQ(0, usbhost_guesthost_active(), "inactive before SET_CONFIGURATION");
+    stage = usbhost_guesthost_setup(s_setcfg, data, &len);
+    ASSERT_EQ(0, stage, "SET_CONFIGURATION is STATUS_IN");
+    ASSERT_TRUE(usbhost_guesthost_active(), "active after SET_CONFIGURATION");
+    ASSERT_EQ(1, usbhost_ep_count_get(), "EP1 registered by SET_CONFIGURATION");
+    /* Scripted key now flows on the registered interrupt-IN endpoint */
+    uint8_t rep[8];
+    ASSERT_EQ(8, usbhost_ep_in(1, 3, rep, 8), "key press report len");
+    ASSERT_EQ(4, rep[2], "press usage 'a'");
+    /* Held at every poll for USBHOST_KEY_HOLD_POLLS (10) polls, then
+     * released (see test_usbhost_registry_and_hid). */
+    for (int hi = 1; hi < 10; hi++) {
+        ASSERT_EQ(8, usbhost_ep_in(1, 3, rep, 8), "held press report len");
+        ASSERT_EQ(4, rep[2], "held press usage 'a'");
+    }
+    ASSERT_EQ(8, usbhost_ep_in(1, 3, rep, 8), "key release report len");
+    ASSERT_EQ(0, rep[2], "release usage 0");
+    /* HID SET_PROTOCOL(boot) is STATUS_IN; GET_PROTOCOL answers 1 byte */
+    static const uint8_t s_setproto[8] = {0x21,0x0B,0,0,0,0,0,0};
+    ASSERT_EQ(0, usbhost_guesthost_setup(s_setproto, data, &len), "SET_PROTOCOL STATUS_IN");
+    static const uint8_t s_getproto[8] = {0xA1,0x03,0,0,0,0,1,0};
+    stage = usbhost_guesthost_setup(s_getproto, data, &len);
+    ASSERT_EQ(1, stage, "GET_PROTOCOL DATA_IN");
+    ASSERT_EQ(1, len, "GET_PROTOCOL len 1");
+    ASSERT_EQ(0, data[0], "boot protocol 0");
+    usbhost_set_keys("");
+    ASSERT_TRUE(!usbhost_keys_enabled(), "keys disabled after clear");
+    PASS();
+}
+
 TEST(test_usbhost_registry_and_hid) {
     /* Registry parse: HID keyboard config (iface class 3, EP 0x81
      * interrupt IN) registers one endpoint; scripted keys produce
@@ -11770,14 +12502,34 @@ TEST(test_usbhost_registry_and_hid) {
     ASSERT_EQ(1, is_in, "IN direction");
     ASSERT_EQ(3, xfer, "interrupt xfer");
     ASSERT_EQ(3, cls, "HID class");
-    /* Keystroke reports: 'a' = usage 4, press then release */
+    /* Keystroke reports: 'a' = usage 4. The key is HELD at every poll
+     * for USBHOST_KEY_HOLD_POLLS (10) polls (100 ms tap), then released:
+     * a single-poll press is shorter than a 60 fps guest frame and is
+     * coalesced away before the guest's per-frame pad sample. */
     usbhost_set_keys("a");
     uint8_t rep[8];
-    ASSERT_EQ(8, usbhost_ep_in(1, 3, rep, 8), "press report len");
-    ASSERT_EQ(4, rep[2], "press usage 'a'");
+    for (int i = 0; i < 10; i++) {
+        ASSERT_EQ(8, usbhost_ep_in(1, 3, rep, 8), "held press report len");
+        ASSERT_EQ(4, rep[2], "held press usage 'a'");
+    }
     ASSERT_EQ(8, usbhost_ep_in(1, 3, rep, 8), "release report len");
     ASSERT_EQ(0, rep[2], "release usage 0");
     ASSERT_EQ(0, usbhost_ep_in(1, 3, rep, 8), "no more reports");
+    /* Two keys: held 'a' + release, then held 'b' (usage 5) + release */
+    usbhost_set_keys("ab");
+    for (int i = 0; i < 10; i++) {
+        ASSERT_EQ(8, usbhost_ep_in(1, 3, rep, 8), "'ab' a-press len");
+        ASSERT_EQ(4, rep[2], "'ab' a usage");
+    }
+    ASSERT_EQ(8, usbhost_ep_in(1, 3, rep, 8), "'ab' a-release len");
+    ASSERT_EQ(0, rep[2], "'ab' a-release usage 0");
+    for (int i = 0; i < 10; i++) {
+        ASSERT_EQ(8, usbhost_ep_in(1, 3, rep, 8), "'ab' b-press len");
+        ASSERT_EQ(5, rep[2], "'ab' b usage");
+    }
+    ASSERT_EQ(8, usbhost_ep_in(1, 3, rep, 8), "'ab' b-release len");
+    ASSERT_EQ(0, rep[2], "'ab' b-release usage 0");
+    ASSERT_EQ(0, usbhost_ep_in(1, 3, rep, 8), "'ab' no more reports");
     /* Class requests: GET_PROTOCOL boot(0), SET_PROTOCOL report(1) */
     uint8_t d[8];
     ASSERT_EQ(1, usbhost_hid_class_request(0xA1, 0x03, 0, 0, 1, d), "GET_PROTOCOL len");
@@ -13019,6 +13771,58 @@ TEST(test_hci_le_encrypt_aes) {
     ASSERT_EQ(0x20, ev[4], "opcode hi");
     ASSERT_EQ(0x00, ev[5], "status ok");
     ASSERT_TRUE(!memcmp(ev + 6, ct, 16), "AES-128 FIPS-197 ciphertext");
+    PASS();
+}
+
+TEST(test_hci_le_adv_setup_sequence) {
+    /* Regression guard for ble_temp_server's advertising setup
+     * (pico-examples BTstack example): after HCI_STATE_WORKING the
+     * guest issues LE_Set_Advertising_Parameters (0x2006, 15B),
+     * LE_Set_Advertising_Data (0x2008, len+31B) and
+     * LE_Set_Advertising_Enable (0x200A, 1B). Each must be accepted
+     * with Command Complete status 0 and the enable must latch
+     * advertising-active state. (The firmware's original panic was
+     * in poll_temp()'s float math, not HCI — see
+     * test_rom_float_table_v2 — but this sequence is what it then
+     * drives.) */
+    uint8_t ev[128];
+    int n;
+    cyw43_init();
+    gpio_init();
+    while (bt_gatt_test_b2h_pop(ev, sizeof(ev)) > 0) { }
+    {   /* 0x2006: adv_int_min/max 800, type 0 (ADV_IND), own public,
+         * peer public + null addr, channels 0x07, filter 0. */
+        uint8_t c[3 + 15] = {0x06, 0x20, 15,
+                             0x20, 0x03, 0x20, 0x03, 0x00, 0x00,
+                             0, 0, 0, 0, 0, 0, 0x07, 0x00};
+        ASSERT_EQ((int)sizeof(c), bt_gatt_test_hci_cmd(c, sizeof(c)), "adv params queued");
+        n = bt_gatt_test_b2h_pop(ev, sizeof(ev));
+        ASSERT_TRUE(n >= 6 && ev[0] == 0x0E && ev[3] == 0x06 && ev[4] == 0x20 &&
+                    ev[5] == 0x00, "adv params CC status 0");
+    }
+    {   /* 0x2008: flags + name + UUID16 list, 31B data field. */
+        uint8_t c[3 + 32];
+        static const uint8_t advd[31] = {
+            0x02, 0x01, 0x06, 0x17, 0x09, 'P', 'i', 'c', 'o',
+            ' ', '0', '0', ':', '0', '0', ':', '0', '0', ':', '0',
+            '0', ':', '0', '0', ':', '0', '0', 0x03, 0x03, 0x1A, 0x18};
+        c[0] = 0x08; c[1] = 0x20; c[2] = 32; c[3] = 31;
+        memcpy(c + 4, advd, 31);
+        ASSERT_EQ((int)sizeof(c), bt_gatt_test_hci_cmd(c, sizeof(c)), "adv data queued");
+        n = bt_gatt_test_b2h_pop(ev, sizeof(ev));
+        ASSERT_TRUE(n >= 6 && ev[0] == 0x0E && ev[3] == 0x08 && ev[4] == 0x20 &&
+                    ev[5] == 0x00, "adv data CC status 0");
+        ASSERT_EQ(31, cyw43.bt_adv_data_len, "adv payload stored (31B)");
+        ASSERT_EQ(0x06, cyw43.bt_adv_data[2], "adv flags stored");
+    }
+    {   /* 0x200A: enable = 1 -> advertising active. */
+        uint8_t c[4] = {0x0A, 0x20, 1, 1};
+        ASSERT_EQ(4, bt_gatt_test_hci_cmd(c, 4), "adv enable queued");
+        n = bt_gatt_test_b2h_pop(ev, sizeof(ev));
+        ASSERT_TRUE(n >= 6 && ev[0] == 0x0E && ev[3] == 0x0A && ev[4] == 0x20 &&
+                    ev[5] == 0x00, "adv enable CC status 0");
+        ASSERT_TRUE(cyw43.bt_adv_enabled, "advertising enabled state latched");
+    }
     PASS();
 }
 
@@ -16512,6 +17316,129 @@ TEST(test_rv_compressed_c_addi) {
     PASS();
 }
 
+TEST(test_rv_zcb_load_store_ratified) {
+    /* Zcb ratified encoding (quadrant 0, funct3=100): C.LBU/LHU/LH/SB/SH.
+     * Pico SDK 2.3.1 rom_func_lookup emits c.lhu (0x879C pattern) to read
+     * the bootrom well-known lookup pointer; the old decode only knew a
+     * funct3=0/nzuimm=0 legacy space and illegal-trapped it, hanging
+     * every SDK>=2.3 RISC-V firmware at runtime_init_bootrom_reset.
+     * Program assembled with llvm-mc -mattr=+m,+a,+c,+zcb. */
+    static const uint8_t prog[] = {
+        0x37,0x07,0x00,0x20,  /* lui a4,0x20000 */
+        0x93,0x07,0xa0,0x05,  /* addi a5,x0,0x5a */
+        0x5c,0x8b,            /* c.sb a5,1(a4) */
+        0x5c,0x83,            /* c.lbu a5,1(a4) */
+        0xd1,0x57,            /* c.li a5,-12 */
+        0x3c,0x8f,            /* c.sh a5,2(a4) */
+        0x3c,0x87,            /* c.lhu a5,2(a4) */
+        0x7c,0x87,            /* c.lh a5,2(a4) */
+        0xba,0x87,            /* c.mv a5,a4 */
+        0x13,0x05,0x40,0x30,  /* addi a0,x0,0x304 */
+        0x08,0x8f,            /* c.sh a0,0(a4) */
+        0x9c,0x87,            /* c.lhu a5,0(a5) (rom_func_lookup form) */
+    };
+    rv_cpu_state_t rv;
+    rv_membus_state_t bus;
+    rv_cpu_init(&rv, 0);
+    rv_membus_init(&bus, cpu.flash, FLASH_SIZE, 1);
+    rv.bus = &bus;
+    rv_cpu_reset(&rv, 0x10000000);
+    memset(&cpu.flash[0], 0, sizeof(prog));
+    memcpy(&cpu.flash[0], prog, sizeof(prog));
+    rv_cpu_step(&rv);  /* lui */
+    ASSERT_EQ(0x20000000, rv.x[14], "a4 = SRAM base");
+    rv_cpu_step(&rv);  /* addi a5,0x5a */
+    rv_cpu_step(&rv);  /* c.sb a5,1(a4) */
+    ASSERT_EQ(0x5A, bus.sram[1], "c.sb stored byte at offset 1");
+    rv_cpu_step(&rv);  /* c.lbu a5,1(a4) */
+    ASSERT_EQ(0x5A, rv.x[15], "c.lbu loaded byte at offset 1");
+    rv_cpu_step(&rv);  /* c.li a5,-12 */
+    rv_cpu_step(&rv);  /* c.sh a5,2(a4) */
+    ASSERT_EQ(0xF4, bus.sram[2], "c.sh low byte at offset 2");
+    ASSERT_EQ(0xFF, bus.sram[3], "c.sh high byte at offset 3");
+    rv_cpu_step(&rv);  /* c.lhu a5,2(a4) */
+    ASSERT_EQ(0xFFF4, rv.x[15], "c.lhu zero-extends halfword at offset 2");
+    rv_cpu_step(&rv);  /* c.lh a5,2(a4) */
+    ASSERT_EQ(0xFFFFFFF4u, rv.x[15], "c.lh sign-extends halfword at offset 2");
+    rv_cpu_step(&rv);  /* c.mv a5,a4 */
+    rv_cpu_step(&rv);  /* addi a0,0x304 */
+    rv_cpu_step(&rv);  /* c.sh a0,0(a4) */
+    ASSERT_EQ(0x04, bus.sram[0], "c.sh low byte at offset 0");
+    ASSERT_EQ(0x03, bus.sram[1], "c.sh high byte at offset 0");
+    rv_cpu_step(&rv);  /* c.lhu a5,0(a5) */
+    ASSERT_EQ(0x304, rv.x[15], "c.lhu a5,0(a5) (SDK rom_func_lookup form) executes");
+    ASSERT_EQ(0x1000001E, rv.pc, "PC advanced past all 12 instructions");
+
+    /* Same program through the block fast path (SRAM-resident). */
+    rv_cpu_init(&rv, 0);
+    rv_membus_init(&bus, cpu.flash, FLASH_SIZE, 1);
+    rv.bus = &bus;
+    rv_cpu_reset(&rv, 0x20000000);
+    memset(bus.sram, 0, sizeof(prog));
+    memcpy(bus.sram, prog, sizeof(prog));
+    rv_run_block(&rv, 12);
+    ASSERT_EQ(0x304, rv.x[15], "block path: c.lhu a5,0(a5) executes");
+    ASSERT_EQ(0x2000001E, rv.pc, "block path PC advanced past all 12");
+    PASS();
+}
+
+TEST(test_rv_zcb_mul_unary_ratified) {
+    /* Zcb quadrant-1 ratified forms: bits[6:5]=10 -> C.MUL (rs2' in
+     * bits[4:2]); bits[6:5]=11 -> unary with sub-op in bits[4:2]
+     * (0=ZEXT.B 1=SEXT.B 2=ZEXT.H 3=SEXT.H 5=NOT). The old decode
+     * treated bits[4:2] as the op for all six (MUL only when rs2'=5,
+     * illegal for rs2'=6/7 — SDK 2.3.1 tick_start's c.mul trapped).
+     * Program assembled with llvm-mc -mattr=+m,+a,+c,+zcb,+zbb. */
+    static const uint8_t prog[] = {
+        0x19,0x45,            /* c.li a0,6 */
+        0x9d,0x47,            /* c.li a5,7 */
+        0x5d,0x9d,            /* c.mul a0,a5 */
+        0x7d,0x55,            /* c.li a0,-1 */
+        0x75,0x9d,            /* c.not a0 */
+        0x13,0x05,0xf0,0x1f,  /* addi a0,x0,0x1ff */
+        0x61,0x9d,            /* c.zext.b a0 */
+        0x65,0x9d,            /* c.sext.b a0 */
+        0x69,0x9d,            /* c.zext.h a0 */
+        0x6d,0x9d,            /* c.sext.h a0 */
+    };
+    rv_cpu_state_t rv;
+    rv_membus_state_t bus;
+    rv_cpu_init(&rv, 0);
+    rv_membus_init(&bus, cpu.flash, FLASH_SIZE, 1);
+    rv.bus = &bus;
+    rv_cpu_reset(&rv, 0x10000000);
+    memset(&cpu.flash[0], 0, sizeof(prog));
+    memcpy(&cpu.flash[0], prog, sizeof(prog));
+    rv_cpu_step(&rv); rv_cpu_step(&rv);
+    rv_cpu_step(&rv);  /* c.mul a0,a5 */
+    ASSERT_EQ(42, rv.x[10], "c.mul a0,a5 = 6*7");
+    rv_cpu_step(&rv);  /* c.li a0,-1 */
+    rv_cpu_step(&rv);  /* c.not a0 */
+    ASSERT_EQ(0, rv.x[10], "c.not -1 = 0");
+    rv_cpu_step(&rv);  /* addi a0,0x1ff */
+    rv_cpu_step(&rv);  /* c.zext.b */
+    ASSERT_EQ(0xFF, rv.x[10], "c.zext.b 0x1FF = 0xFF");
+    rv_cpu_step(&rv);  /* c.sext.b */
+    ASSERT_EQ(0xFFFFFFFFu, rv.x[10], "c.sext.b 0xFF = -1");
+    rv_cpu_step(&rv);  /* c.zext.h */
+    ASSERT_EQ(0xFFFF, rv.x[10], "c.zext.h -1 = 0xFFFF");
+    rv_cpu_step(&rv);  /* c.sext.h */
+    ASSERT_EQ(0xFFFFFFFFu, rv.x[10], "c.sext.h 0xFFFF = -1");
+    ASSERT_EQ(0x10000016, rv.pc, "PC advanced past all 10 instructions");
+
+    /* Block fast path (SRAM-resident). */
+    rv_cpu_init(&rv, 0);
+    rv_membus_init(&bus, cpu.flash, FLASH_SIZE, 1);
+    rv.bus = &bus;
+    rv_cpu_reset(&rv, 0x20000000);
+    memset(bus.sram, 0, sizeof(prog));
+    memcpy(bus.sram, prog, sizeof(prog));
+    rv_run_block(&rv, 10);
+    ASSERT_EQ(0xFFFFFFFFu, rv.x[10], "block path: c.sext.h result");
+    ASSERT_EQ(0x20000016, rv.pc, "block path PC advanced past all 10");
+    PASS();
+}
+
 TEST(test_rv_csr_mhartid) {
     rv_cpu_state_t rv;
     rv_cpu_init(&rv, 0);
@@ -16780,14 +17707,120 @@ TEST(test_rv_clocks_pll_sys) {
     clocks_init();
     rv_membus_state_t bus;
     rv_membus_init(&bus, cpu.flash, FLASH_SIZE, 1);
+    /* PLL powered down at reset: LOCK=0 until PWR.PD/VCOPD clear. */
+    ASSERT_EQ(0, rv_mem_read32(&bus, 0x40050000) & (1u << 31),
+              "PLL_SYS CS LOCK=0 while powered down via RV bus");
+    rv_mem_write32(&bus, 0x40050000 + 4, 0);
     ASSERT_TRUE(rv_mem_read32(&bus, 0x40050000) & (1u << 31),
                 "PLL_SYS CS reports LOCK via RV bus");
     rv_mem_write32(&bus, 0x40050000, 0x00000001);
     ASSERT_TRUE(rv_mem_read32(&bus, 0x40050000) & 0x00000001u,
                 "PLL_SYS CS write sticks via RV bus");
+    rv_mem_write32(&bus, 0x40058000 + 4, 0);
     ASSERT_TRUE(rv_mem_read32(&bus, 0x40058000) & (1u << 31),
                 "PLL_USB CS reports LOCK via RV bus");
     membus_rp2350_mode = saved_mode;
+    PASS();
+}
+
+
+TEST(test_rv_timer_fastpath_ac) {
+    /* 32-bit TIMER0/TIMER1 hot fast paths in rv_read32 (rv_cpu.c):
+     * raw-time reads must return timer_state.time_us halves exactly
+     * like timer_read32/rp2350_periph_read32, TIMELR/TIMEHR latch pair
+     * must keep working through the slow handler, and clearing the
+     * endpoint SP bit in ACCESSCTRL (TIMER0 reg 0x98>>2=38, TIMER1
+     * 0x9C>>2=39) must gate Machine-mode reads to 0, as rv_mem_read32
+     * does. Exercises rv_run_block (block fast path, second pass). */
+    int saved_mode = membus_rp2350_mode;
+    membus_rp2350_mode = 1;
+    timer_init();
+    timer_state.time_us = 0x0000000100020003ULL;
+    rv_cpu_state_t rv;
+    rv_membus_state_t bus;
+    rv_icache_t cache;
+    rv_cpu_init(&rv, 0);
+    rv_icache_init(&cache);
+    rv.icache = &cache;
+    rv_membus_init(&bus, cpu.flash, FLASH_SIZE, 1);
+    rv.bus = &bus;
+    bus.periph.timer1.time_us = 0x0000000200030004ULL;
+    uint32_t prog0[] = {
+        0x400B00B7,  /* lui x1, 0x400B0 (TIMER0) */
+        0x0280A103,  /* lw x2, 0x28(x1) TIMERAWL */
+        0x0240A183,  /* lw x3, 0x24(x1) TIMERAWH */
+        0x00C0A203,  /* lw x4, 0x0C(x1) TIMELR (latches high) */
+        0x0080A283,  /* lw x5, 0x08(x1) TIMEHR (latched) */
+    };
+    memcpy(&cpu.flash[0], prog0, sizeof(prog0));
+    rv_cpu_reset(&rv, 0x10000000);
+    for (int i = 0; i < 5; i++) rv_cpu_step(&rv);
+    ASSERT_EQ(0x00020003u, rv.x[2], "TIMERAWL via slow path");
+    ASSERT_EQ(1u, rv.x[3], "TIMERAWH via slow path");
+    /* Second pass through the block runner fast path */
+    rv_cpu_reset(&rv, 0x10000000);
+    rv.x[2] = rv.x[3] = rv.x[4] = rv.x[5] = 0;
+    rv_run_block(&rv, 16);
+    ASSERT_EQ(0x00020003u, rv.x[2], "TIMERAWL via block fast path");
+    ASSERT_EQ(1u, rv.x[3], "TIMERAWH via block fast path");
+    ASSERT_EQ(0x00020003u, rv.x[4], "TIMELR via block path (handler)");
+    ASSERT_EQ(1u, rv.x[5], "TIMEHR latched pair via block path");
+    /* TIMER1 (idx 39 endpoint) */
+    uint32_t prog1[] = {
+        0x400B80B7,  /* lui x1, 0x400B8 (TIMER1) */
+        0x0280A303,  /* lw x6, 0x28(x1) TIMERAWL */
+        0x0240A383,  /* lw x7, 0x24(x1) TIMERAWH */
+    };
+    memcpy(&cpu.flash[0], prog1, sizeof(prog1));
+    rv_icache_init(&cache); /* prog1 reuses flash[0]; drop prog0 entries */
+    rv_cpu_reset(&rv, 0x10000000);
+    rv_run_block(&rv, 16);
+    ASSERT_EQ(0x00030004u, rv.x[6], "TIMER1 TIMERAWL via block fast path");
+    ASSERT_EQ(2u, rv.x[7], "TIMER1 TIMERAWH via block fast path");
+    /* ACCESSCTRL: clear SP (bit3) for TIMER0/TIMER1 endpoints */
+    uint32_t saved38 = bus.periph.accessctrl_regs[38];
+    uint32_t saved39 = bus.periph.accessctrl_regs[39];
+    bus.periph.accessctrl_regs[38] &= ~8u;
+    memcpy(&cpu.flash[0], prog0, sizeof(prog0));
+    rv_icache_init(&cache);
+    rv_cpu_reset(&rv, 0x10000000);
+    rv.x[2] = rv.x[3] = 0xFFFFFFFFu;
+    rv_run_block(&rv, 16);
+    ASSERT_EQ(0u, rv.x[2], "TIMER0 read gated by ACCESSCTRL SP=0");
+    ASSERT_EQ(0u, rv.x[3], "TIMER0 high read gated by ACCESSCTRL SP=0");
+    bus.periph.accessctrl_regs[38] = saved38;
+    bus.periph.accessctrl_regs[39] &= ~8u;
+    memcpy(&cpu.flash[0], prog1, sizeof(prog1));
+    rv_icache_init(&cache);
+    rv_cpu_reset(&rv, 0x10000000);
+    rv.x[6] = 0xFFFFFFFFu;
+    rv_run_block(&rv, 16);
+    ASSERT_EQ(0u, rv.x[6], "TIMER1 read gated by ACCESSCTRL SP=0");
+    bus.periph.accessctrl_regs[39] = saved39;
+    ASSERT_EQ(0x00020003u, rv_mem_read32(&bus, 0x400B0000 + 0x28),
+              "TIMERAWL via rv_mem_read32 after restore");
+    membus_rp2350_mode = saved_mode;
+    PASS();
+}
+
+TEST(test_rv_clocks_selected_sys_rp2350) {
+    /* RP2350 CLK_SYS SRC is 2 bits (vs 1 bit on RP2040): SELECTED must
+     * be 1<<SRC[1:0] so SDK clock_configure's `selected & (1u << src)`
+     * wait completes for src=2. (The RISC-V CoreMark boot hang that
+     * surfaced this was actually the C.MUL-in-clock_configure_undivided
+     * mis-decode diverting all CLOCKS accesses to GPOUT1 regs; GPOUT
+     * SELECTED stays auxsrc-based per test_clocks_selected_auxsrc.) */
+    int saved_mode = membus_rp2350_mode;
+    membus_rp2350_mode = 1;
+    clocks_init();
+    rv_membus_state_t bus;
+    rv_membus_init(&bus, cpu.flash, FLASH_SIZE, 1);
+    /* CLK_SYS CTRL at CLOCKS+0x3C, SELECTED at +0x44; SRC=2 */
+    rv_mem_write32(&bus, 0x4001003C, 0x00000002);
+    ASSERT_EQ(0x00000004u, rv_mem_read32(&bus, 0x40010044),
+              "CLK_SYS SELECTED = 1<<SRC[1:0] on RP2350 (src=2 -> bit 4)");
+    membus_rp2350_mode = saved_mode;
+    clocks_init();
     PASS();
 }
 
@@ -16976,7 +18009,11 @@ TEST(test_sha256_digest) {
     reset_cpu();
     sha256_init();
     ASSERT_TRUE(mem_read32(SHA256_BASE + SHA256_CSR) & SHA256_CSR_WDATA_RDY, "WDATA_RDY at reset");
-    mem_write32(SHA256_BASE + SHA256_CSR, SHA256_CSR_START);
+    /* START via read-modify-write (the SDK hw_set_bits idiom): a plain
+     * write of just bit 0 would also clear BSWAP/DMA_SIZE on silicon,
+     * which is why this test must not do that. */
+    mem_write32(SHA256_BASE + SHA256_CSR,
+                mem_read32(SHA256_BASE + SHA256_CSR) | SHA256_CSR_START);
     ASSERT_TRUE(mem_read32(SHA256_BASE + SHA256_CSR) & SHA256_CSR_SUM_VLD, "SUM_VLD after START");
     /* "abc" + 0x80 + 7 zero words + ... + bitlen 24, BSWAP on (default):
      * write bytes 61 62 63 80 via WDATA words (little-endian assembly). */
@@ -16997,6 +18034,104 @@ TEST(test_sha256_digest) {
     ASSERT_EQ(0x96177A9Cu, mem_read32(SHA256_BASE + SHA256_SUM0 + 20), "SHA256('abc')[5]");
     ASSERT_EQ(0xB410FF61u, mem_read32(SHA256_BASE + SHA256_SUM0 + 24), "SHA256('abc')[6]");
     ASSERT_EQ(0xF20015ADu, mem_read32(SHA256_BASE + SHA256_SUM0 + 28), "SHA256('abc')[7]");
+    PASS();
+}
+
+TEST(test_sha256_csr_datasheet_bits) {
+    /* Regression for the ticktrace rp-asm sha256_demo spin at the
+     * START poll (flash 0x100004E4): the model had the CSR bits
+     * shifted (WDATA_RDY[0], SUM_VLD[1], START[31]) and dropped
+     * BSWAP/DMA_SIZE writes, so a datasheet-correct guest (START[0]
+     * self-clearing poll, WDATA_RDY[1], SUM_VLD[2], DMA_SIZE[9:8],
+     * BSWAP[12]) spun forever. Replay the guest's exact sequence:
+     * plain CSR config write, RMW START, poll RDY per word, poll
+     * SUM_VLD, read SUM0..7 — then the SDK SET-alias START and the
+     * BSWAP-off / byte-stream variants. */
+    static const uint32_t dgst[8] = {
+        0xBA7816BFu, 0x8F01CFEAu, 0x414140DEu, 0x5DAE2223u,
+        0xB00361A3u, 0x96177A9Cu, 0xB410FF61u, 0xF20015ADu };
+    uint8_t blk[64];
+    memset(blk, 0, sizeof(blk));
+    blk[0] = 'a'; blk[1] = 'b'; blk[2] = 'c'; blk[3] = 0x80;
+    blk[63] = 24; /* 3 bytes * 8, big-endian length field */
+    reset_cpu();
+    sha256_init();
+    ASSERT_EQ(SHA256_CSR_RESET_VALUE, mem_read32(SHA256_BASE + SHA256_CSR),
+              "CSR reset value 0x1206 (BSWAP|DMA word|SUM_VLD|WDATA_RDY)");
+    /* ticktrace sha256_init: CSR = DMA_SIZE_WORD | BSWAP (plain write) */
+    mem_write32(SHA256_BASE + SHA256_CSR, (2u << 8) | (1u << 12));
+    ASSERT_EQ(SHA256_CSR_RESET_VALUE, mem_read32(SHA256_BASE + SHA256_CSR),
+              "config write retained, status bits hardware-driven");
+    /* ticktrace sha256_start: RMW-set START bit0, poll self-clear */
+    mem_write32(SHA256_BASE + SHA256_CSR,
+                mem_read32(SHA256_BASE + SHA256_CSR) | SHA256_CSR_START);
+    {
+        int polls = 0;
+        while (mem_read32(SHA256_BASE + SHA256_CSR) & SHA256_CSR_START) {
+            ASSERT_TRUE(++polls < 100, "START self-clears (was the hang)");
+        }
+    }
+    ASSERT_TRUE(mem_read32(SHA256_BASE + SHA256_CSR) & SHA256_CSR_WDATA_RDY,
+                "WDATA_RDY after START");
+    ASSERT_TRUE(mem_read32(SHA256_BASE + SHA256_CSR) & SHA256_CSR_SUM_VLD,
+                "SUM_VLD after START");
+    /* ticktrace sha256_write_block: poll WDATA_RDY, store LE words */
+    for (int i = 0; i < 16; i++) {
+        int polls = 0;
+        while (!(mem_read32(SHA256_BASE + SHA256_CSR) & SHA256_CSR_WDATA_RDY)) {
+            ASSERT_TRUE(++polls < 100, "WDATA_RDY before each word");
+        }
+        uint32_t w;
+        memcpy(&w, blk + i * 4, 4);
+        mem_write32(SHA256_BASE + SHA256_WDATA, w);
+        if (i == 0) {
+            ASSERT_TRUE(!(mem_read32(SHA256_BASE + SHA256_CSR) & SHA256_CSR_SUM_VLD),
+                        "SUM_VLD drops on first WDATA");
+        }
+    }
+    {
+        int polls = 0;
+        while (!(mem_read32(SHA256_BASE + SHA256_CSR) & SHA256_CSR_SUM_VLD)) {
+            ASSERT_TRUE(++polls < 100, "SUM_VLD after block");
+        }
+    }
+    for (int i = 0; i < 8; i++) {
+        ASSERT_EQ(dgst[i], mem_read32(SHA256_BASE + SHA256_SUM0 + i * 4),
+                  "ticktrace-sequence digest word");
+    }
+    /* SDK hw_set_bits START (SET alias +0x2000) with BSWAP=0 configured:
+     * config must survive the alias RMW and the START pulse. */
+    mem_write32(SHA256_BASE + SHA256_CSR, 2u << 8); /* DMA word, BSWAP=0 */
+    ASSERT_TRUE(!(mem_read32(SHA256_BASE + SHA256_CSR) & SHA256_CSR_BSWAP),
+                "BSWAP clear after plain write");
+    mem_write32(SHA256_BASE + 0x2000 + SHA256_CSR, SHA256_CSR_START);
+    {
+        uint32_t csr = mem_read32(SHA256_BASE + SHA256_CSR);
+        ASSERT_TRUE(!(csr & SHA256_CSR_START), "alias START self-clears");
+        ASSERT_TRUE(!(csr & SHA256_CSR_BSWAP), "BSWAP survives START pulse");
+        ASSERT_EQ(2u, (csr & SHA256_CSR_DMA_SIZE_MASK) >> 8, "DMA_SIZE survives");
+    }
+    /* BSWAP=0: feed pre-swapped (big-endian) words -> same digest. */
+    for (int i = 0; i < 16; i++) {
+        uint32_t w;
+        memcpy(&w, blk + i * 4, 4);
+        w = __builtin_bswap32(w);
+        mem_write32(SHA256_BASE + SHA256_WDATA, w);
+    }
+    for (int i = 0; i < 8; i++) {
+        ASSERT_EQ(dgst[i], mem_read32(SHA256_BASE + SHA256_SUM0 + i * 4),
+                  "BSWAP=0 digest word");
+    }
+    /* Byte-stream WDATA (SDK DMA_SIZE=byte path): assemble via mem_write8. */
+    mem_write32(SHA256_BASE + SHA256_CSR, SHA256_CSR_START | (1u << 12));
+    for (int i = 0; i < 64; i++)
+        mem_write8(SHA256_BASE + SHA256_WDATA, blk[i]);
+    ASSERT_TRUE(mem_read32(SHA256_BASE + SHA256_CSR) & SHA256_CSR_SUM_VLD,
+                "SUM_VLD after byte-stream block");
+    for (int i = 0; i < 8; i++) {
+        ASSERT_EQ(dgst[i], mem_read32(SHA256_BASE + SHA256_SUM0 + i * 4),
+                  "byte-stream digest word");
+    }
     PASS();
 }
 
@@ -17243,6 +18378,148 @@ TEST(test_savestate_psram) {
     membus_rp2350_mode = orig_rp2350;
     free(pattern);
     free(buf);
+    PASS();
+}
+
+
+TEST(test_psram_subword_access) {
+    /* pico-lutionX Campaign C regression: the PSRAM XIP window was
+     * only implemented for 32-bit accesses. Guest TLSF heap headers
+     * in PSRAM (dx_heap Header: category/pool/cacheable/pad bytes)
+     * are written with STRB and read back with LDRB/LDRH; dropped
+     * byte stores left the 0xFF memset fill in place and unmapped
+     * byte reads returned 0xFF, so the pool field read 0xFF and
+     * dx_free took its RefBlock recursion on interior pointers --
+     * a string pointer as child count, ~19k frames deep, over the
+     * malloc spinlock ticket. Subword accesses must land (gate
+     * open) and read back, like the 32-bit path. */
+    extern int membus_rp2350_mode;
+    const uint32_t TSZ = 128u * 1024u;
+    reset_cpu();
+    num_active_cores = 1;
+    int orig_mode = membus_rp2350_mode;
+    uint32_t orig_flash = qdev_flash_size();
+    membus_rp2350_mode = 1;
+    ASSERT_EQ(1, qdev_psram_configure(TSZ), "psram configure ok");
+    mem_write32(0x400C8000u, (1u << 11) | 3u); /* XIP_CTRL WRITABLE_M1 */
+    ASSERT_EQ(1, qdev_writable_m1(), "writable_m1 open");
+    memset(qdev_psram_data(), 0xFF, TSZ);
+
+    mem_write8(QDEV_PSRAM_XIP_BASE + 0x10, 0x80u);
+    ASSERT_EQ(0x80, qdev_psram_data()[0x10], "STRB reached PSRAM backing");
+    ASSERT_EQ(0x80, mem_read8(QDEV_PSRAM_XIP_BASE + 0x10),
+              "LDRB reads PSRAM byte, not unmapped 0xFF");
+    mem_write8(QDEV_PSRAM_XIP_BASE + 0x11, 0x00u);
+    ASSERT_EQ(0, mem_read8(QDEV_PSRAM_XIP_BASE + 0x11), "STRB zero byte lands");
+
+    mem_write16(QDEV_PSRAM_XIP_BASE + 0x12, 0xABCDu);
+    ASSERT_EQ(0xCD, qdev_psram_data()[0x12], "STRH low byte lands");
+    ASSERT_EQ(0xAB, qdev_psram_data()[0x13], "STRH high byte lands");
+    ASSERT_EQ(0xABCD, mem_read16(QDEV_PSRAM_XIP_BASE + 0x12),
+              "LDRH reads PSRAM halfword, not unmapped 0");
+
+    mem_write8(QDEV_PSRAM_XIP_BASE + 0x13, 0x5Au);
+    ASSERT_EQ(0x5ACD0080u, mem_read32(QDEV_PSRAM_XIP_BASE + 0x10),
+              "subword stores compose into the backed word");
+
+    mem_write32(0x400C8000u, 3u); /* close WRITABLE_M1 gate */
+    mem_write8(QDEV_PSRAM_XIP_BASE + 0x10, 0x11u);
+    ASSERT_EQ(0x80, mem_read8(QDEV_PSRAM_XIP_BASE + 0x10),
+              "gate-closed STRB dropped, reads still served");
+    ASSERT_EQ(0, mem_read8(QDEV_PSRAM_XIP_BASE + TSZ),
+              "byte read beyond configured PSRAM is zero");
+    ASSERT_EQ(0, mem_read16(QDEV_PSRAM_XIP_BASE + TSZ),
+              "halfword read beyond configured PSRAM is zero");
+
+    qdev_psram_configure(0);
+    qdev_xip_ctrl_write32(0, 0);
+    qdev_set_writable_m1(0);
+    qdev_set_flash_size(orig_flash);
+    membus_rp2350_mode = orig_mode;
+    PASS();
+}
+
+TEST(test_psram_xip_writable_alias_subword) {
+    extern int membus_rp2350_mode;
+    int orig_mode = membus_rp2350_mode;
+    const uint32_t TSZ = 256 * 1024;
+    const uint32_t WIN = 0x11000000u;
+    membus_rp2350_mode = 1;
+    ASSERT_EQ(1, qdev_psram_configure(TSZ), "psram configure");
+    memset(qdev_psram_data(), 0, TSZ);
+    qdev_xip_ctrl_write32(0, 0);
+    /* Gate closed: word write dropped */
+    mem_write32(WIN + 0x100, 0xDEADBEEFu);
+    ASSERT_EQ(0, mem_read32(WIN + 0x100), "psram write gated off");
+    /* SET-alias store latches WRITABLE_M1 (bit 11), like hw_set_bits */
+    mem_write32(0x400CA000u, 1u << 11);
+    ASSERT_EQ(1, qdev_writable_m1(), "SET alias latches WRITABLE_M1");
+    ASSERT_TRUE(mem_read32(0x400C8000u) & (1u << 11), "plain read sees WRITABLE_M1");
+    mem_write32(WIN + 0x100, 0xDEADBEEFu);
+    ASSERT_EQ(0xDEADBEEFu, mem_read32(WIN + 0x100), "psram word rw");
+    /* Subword paths */
+    mem_write16(WIN + 0x104, 0x1234u);
+    ASSERT_EQ(0x1234, mem_read16(WIN + 0x104), "psram half rw");
+    mem_write8(WIN + 0x107, 0xABu);
+    ASSERT_EQ(0xAB, mem_read8(WIN + 0x107), "psram byte rw");
+    ASSERT_EQ(0xAB001234u, mem_read32(WIN + 0x104), "subword compose");
+    /* CLR alias clears the gate */
+    mem_write32(0x400CB000u, 1u << 11);
+    ASSERT_EQ(0, qdev_writable_m1(), "CLR alias clears WRITABLE_M1");
+    mem_write32(WIN + 0x100, 0);
+    ASSERT_EQ(0xDEADBEEFu, mem_read32(WIN + 0x100), "gated write dropped again");
+    /* BASE2 window subword */
+    mem_write32(0x400CA000u, 1u << 11);
+    mem_write8(0x15000000u + 0x40, 0x5Au);
+    ASSERT_EQ(0x5A, mem_read8(0x15000000u + 0x40), "psram base2 byte rw");
+    /* Restore globals for subsequent tests. */
+    qdev_xip_ctrl_write32(0, 0);
+    qdev_psram_configure(0);
+    membus_rp2350_mode = orig_mode;
+    PASS();
+}
+
+TEST(test_uf2_truncated_image_erased_flash) {
+    /* pico-galagino Campaign C root cause: the campaign UF2 was a
+     * truncated 1 MiB prefix of the official image; its crt0
+     * RAM-copy source (flash 0x10140028..0x10165374) lay past the
+     * loaded blocks, so RAM-resident code copied as erased flash.
+     * Faithful loader behaviour: present blocks land, absent
+     * regions stay erased (here 0xFF backing). The loader now also
+     * warns when fewer blocks arrived than the header total. */
+    reset_cpu();
+    memset(cpu.flash, 0xFF, 0x400);
+    uint8_t payload[256];
+    memset(payload, 0x5A, sizeof(payload));
+    uint8_t uf2[512];
+    ramuf2_write_block(uf2, FLASH_BASE, UF2_FAMILY_RP2350_ARM, payload, 0, 3);
+    FILE *f = fopen("/tmp/test_truncated.uf2", "wb");
+    ASSERT_TRUE(f != NULL, "create truncated UF2 file");
+    fwrite(uf2, 1, sizeof(uf2), f);
+    fclose(f);
+    ASSERT_EQ(1, load_uf2("/tmp/test_truncated.uf2"), "present block loads");
+    ASSERT_EQ(0x5A, cpu.flash[0], "block 0 landed in flash");
+    ASSERT_EQ(0xFF, cpu.flash[0x100], "missing block 1 region stays erased");
+    ASSERT_EQ(0xFF, cpu.flash[0x200], "missing block 2 region stays erased");
+    unlink("/tmp/test_truncated.uf2");
+    PASS();
+}
+
+TEST(test_undefined_ffff_faults_to_hardfault) {
+    /* pico-galagino Campaign C faulting sequence: fetch of
+     * 0xFFFFFFFF (0xFF-filled RAM copied from the truncated UF2's
+     * erased flash) at the RAM spinlock veneer target. The
+     * undefined encoding must escalate UNDEFINSTR -> HardFault
+     * entry (PC = handler), never execute as a NOP slide. */
+    reset_cpu();
+    uint32_t handler_addr = FLASH_BASE + 0x2A0;
+    install_vector_handler(EXC_HARDFAULT, handler_addr);
+    mem_write32(RAM_BASE + 0x1000, 0xFFFFFFFFu);
+    cpu.r[15] = RAM_BASE + 0x1000;
+    cpu_step();
+    ASSERT_EQ(EXC_HARDFAULT, cpu.current_irq, "0xFFFFFFFF fetch escalates to HardFault");
+    ASSERT_EQ(handler_addr, cpu.r[15], "PC lands in the HardFault handler");
+    ASSERT_EQ(0, cores[0].is_halted, "single HardFault does not lock up");
     PASS();
 }
 
@@ -21551,6 +22828,275 @@ TEST(test_picobin_partitions) {
     ASSERT_TRUE(info.has_partition_table, "fallback still reports the table");
     PASS();
 }
+
+/* Synthetic flash chain for the GP tests, mirroring the pico-examples
+ * partition_info UF2 layout: IMAGE_DEF block (link -> end-of-image
+ * empty block -> PARTITION_TABLE block at 0x5014, past the 4 KiB
+ * loader window). Two partitions: [0] sectors 0-127, id 1, one extra
+ * family 0x12345678, name "Firmware", accepts ARM_S|ARM_NS|RISCV;
+ * [1] sectors 128-255, id 0x1122334455667788, name "Data", accepts data,
+ * read-only permissions. Unpartitioned word 0xFC008000 (all-rw |
+ * absolute-family bit), as picotool writes it. */
+static void pb_pt_chain(uint8_t *f, uint16_t cpu_flag) {
+    const uint32_t perm = 0xFC000000u;
+    const uint32_t perm_ro = 0x54000000u;
+    pb_image_block(f, 0x100, PICOBIN_IMAGE_TYPE_EXE | cpu_flag |
+                   PICOBIN_EXE_CHIP_RP2350, 0x10000100, 0x20082000,
+                   0x5000 - 0x100);
+    pbw32(f, 0x5000, PICOBIN_BLOCK_START);
+    pbw32(f, 0x5004, (uint32_t)PICOBIN_ITEM_IGNORED | (1u << 8));
+    pbw32(f, 0x5008, (uint32_t)PICOBIN_ITEM_LAST);
+    pbw32(f, 0x500C, 0x14);
+    pbw32(f, 0x5010, PICOBIN_BLOCK_END);
+    pbw32(f, 0x5014, PICOBIN_BLOCK_START);
+    /* PT item: header + unpart + part0(2+2+1+3) + part1(2+2+0+2) = 16 words */
+    pbw32(f, 0x5018, (uint32_t)PICOBIN_ITEM_PARTITION_TABLE | (16u << 8) | (2u << 24));
+    pbw32(f, 0x501C, 0xFC008000u);
+    uint32_t cur = 0x5020;
+    pbw32(f, cur, perm | (127u << 13) | 0u);
+    pbw32(f, cur + 4, perm | PICOBIN_PARTITION_FLAGS_HAS_ID |
+          PICOBIN_PARTITION_FLAGS_HAS_NAME | (1u << 7) |
+          PICOBIN_PARTITION_ACCEPTS_RP2350_ARM_S |
+          PICOBIN_PARTITION_ACCEPTS_RP2350_ARM_NS |
+          PICOBIN_PARTITION_ACCEPTS_RP2350_RISCV);
+    cur += 8;
+    pbw32(f, cur, 1u); pbw32(f, cur + 4, 0u); cur += 8;
+    pbw32(f, cur, 0x12345678u); cur += 4;
+    {
+        uint8_t nb[12] = {8, 'F', 'i', 'r', 'm', 'w', 'a', 'r', 'e', 0, 0, 0};
+        for (int i = 0; i < 3; i++) {
+            uint32_t w; memcpy(&w, nb + i * 4, 4); pbw32(f, cur + i * 4, w);
+        }
+        cur += 12;
+    }
+    pbw32(f, cur, perm_ro | (255u << 13) | 128u);
+    pbw32(f, cur + 4, perm_ro | PICOBIN_PARTITION_FLAGS_HAS_ID |
+          PICOBIN_PARTITION_FLAGS_HAS_NAME | PICOBIN_PARTITION_ACCEPTS_DATA);
+    cur += 8;
+    pbw32(f, cur, 0x55667788u); pbw32(f, cur + 4, 0x11223344u); cur += 8;
+    {
+        uint8_t nb[8] = {4, 'D', 'a', 't', 'a', 0, 0, 0};
+        for (int i = 0; i < 2; i++) {
+            uint32_t w; memcpy(&w, nb + i * 4, 4); pbw32(f, cur + i * 4, w);
+        }
+        cur += 8;
+    }
+    pbw32(f, cur + 0, (uint32_t)PICOBIN_ITEM_LAST);
+    pbw32(f, cur + 4, 0);
+    pbw32(f, cur + 8, PICOBIN_BLOCK_END);
+}
+
+static void pt_rom_call(uint32_t stub) {
+    cpu.r[14] = FLASH_BASE + 0x100;
+    cpu.r[15] = stub;
+    for (int i = 0; i < 200 && !cpu_is_halted(); i++) {
+        cpu_step();
+        if (cpu.r[15] >= FLASH_BASE) break;
+    }
+}
+
+TEST(test_rom_rp2350_get_partition_table_info) {
+    /* 'GP'/'LP' were missing from the RP2350 ROM table: the SDK's
+     * rom_get_partition_table_info() called through NULL (ROM zero
+     * slide) and partition_info printed an empty table with garbage
+     * flags. GP now follows the block chain (PT block at 0x5014,
+     * past the 4 KiB loader window) like the bootrom resident load. */
+    reset_cpu();
+    int saved_mode = membus_rp2350_mode;
+    membus_rp2350_mode = 1;
+    pb_pt_chain(cpu.flash, PICOBIN_EXE_CPU_ARM);
+    rom_patch_rp2350_arm();
+
+    /* GP resolves through the patched 32-bit lookup stub */
+    cpu.r[0] = ROM_FUNC_GET_PARTITION_TABLE_INFO; /* 'GP' */
+    cpu.r[1] = 4; /* RT_FLAG_FUNC_ARM_SEC (lookup ignores the mask) */
+    pt_rom_call(0x0700);
+    ASSERT_EQ(0x07EF, cpu.r[0], "GP lookup returns get_partition_table_info stub");
+    cpu.r[0] = ROM_FUNC_LOAD_PARTITION_TABLE; /* 'LP' */
+    pt_rom_call(0x0700);
+    ASSERT_EQ(0x07F1, cpu.r[0], "LP lookup returns load_partition_table stub");
+
+    /* First guest call: PT_INFO | LOCATION_AND_FLAGS | ID (0x31) */
+    const uint32_t out = RAM_BASE + 0x1000;
+    cpu.r[0] = out; cpu.r[1] = 64; cpu.r[2] = 0x31;
+    pt_rom_call(0x07EE);
+    ASSERT_EQ(12, cpu.r[0], "GP returns echo+PT_INFO+2x(LOC+ID words)");
+    ASSERT_EQ(0x31u, mem_read32(out + 0), "echo word = requested flags");
+    ASSERT_EQ(0x102u, mem_read32(out + 4), "count=2 | has_pt<<8");
+    ASSERT_EQ(0xFC008000u, mem_read32(out + 8), "unpartitioned location word");
+    ASSERT_EQ(0xFC008000u, mem_read32(out + 12), "unpartitioned flags word");
+    ASSERT_EQ(0xFC0FE000u, mem_read32(out + 16), "part0 w0 sectors 0-127 all-rw");
+    ASSERT_EQ(0xFC0E1081u, mem_read32(out + 20), "part0 w1 perms|flags (id|name|1extra|families)");
+    ASSERT_EQ(1u, mem_read32(out + 24), "part0 id lo");
+    ASSERT_EQ(0u, mem_read32(out + 28), "part0 id hi");
+    ASSERT_EQ(0x541FE080u, mem_read32(out + 32), "part1 w0 sectors 128-255 read-only");
+    ASSERT_EQ(0x55667788u, mem_read32(out + 40), "part1 id lo");
+    ASSERT_EQ(0x11223344u, mem_read32(out + 44), "part1 id hi");
+
+    /* Second guest call: SINGLE(0) | FAMILY_IDS | NAME (0x80C0) */
+    cpu.r[0] = out; cpu.r[1] = 64; cpu.r[2] = 0x8000u | 0x40u | 0x80u;
+    pt_rom_call(0x07EE);
+    ASSERT_EQ(5, cpu.r[0], "GP single: echo + extra id (no count word) + 3 name words");
+    ASSERT_EQ(0x80C0u, mem_read32(out + 0), "echo word = requested flags");
+    ASSERT_EQ(0x12345678u, mem_read32(out + 4), "extra family id");
+    ASSERT_EQ(8u, mem_read32(out + 8) & 0xFFu, "name length byte");
+    ASSERT_EQ('F', mem_read8(out + 9), "name starts Firmware");
+    ASSERT_EQ('e', mem_read8(out + 16), "name ends Firmware");
+
+    /* Single partition out of range */
+    cpu.r[0] = out; cpu.r[1] = 64; cpu.r[2] = (5u << 24) | 0x8000u | 0x40u;
+    pt_rom_call(0x07EE);
+    ASSERT_EQ(0xFFFFFFEFu, cpu.r[0], "GP single OOR = BOOTROM_ERROR_NOT_FOUND (-17)");
+
+    /* LP: undersized workarea rejected, sufficient accepted */
+    cpu.r[0] = RAM_BASE; cpu.r[1] = 100; cpu.r[2] = 0;
+    pt_rom_call(0x07F0);
+    ASSERT_EQ(0xFFFFFFF7u, cpu.r[0], "LP small workarea = INSUFFICIENT_RESOURCES (-9)");
+    cpu.r[0] = RAM_BASE; cpu.r[1] = 3264; cpu.r[2] = 0;
+    pt_rom_call(0x07F0);
+    ASSERT_EQ(0, cpu.r[0], "LP sufficient workarea = BOOTROM_OK");
+
+    /* Erased flash (RAM boot): GP = NO_DATA until LP loads a table */
+    memset(cpu.flash, 0xFF, FLASH_SIZE_MAX);
+    rom_patch_rp2350_arm(); /* fresh bootrom resident state */
+    cpu.r[0] = out; cpu.r[1] = 64; cpu.r[2] = 0x31;
+    pt_rom_call(0x07EE);
+    ASSERT_EQ(0xFFFFFFFDu, cpu.r[0], "GP no-block flash = BOOTROM_ERROR_NO_DATA (-3)");
+    cpu.r[0] = RAM_BASE; cpu.r[1] = 4096; cpu.r[2] = 1;
+    pt_rom_call(0x07F0);
+    ASSERT_EQ(0, cpu.r[0], "LP on erased flash = BOOTROM_OK");
+    cpu.r[0] = out; cpu.r[1] = 64; cpu.r[2] = 0x31;
+    pt_rom_call(0x07EE);
+    ASSERT_EQ(4, cpu.r[0], "GP after LP: echo + empty PT_INFO group");
+    ASSERT_EQ(0u, mem_read32(out + 4), "empty table: count 0, has_pt 0");
+
+    membus_rp2350_mode = saved_mode;
+    PASS();
+}
+
+TEST(test_rv_rom_get_partition_table_info) {
+    /* Same GP protocol through the RISC-V ROM intercept. */
+    reset_cpu();
+    static uint8_t flash[0x6000];
+    memset(flash, 0, sizeof(flash));
+    pb_pt_chain(flash, PICOBIN_EXE_CPU_RISCV);
+    rv_membus_state_t bus;
+    rv_membus_init(&bus, flash, sizeof(flash), 1);
+    rv_cpu_state_t rv;
+    memset(&rv, 0, sizeof(rv));
+    rv.bus = &bus;
+    rv.x[1] = 0x20002000;
+
+    rv.pc = RV_ROM_FN_TABLE_LOOKUP;
+    rv.x[10] = RV_ROM_CODE_GET_PARTITION_TABLE_INFO;
+    rv.x[11] = RV_ROM_RT_FLAG_FUNC_RISCV;
+    ASSERT_EQ(1, rv_rom_intercept(&rv), "RV lookup intercepted");
+    ASSERT_EQ(RV_ROM_FN_GET_PARTITION_TABLE_INFO, rv.x[10], "RV GP lookup resolves");
+
+    const uint32_t out = 0x20000000u + 0x1000;
+    rv.pc = RV_ROM_FN_GET_PARTITION_TABLE_INFO;
+    rv.x[10] = out; rv.x[11] = 64; rv.x[12] = 0x31;
+    ASSERT_EQ(1, rv_rom_intercept(&rv), "RV GP intercepted");
+    ASSERT_EQ(12u, rv.x[10], "RV GP returns same word count as ARM");
+    ASSERT_EQ(0x31u, rv_mem_read32(&bus, out + 0), "RV GP echo word");
+    ASSERT_EQ(0x102u, rv_mem_read32(&bus, out + 4), "RV GP count/has_pt word");
+    ASSERT_EQ(0xFC0FE000u, rv_mem_read32(&bus, out + 16), "RV GP part0 w0");
+
+    rv.pc = RV_ROM_FN_LOAD_PARTITION_TABLE;
+    rv.x[10] = 0x20000000u; rv.x[11] = 100; rv.x[12] = 0;
+    ASSERT_EQ(1, rv_rom_intercept(&rv), "RV LP intercepted");
+    ASSERT_EQ(0xFFFFFFF7u, rv.x[10], "RV LP small workarea = -9");
+    PASS();
+}
+
+TEST(test_rv_zcb_byte_offsets) {
+    rv_cpu_state_t rv;
+    rv_membus_state_t bus;
+    rv_cpu_init(&rv, 0);
+    rv_membus_init(&bus, cpu.flash, FLASH_SIZE, 1);
+    rv.bus = &bus;
+    const uint32_t base = 0x20000200;
+    /* one insn per slot at SRAM 0x20000000: sb_a2, lbu_a3 (offsets 0..3),
+     * lhu_a3/lh_a3/sh_a2 (offsets 0,2) */
+    static const uint16_t sb_insn[4]  = { 0x8910, 0x8950, 0x8930, 0x8970 };
+    static const uint16_t lbu_insn[4] = { 0x8114, 0x8154, 0x8134, 0x8174 };
+    memcpy(bus.sram + 0x00, sb_insn, sizeof(sb_insn));
+    memcpy(bus.sram + 0x10, lbu_insn, sizeof(lbu_insn));
+    static const uint16_t lhu_insn[2] = { 0x8514, 0x8534 };
+    static const uint16_t lh_insn[2]  = { 0x8554, 0x8574 };
+    static const uint16_t sh_insn[2]  = { 0x8d10, 0x8d30 };
+    memcpy(bus.sram + 0x20, lhu_insn, sizeof(lhu_insn));
+    memcpy(bus.sram + 0x24, lh_insn, sizeof(lh_insn));
+    memcpy(bus.sram + 0x28, sh_insn, sizeof(sh_insn));
+    rv_cpu_reset(&rv, 0x20000000);
+    /* C.SB offsets 0..3 (slow path, then icache-class path on re-run) */
+    for (int rep = 0; rep < 2; rep++) {
+        for (int off = 0; off < 4; off++) {
+            uint8_t vals[4] = { 0x11, 0x22, 0x33, 0x44 };
+            rv_mem_write32(&bus, base, 0);
+            rv.pc = 0x20000000 + off * 2;
+            rv.x[10] = base; rv.x[12] = vals[off];
+            ASSERT_EQ(0, rv_cpu_step(&rv), "c.sb executes");
+            ASSERT_EQ((uint32_t)vals[off] << (off * 8),
+                      rv_mem_read32(&bus, base),
+                      "c.sb byte lands at ratified offset");
+        }
+    }
+    /* C.LBU offsets 0..3 */
+    rv_mem_write32(&bus, base, 0xA1B2C3D4u);
+    for (int off = 0; off < 4; off++) {
+        rv.pc = 0x20000010 + off * 2;
+        rv.x[10] = base; rv.x[13] = 0xFFFF0000u;
+        ASSERT_EQ(0, rv_cpu_step(&rv), "c.lbu executes");
+        ASSERT_EQ((0xA1B2C3D4u >> (off * 8)) & 0xFFu, rv.x[13],
+                  "c.lbu reads ratified offset");
+    }
+    /* C.LHU/C.LH offsets 0,2 and C.SH offsets 0,2 (sanity: halfword path) */
+    rv_mem_write32(&bus, base, 0x8001C3D4u);
+    rv.pc = 0x20000020; rv.x[10] = base; rv.x[13] = 0;
+    ASSERT_EQ(0, rv_cpu_step(&rv), "c.lhu executes");
+    ASSERT_EQ(0xC3D4u, rv.x[13], "c.lhu offset 0");
+    rv.pc = 0x20000022; rv.x[10] = base; rv.x[13] = 0;
+    ASSERT_EQ(0, rv_cpu_step(&rv), "c.lhu executes");
+    ASSERT_EQ(0x8001u, rv.x[13], "c.lhu offset 2");
+    rv.pc = 0x20000024; rv.x[10] = base; rv.x[13] = 0;
+    ASSERT_EQ(0, rv_cpu_step(&rv), "c.lh executes");
+    ASSERT_EQ(0xFFFFC3D4u, rv.x[13], "c.lh offset 0 sign-extends");
+    rv.pc = 0x20000026; rv.x[10] = base; rv.x[13] = 0;
+    ASSERT_EQ(0, rv_cpu_step(&rv), "c.lh executes");
+    ASSERT_EQ(0xFFFF8001u, rv.x[13], "c.lh offset 2 sign-extends");
+    rv_mem_write32(&bus, base, 0);
+    rv.pc = 0x20000028; rv.x[10] = base; rv.x[12] = 0xBEE5;
+    ASSERT_EQ(0, rv_cpu_step(&rv), "c.sh executes");
+    ASSERT_EQ(0xBEE5u, rv_mem_read32(&bus, base), "c.sh offset 0");
+    rv.pc = 0x2000002A; rv.x[10] = base; rv.x[12] = 0xCAFE;
+    ASSERT_EQ(0, rv_cpu_step(&rv), "c.sh executes");
+    ASSERT_EQ(0xCAFEBEE5u, rv_mem_read32(&bus, base), "c.sh offset 2");
+    /* rv_run_block fast path: lui/addi a0,base; c.li/c.sb x4; c.lbu a3,3(a0) */
+    static const uint16_t prog[] = {
+        0x0537, 0x2000, 0x0513, 0x2005,
+        0x4645, 0x8910, 0x4649, 0x8950, 0x464D, 0x8930, 0x4651, 0x8970,
+        0x8174,
+    };
+    /* fresh PCs: the slow part populated icache at 0x20000000+ and
+     * rv_cpu_reset does not invalidate it (direct sram memcpy bypasses
+     * the fence.i invalidation path) */
+    memcpy(bus.sram + 0x100, prog, sizeof(prog));
+    rv_mem_write32(&bus, base, 0);
+    rv_cpu_reset(&rv, 0x20000100);
+    rv.pc = 0x20000100; rv.x[2] = 0x20001000;
+    rv_run_block(&rv, 32);
+    ASSERT_EQ(0x14131211u, rv_mem_read32(&bus, base),
+              "fast path c.sb offsets 0..3");
+    ASSERT_EQ(0x14u, rv.x[13], "fast path c.lbu offset 3");
+    PASS();
+}
+
+/* TinyOS v0.8.1 boot: its RAM watchdog_enable sets CTRL.ENABLE while
+ * TIME is still the reset value 0, then writes TIMELOAD next. The
+ * emulator fired on the first 1us tick at TIME=0 and reboot-looped
+ * before the load ever executed (no UART). Silicon's down-counter
+ * fires on decrement *to* zero and wraps through zero. */
 
 TEST(test_dcp_cp5_separate_state) {
     /* CP5 (Non-secure DCP instance) must not clobber CP4 (Secure)
@@ -26878,7 +28424,11 @@ TEST(test_etm2_rom_intercept_and_wfi) {
  * intact (mtimecmp programmed ~10ms ahead, handler reprogramming).
  * dual_core_step_q() runs a quantum under one bind; it must execute
  * exactly `quantum` instructions, break the quantum on WFI entry,
- * and the quantum=1 wrapper must remain one instruction. */
+ * and the quantum=1 wrapper must remain one instruction. WFE breaks
+ * the same way, and a WFE-parked core's SysTick must free-run by the
+ * peer-executed cycle delta under quantum>1 (the cooperative half of
+ * the threaded WFE fix; a flat 1-cycle-per-call tick dilated the
+ * parked core's tick by the quantum and stalled SliderMC pre-banner). */
 TEST(test_dual_core_step_quantum) {
     const uint32_t CB = RAM_BASE + 0x700;
     int saved_cores = num_active_cores;
@@ -26933,6 +28483,153 @@ TEST(test_dual_core_step_quantum) {
         dual_core_step();
     ASSERT_TRUE(!cores[CORE0].is_wfi, "quantum: WFI core woke");
     ASSERT_EQ(0x42, cores[CORE0].r[0], "quantum: MOVS executed after wake");
+
+    /* WFE must break the quantum exactly like WFI (FreeRTOS idle parks
+     * in __wfe; the 16-bit hint goes through instr_wfe -> is_wfi). */
+    mem_write16(CB + 0x00, 0xBF20); /* WFE */
+    mem_write16(CB + 0x02, 0x2042); /* MOVS r0,#0x42 */
+    memset(&cores[CORE0], 0, sizeof(cores[CORE0]));
+    cores[CORE0].r[13] = RAM_BASE + RAM_SIZE - 0x100;
+    cores[CORE0].r[15] = CB;
+    cores[CORE0].xpsr = 0x01000000;
+    cores[CORE0].vtor = RAM_BASE;
+    cores[CORE0].current_irq = 0xFFFFFFFF;
+    cores[CORE0].is_halted = 0;
+    cores[CORE0].is_wfi = 0;
+    cores[CORE0].r[0] = 0;
+    dual_core_step_q(16);
+    ASSERT_TRUE(cores[CORE0].is_wfi, "quantum: WFE parks the core");
+    ASSERT_EQ(1, cores[CORE0].step_count, "quantum: WFE breaks quantum");
+    ASSERT_EQ(0, cores[CORE0].r[0], "quantum: MOVS after WFE not executed");
+
+    /* Peer SysTick advancement under quantum>1 (SliderMC cooperative
+     * pre-banner stall): core0 parked in WFE while core1 busy-spins
+     * 256-instruction quanta. The parked core's SysTick must free-run
+     * by the peer-executed cycles per call, not the old flat 1 cycle
+     * per dual_core_step_q call (which dilated its tick 256x and
+     * starved scheduler delays). */
+    reset_cpu();
+    membus_rp2350_mode = 0;
+    num_active_cores = 2;
+    const uint32_t CB1 = RAM_BASE + 0x900;
+    for (int i = 0; i < 32; i++)
+        mem_write16(CB1 + i * 2, 0x3001); /* ADDS r0,#1 */
+    mem_write16(CB1 + 0x40, 0xE7FE);      /* B . */
+    memset(&cores[CORE1], 0, sizeof(cores[CORE1]));
+    cores[CORE1].r[13] = RAM_BASE + RAM_SIZE - 0x100;
+    cores[CORE1].r[15] = CB1;
+    cores[CORE1].xpsr = 0x01000000;
+    cores[CORE1].vtor = RAM_BASE;
+    cores[CORE1].current_irq = 0xFFFFFFFF;
+    cores[CORE1].is_halted = 0;
+    cores[CORE1].is_wfi = 0;
+    memset(&cores[CORE0], 0, sizeof(cores[CORE0]));
+    cores[CORE0].r[13] = RAM_BASE + RAM_SIZE - 0x100;
+    cores[CORE0].r[15] = CB;
+    cores[CORE0].xpsr = 0x01000000;
+    cores[CORE0].vtor = RAM_BASE;
+    cores[CORE0].current_irq = 0xFFFFFFFF;
+    cores[CORE0].is_halted = 0;
+    cores[CORE0].is_wfi = 1; /* parked in WFE at CB */
+    systick_states[CORE0].csr = 0x07;
+    systick_states[CORE0].rvr = 100000;
+    systick_states[CORE0].cvr = 100000;
+    systick_states[CORE0].pending = 0;
+    systick_states[CORE0].zero_fired = 0;
+    systick_states[CORE1].csr = 0;
+    systick_states[CORE1].pending = 0;
+    for (int s = 0; s < 20; s++)
+        dual_core_step_q(256);
+    ASSERT_TRUE(cores[CORE0].is_wfi, "quantum: peer busy-spin keeps WFE core parked");
+    uint32_t tick_adv = 100000u - systick_states[CORE0].cvr;
+    ASSERT_TRUE(tick_adv >= 2000,
+                "quantum: parked SysTick free-runs by peer cycles (>=2000 in 20x256, was 20)");
+    /* And it must actually wake the parked core promptly once its
+     * (short) period elapses under the peer delta. */
+    systick_states[CORE0].cvr = 50;
+    systick_states[CORE0].rvr = 50;
+    systick_states[CORE0].pending = 0;
+    for (int s = 0; s < 20 && cores[CORE0].step_count == 0; s++)
+        dual_core_step_q(256);
+    ASSERT_TRUE(cores[CORE0].step_count > 0,
+                "quantum: parked core woke on SysTick under quantum>1");
+    num_active_cores = saved_cores;
+    PASS();
+}
+
+/* Cooperative PIO dilation regression (SliderMC STEP PIO): the coop
+ * main loop used to call pio_step()/usb_step()/uart_tick() ONCE per
+ * dual_core_step_q(256) iteration, so the PIO system clock accrued
+ * ~1 cycle per call while up to 512 guest cycles executed — the STEP
+ * PIO ran ~512x slow in guest time (seek crawls). The loop now
+ * services PIO/UART/USB by the executed-cycle count dual_core_step_q
+ * returns (mirroring the RV32 batched loop). This test replicates
+ * that servicing pattern: over >=1M executed guest cycles at quantum
+ * 256, a self-looping PIO SM (JMP X--,0 at CLKDIV=1, one execution
+ * per system cycle) must execute exactly as many times as the guest
+ * cycles executed, identical to a direct pio_step_cycles(total)
+ * reference (the threaded/interpreter expectation); the old
+ * once-per-call servicing would execute ~total/256 times. */
+TEST(test_coop_pio_step_timing_quantum) {
+    const uint32_t CB = RAM_BASE + 0x700;
+    int saved_cores = num_active_cores;
+    reset_cpu();
+    membus_rp2350_mode = 0;
+    num_active_cores = 1;
+    /* CPU: ADDS r0,#1; B . (never sleeps: no WFI fast-forward span) */
+    mem_write16(CB + 0x00, 0x3001);
+    mem_write16(CB + 0x02, 0xE7FE);
+    memset(&cores[CORE0], 0, sizeof(cores[CORE0]));
+    cores[CORE0].r[13] = RAM_BASE + RAM_SIZE - 0x100;
+    cores[CORE0].r[15] = CB;
+    cores[CORE0].xpsr = 0x01000000;
+    cores[CORE0].vtor = RAM_BASE;
+    cores[CORE0].current_irq = 0xFFFFFFFF;
+    cores[CORE0].is_halted = 0;
+    cores[CORE0].is_wfi = 0;
+
+    /* PIO SM0: [0] JMP X--, 0, wrap 0..0, CLKDIV=1 (pio_init default). */
+    pio_block_t *p = &pio_state[0];
+    pio_sm_t *s = &p->sm[0];
+    p->instr_mem[0] = pio_enc(PIO_OP_JMP, 0, (2 << 5) | 0);
+    s->execctrl = 0; /* WRAP_TOP=0, WRAP_BOTTOM=0 */
+    s->pc = 0;
+    s->stalled = 0;
+    s->delay_count = 0;
+    p->ctrl = 1u << 0; /* SM0 enabled, others off */
+
+    const uint32_t x_start = 3000000;
+    s->x = x_start;
+    uart_state[0].rx_rt_ctr = 2000000;
+
+    uint64_t total_cycles = 0;
+    while (total_cycles < 1000000) {
+        uint64_t cyc = dual_core_step_q(256);
+        uint32_t svc = cyc ? (uint32_t)cyc : 1;
+        /* main.c cooperative-loop servicing, verbatim pattern */
+        pio_step_cycles(svc);
+        uart_tick_cycles(svc);
+        total_cycles += cyc;
+    }
+    uint32_t coop_execs = x_start - s->x;
+    ASSERT_TRUE(total_cycles >= 1000000 && total_cycles < 1004096,
+                "quantum loop: ~1M executed guest cycles");
+    ASSERT_EQ((uint32_t)total_cycles, coop_execs,
+              "PIO executions == executed guest cycles at quantum 256 (no dilation)");
+    ASSERT_TRUE(coop_execs > (uint32_t)total_cycles / 2,
+                "PIO not dilated by the quantum factor");
+    ASSERT_EQ(2000000u - (uint32_t)total_cycles, uart_state[0].rx_rt_ctr,
+              "UART RX-timeout countdown == executed guest cycles");
+
+    /* Threaded/interpreter reference: same total cycles in one batch. */
+    s->x = x_start;
+    s->pc = 0;
+    s->stalled = 0;
+    s->delay_count = 0;
+    pio_step_cycles((uint32_t)total_cycles);
+    ASSERT_EQ(x_start - (uint32_t)total_cycles, s->x,
+              "direct pio_step_cycles(total) reference matches coop servicing");
+
     num_active_cores = saved_cores;
     PASS();
 }
@@ -33839,6 +35536,20 @@ TEST(test_usb2_hid_intx_tx_pickup) {
     mem_write32(USBCTRL_DPRAM_BASE + USB_DPRAM_BUF_CTRL + 8,
                 USB_BUF_CTRL_AVAILABLE | 8);
     usb_step();
+    /* Key is held for 10 polls total (see test_usbhost_registry_and_hid);
+     * the step above delivered poll 2, polls 3..10 still deliver the
+     * press, poll 11 (the step after this loop) delivers release. */
+    for (int i = 0; i < 8; i++) {
+        mem_write32(USBCTRL_REGS_BASE + USB_BUFF_STATUS, 1u << 2);
+        mem_write32(USBCTRL_DPRAM_BASE + USB_DPRAM_BUF_CTRL + 8,
+                    USB_BUF_CTRL_AVAILABLE | 8);
+        usb_step();
+        ASSERT_EQ(4, mem_read8(USBCTRL_DPRAM_BASE + 0x200 + 2), "held press report delivered");
+    }
+    mem_write32(USBCTRL_REGS_BASE + USB_BUFF_STATUS, 1u << 2);
+    mem_write32(USBCTRL_DPRAM_BASE + USB_DPRAM_BUF_CTRL + 8,
+                USB_BUF_CTRL_AVAILABLE | 8);
+    usb_step();
     ASSERT_EQ(0, mem_read8(USBCTRL_DPRAM_BASE + 0x200 + 2), "release report delivered");
     usbhost_set_keys("");
     PASS();
@@ -33909,11 +35620,15 @@ TEST(test_usb2_rv_zcmp_push_pop) {
     PASS();
 }
 
-/* TinyOS v0.8.1 boot: its RAM watchdog_enable sets CTRL.ENABLE while
- * TIME is still the reset value 0, then writes TIMELOAD next. The
- * emulator fired on the first 1us tick at TIME=0 and reboot-looped
- * before the load ever executed (no UART). Silicon's down-counter
- * fires on decrement *to* zero and wraps through zero. */
+/* Ratified Zcb byte load/store offset is bits[6:5] (uimm[1:0]=bit6+2*bit5,
+ * range 0..3), NOT bit6 alone. Decoding bit6 only sent C.SB/C.LBU offsets
+ * 2->0 and 3->1: CoreMark-RP2350-RISCV's TinyUSB EP0 prep store
+ * (sb a2,3(a0) toggling the DATA_PID byte3) landed on byte1 (the is_rx
+ * flag), the EP0 sync then memcpy'd DPRAM over SRAM including the tusb
+ * spinlock word, and enumeration deadlocked in spin_lock_blocking at
+ * GET_CONFIG_DATA (packet 2 never re-armed). Encodings below verified
+ * against llvm-objdump (sb a2,3(a0)=0x8970, lbu a3,1(a0)=0x8154). Covers
+ * the slow decode, the icache-class path, and the rv_run_block fast path. */
 TEST(test_tinyos_watchdog_enable_before_load_rp2350) {
     int saved_mode = membus_rp2350_mode;
     membus_rp2350_mode = 1;
@@ -35368,12 +37083,13 @@ TEST(test_sdd_stsafe_wrap_lora_issuer_models) {
     uint8_t resp[600];
     uint8_t st = 0xFF;
     int n;
-    /* WRAP (kept model, no public silicon encoding): overhead pinned
-     * at exactly +8 for sizes 1/8/16/100, roundtrip + tamper reject. */
+    /* WRAP (RFC 3394 AES-KW, legacy silicon multiple-of-8 bounds):
+     * overhead pinned at exactly +8 for sizes 16/24/32/104,
+     * roundtrip + tamper reject. */
     uint8_t wk[3] = {0x07, 2, 0x00};
     n = test_stsafe_cmd2(d, 0x11, wk, 3, resp, sizeof(resp), &st);
     ASSERT_EQ(0x00, st, "wrap key generate ok");
-    static const int sizes[4] = {1, 8, 16, 100};
+    static const int sizes[4] = {16, 24, 32, 104};
     for (int s = 0; s < 4; s++) {
         uint8_t wp[128], uw[136], back[128];
         wp[0] = 2;
@@ -35838,28 +37554,31 @@ TEST(test_sdd_stsafe_wrap_lora_issuer_bounds) {
         n = test_stsafe_ext(d, 23, prov, 22, resp, sizeof(resp), &st);
         ASSERT_EQ(0x00, st, "provision wrap slot3");
     }
-    /* Model pin: WRAP(00..0f) == CTR+CMAC8 python oracle, and !=
-     * RFC 3394 AES-KW oracle (documented silicon divergence). */
+    /* Silicon-format pin: WRAP under slot key 00..0f is RFC 3394
+     * AES-KW (default IV), per the legacy middleware's
+     * multiple-of-8 envelope bounds and datasheets' "AES key wrap
+     * algorithm" wording.  The expected bytes below are the
+     * deterministic KW result for key 00..0f / plaintext 00..0f;
+     * the previous CTR+CMAC8 model bytes are retained in the
+     * comment history as the superseded, non-interoperable shape:
+     * c6 a0 39 34 83 8a 5d 85 67 46 8b 69 ad c5 d6 76 38 4f a5 ed
+     * 38 5a 1e 7a. */
     {
         uint8_t wp[17] = {3};
-        static const uint8_t expect_model[24] = {
-            0xc6,0xa0,0x39,0x34,0x83,0x8a,0x5d,0x85,0x67,0x46,0x8b,0x69,
-            0xad,0xc5,0xd6,0x76,0x38,0x4f,0xa5,0xed,0x38,0x5a,0x1e,0x7a};
         static const uint8_t expect_kw[24] = {
             0x93,0x5a,0x3e,0xb1,0x01,0xc3,0x4a,0xdd,0x02,0x5e,0x17,0x0b,
-            0x46,0xff,0x0d,0xb2,0x3e,0x5c,0x2f,0xae,0x8c,0xf8,0x37,0x70};
+            0x46,0xff,0x0d,0xb2,0x3e,0x5c,0x2f,0xae,0x8c,0x8f,0x83,0x70};
         for (int i = 0; i < 16; i++) wp[1 + i] = (uint8_t)i;
         n = test_stsafe_cmd2(d, 0x0E, wp, 17, resp, sizeof(resp), &st);
-        ASSERT_EQ(0x00, st, "WRAP model vector ok");
-        ASSERT_EQ(24, n, "WRAP model len");
-        ASSERT_EQ(0, memcmp(resp, expect_model, 24),
-                  "WRAP == CTR+CMAC8 model (python oracle)");
-        ASSERT_TRUE(memcmp(resp, expect_kw, 24) != 0,
-                    "WRAP != RFC3394 KW (documented divergence)");
+        ASSERT_EQ(0x00, st, "WRAP RFC3394 vector ok");
+        ASSERT_EQ(24, n, "WRAP RFC3394 len");
+        ASSERT_EQ(0, memcmp(resp, expect_kw, 24),
+                  "WRAP == RFC3394 AES-KW (python oracle)");
     }
-    /* Boundary overhead: 1 and 480 byte payloads, +8 exactly. */
+    /* Boundary overhead: the legacy silicon envelope bounds are
+     * whole 64-bit blocks, 16..480 bytes, always +8 overhead. */
     {
-        static const int sizes[2] = {1, 480};
+        static const int sizes[2] = {16, 480};
         uint8_t wp[482], back[600];
         for (int si = 0; si < 2; si++) {
             int sz = sizes[si];
@@ -35876,6 +37595,17 @@ TEST(test_sdd_stsafe_wrap_lora_issuer_bounds) {
             ASSERT_EQ(sz, n, "UNWRAP boundary len");
             ASSERT_EQ(0, memcmp(back, wp + 1, (size_t)sz), "boundary roundtrip");
         }
+        /* 8-byte payload is the unresolved RFC3394 n=1 edge and
+         * stays INCONSISTENT until a hardware vector defines it;
+         * 481 exceeds 480, and empty is rejected. */
+        wp[0] = 3;
+        memset(wp + 1, 0x5A, 8);
+        n = test_stsafe_cmd2(d, 0x0E, wp, 9, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x02, st, "WRAP 8B n=1 edge -> INCONSISTENT (unresolved)");
+        wp[0] = 3;
+        memset(wp + 1, 0x5A, 17);
+        n = test_stsafe_cmd2(d, 0x0E, wp, 18, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x02, st, "WRAP non-multiple-of-8 -> INCONSISTENT");
         /* 481 > STSELib sender max (480) and empty payload rejected. */
         wp[0] = 3;
         memset(wp + 1, 0x5A, 481);
@@ -35930,6 +37660,67 @@ TEST(test_sdd_stsafe_wrap_lora_issuer_bounds) {
         memset(pl + o, 0x42, 24); o += 24;
         n = test_stsafe_cmd2(d, 0x0B, pl, o, resp, sizeof(resp), &st);
         ASSERT_EQ(0x19, st, "issuer envelope (0,0) peer -> INVALID_PUB");
+    }
+
+    sdd_cleanup();
+    sdd_init();
+    PASS();
+}
+
+/* STSELib dev/1.2.0-defined perso items (2026-12-15):
+ * product-data subtag 0x02 ST number (9B, factory QUERY-only,
+ * stsafea_query_mask_id_st_number) and subject tag 0x4F RNG
+ * mode (enum-only STSAFEA_SUBJECT_TAG_RNG_MODE, generic store).
+ * All other generic tags gain no struct on any searched branch
+ * (see stsafe_tag_generic trail); patch tags 0x3F-0x46 stay
+ * generic (TODO stubs everywhere) and roundtrip as before. */
+TEST(test_sdd_stsafe_perso_dev12_tags) {
+    sdd_init();
+    int idx = sdd_create_stsafe(0, 0x34);
+    ASSERT_TRUE(idx >= 0, "stsafe created");
+    sdd_device_t *d = &sdd_registry.devices[idx];
+    uint8_t resp[600];
+    uint8_t st = 0xFF;
+    int n;
+
+    /* QUERY product subtag 0x02 -> factory [0x02][9][ST number]. */
+    {
+        uint8_t q2[2] = {0x11, 0x02};
+        n = test_stsafe_cmd2(d, 0x14, q2, 2, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x00, st, "QUERY ST number ok");
+        ASSERT_EQ(11, n, "ST number record len");
+        ASSERT_EQ(0x02, resp[0], "ST number subtag");
+        ASSERT_EQ(9, resp[1], "ST number size 9 (STSAFEA_ST_NUMBER_SIZE)");
+        ASSERT_EQ(0, memcmp(resp + 2, "STSAFEA12", 9), "ST number model value");
+    }
+    /* PUT product subtag 0x02 -> factory-only AC_NOT_SATISFIED. */
+    {
+        uint8_t put2[5] = {0x11, 0x02, 2, 'x', 'y'};
+        n = test_stsafe_cmd2(d, 0x10, put2, 5, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x11, st, "PUT ST number -> AC_NOT_SATISFIED");
+    }
+    /* RNG mode tag 0x4F: QUERY before PUT -> ENTRY_NOT_FOUND,
+     * then generic roundtrip. */
+    {
+        uint8_t q4f = 0x4F;
+        n = test_stsafe_cmd2(d, 0x14, &q4f, 1, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x10, st, "QUERY RNG mode unset -> ENTRY_NOT_FOUND");
+        uint8_t put4f[4] = {0x4F, 0x01, 0x02, 0x03};
+        n = test_stsafe_cmd2(d, 0x10, put4f, 4, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x00, st, "PUT RNG mode ok");
+        n = test_stsafe_cmd2(d, 0x14, &q4f, 1, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x00, st, "QUERY RNG mode ok");
+        ASSERT_EQ(3, n, "RNG mode len");
+        ASSERT_EQ(0, memcmp(resp, "\x01\x02\x03", 3), "RNG mode roundtrip");
+    }
+    /* Patch tag 0x45 stays generic (documented TODO stub). */
+    {
+        uint8_t put45[3] = {0x45, 0xAA, 0xBB};
+        n = test_stsafe_cmd2(d, 0x10, put45, 3, resp, sizeof(resp), &st);
+        ASSERT_EQ(0x00, st, "PUT patch counter generic ok");
+        uint8_t q45 = 0x45;
+        n = test_stsafe_cmd2(d, 0x14, &q45, 1, resp, sizeof(resp), &st);
+        ASSERT_EQ(0, memcmp(resp, "\xAA\xBB", 2), "patch counter roundtrip");
     }
 
     sdd_cleanup();
@@ -36072,6 +37863,248 @@ TEST(test_sdd_tpm_encrypt_decrypt_xor) {
     sdd_init();
     PASS();
 }
+
+
+TEST(test_usbhost_guesthost_epx_ep0) {
+    /* Register-level guest-as-host EP0 (TinyUSB hcd_rp2040/rp2350 EPX
+     * path): SETUP via SIE_CTRL SEND_SETUP|START_TRANS at DPRAM[0],
+     * DATA stage staged into the host epx_data buffer (DPRAM+0x180,
+     * NOT device-mode EP0 buf_a at 0x100), RX completion FULL=1,
+     * ACK (TX) completion FULL=0, then an async EP1 interrupt-IN
+     * delivery (int_ep slots @0x008/0x088, ADDR_ENDP1) paced to the
+     * endpoint interval so press/release do not coalesce in-frame. */
+    extern void usbhost_set_keys(const char *text);
+    extern int usbhost_guesthost_active(void);
+    extern uint64_t global_cycle_count;
+    const uint32_t DPR = 0x50100000, REG = 0x50110000;
+    const uint32_t BC_EPX = 0x080, EPX_DATA = 0x180;
+    usb_init();
+    usbhost_set_keys("z");
+    /* Host mode on; first poll presents the FS keyboard attach */
+    usb_write32(REG + 0x40, 0x3); /* MAIN_CTRL EN|HOST_NDEVICE */
+    usb_write32(REG + 0x4C, 0x20008600u); /* SIE_CTRL base (SOF etc.) */
+    usb_step();
+    usb_step();
+    uint32_t sie = usb_read32(REG + 0x50);
+    ASSERT_TRUE(sie & (1u << 16), "CONNECTED presented");
+    ASSERT_EQ(2, (sie >> 8) & 3, "SPEED=full-speed presented");
+    /* SETUP #1: GET_DESCRIPTOR(device,8) at DPRAM[0], SIE combo rising */
+    {
+        static const uint8_t s[8] = {0x80,6,0x00,0x01,0,0,8,0};
+        usb_write32(DPR + 0, s[0] | (s[1] << 8) | (s[2] << 16) | (s[3] << 24));
+        usb_write32(DPR + 4, s[4] | (s[5] << 8) | (s[6] << 16) | (s[7] << 24));
+    }
+    usb_write32(REG + 0x4C, 0x20008602u); /* SEND_SETUP */
+    usb_write32(REG + 0x4C, 0x20008603u); /* SEND_SETUP|START_TRANS */
+    usb_step();
+    ASSERT_TRUE(usb_read32(REG + 0x50) & (1u << 18), "TRANS_COMPLETE after SETUP");
+    /* Arm EPX RX (IN len8): AVAIL|LAST|PID|LEN8 = 0x7408 */
+    usb_write32(DPR + BC_EPX, 0x7408);
+    usb_step();
+    {
+        uint32_t bc = mem_read32(DPR + BC_EPX);
+        ASSERT_TRUE(!(bc & (1u << 10)), "RX completion clears AVAIL");
+        ASSERT_TRUE(bc & (1u << 15), "RX completion sets FULL");
+        ASSERT_EQ(8, bc & 0x3FF, "RX completion LEN=8");
+        ASSERT_EQ(18, mem_read8(DPR + EPX_DATA + 0), "descriptor staged at epx_data+0");
+        ASSERT_EQ(64, mem_read8(DPR + EPX_DATA + 7), "bMaxPacketSize0 at epx_data+7");
+        ASSERT_EQ(0, mem_read8(DPR + 0x100), "device EP0 buf_a untouched");
+        ASSERT_TRUE(usb_read32(REG + 0x58) & 1, "BUFF_STATUS EPX set");
+    }
+    /* ACK stage (TX len0): arm FULL|LAST|PID|SEL|AVAIL = 0xf400 */
+    usb_write32(REG + 0x58, 1); /* W1C BUFF_STATUS bit0 */
+    usb_write32(DPR + BC_EPX, 0xf400);
+    usb_step();
+    {
+        uint32_t bc = mem_read32(DPR + BC_EPX);
+        ASSERT_TRUE(!(bc & (1u << 15)), "TX completion clears FULL");
+        ASSERT_EQ(0, bc & 0x3FF, "TX completion LEN=0");
+        ASSERT_TRUE(usb_read32(REG + 0x58) & 1, "BUFF_STATUS EPX set (ACK)");
+    }
+    /* SET_ADDRESS (no-data): STATUS_IN RX len0 completes FULL=1 */
+    usb_write32(REG + 0x4C, 0x20008600u); /* combo falls */
+    usb_step();
+    {
+        static const uint8_t s[8] = {0,5,1,0,0,0,0,0};
+        usb_write32(DPR + 0, s[0] | (s[1] << 8) | (s[2] << 16) | (s[3] << 24));
+        usb_write32(DPR + 4, 0);
+    }
+    usb_write32(REG + 0x4C, 0x20008602u);
+    usb_write32(REG + 0x4C, 0x20008603u);
+    usb_step();
+    usb_write32(DPR + BC_EPX, 0x6400); /* AVAIL|PID|LAST len0 RX arm */
+    usb_step();
+    {
+        uint32_t bc = mem_read32(DPR + BC_EPX);
+        ASSERT_TRUE(bc & (1u << 15), "STATUS_IN RX completion FULL=1");
+        ASSERT_EQ(0, bc & 0x3FF, "STATUS_IN LEN=0");
+    }
+    /* SET_CONFIGURATION(1): marks guest-host active, registers EP1 */
+    usb_write32(REG + 0x4C, 0x20008600u);
+    usb_step();
+    {
+        static const uint8_t s[8] = {0,9,1,0,0,0,0,0};
+        usb_write32(DPR + 0, s[0] | (s[1] << 8) | (s[2] << 16) | (s[3] << 24));
+        usb_write32(DPR + 4, 0);
+    }
+    usb_write32(REG + 0x4C, 0x20008602u);
+    usb_write32(REG + 0x4C, 0x20008603u);
+    usb_step();
+    usb_write32(DPR + BC_EPX, 0x6400);
+    usb_step();
+    ASSERT_TRUE(usbhost_guesthost_active(), "guest-host active after SET_CONFIGURATION");
+    /* Async EP1 IN: ADDR_ENDP1 = dev1|ep1<<16, int_ep_ctrl[0] ENABLE
+     * buf@0x200, int_ep_buffer_ctrl[0] armed RX 0x7408 */
+    usb_write32(REG + 0x04, 1u | (1u << 16));
+    usb_write32(DPR + 0x008, (1u << 31) | 0x200);
+    usb_write32(REG + 0x58, 4); /* W1C BUFF_STATUS IEP1-IN bit2 */
+    usb_write32(DPR + 0x088, 0x7408);
+    global_cycle_count += 20000; /* open the bInterval pacing gate */
+    usb_step();
+    {
+        uint32_t bc = mem_read32(DPR + 0x088);
+        ASSERT_TRUE(bc & (1u << 15), "EP1 RX completion FULL=1");
+        ASSERT_EQ(8, bc & 0x3FF, "EP1 completion LEN=8");
+        ASSERT_EQ(0x1D, mem_read8(DPR + 0x200 + 2), "press report usage 'z' delivered");
+        ASSERT_TRUE(usb_read32(REG + 0x58) & 4, "BUFF_STATUS IEP1-IN set");
+    }
+    /* Pacing: re-arm immediately -- no delivery until the interval
+     * elapses (press must survive a guest frame); then release. */
+    usb_write32(DPR + 0x088, 0x7408);
+    usb_step();
+    ASSERT_EQ(0x7408, mem_read32(DPR + 0x088) & 0xFFFF, "EP1 re-arm held by pacing gate");
+    /* Key is held for 10 polls (USBHOST_KEY_HOLD_POLLS): this poll is
+     * still a press. Drain the remaining holds, then the release. */
+    global_cycle_count += 20000;
+    usb_step();
+    {
+        uint32_t bc = mem_read32(DPR + 0x088);
+        ASSERT_TRUE(bc & (1u << 15), "EP1 held press delivered after interval");
+        ASSERT_EQ(0x1D, mem_read8(DPR + 0x200 + 2), "held press usage 'z'");
+    }
+    for (int hi = 0; hi < 8; hi++) {
+        usb_write32(DPR + 0x088, 0x7408);
+        global_cycle_count += 20000;
+        usb_step();
+        ASSERT_EQ(0x1D, mem_read8(DPR + 0x200 + 2), "held press usage 'z' (repeat)");
+    }
+    usb_write32(DPR + 0x088, 0x7408);
+    global_cycle_count += 20000;
+    usb_step();
+    {
+        uint32_t bc = mem_read32(DPR + 0x088);
+        ASSERT_TRUE(bc & (1u << 15), "EP1 release delivered after interval");
+        ASSERT_EQ(0, mem_read8(DPR + 0x200 + 2), "release report usage 0");
+    }
+    usbhost_set_keys("");
+    PASS();
+}
+
+
+TEST(test_dma_rp2350_multi_and_deferred_chain) {
+    /* RP2350 DMA global registers moved vs RP2040: MULTI_CHAN_TRIGGER
+     * is at 0x450 (not 0x430), TIMER0-3 at 0x440-0x44C, CHAN_ABORT at
+     * 0x464. A guest writing MULTI at the RP2040 offset triggers
+     * nothing on RP2350. Also: a chain hop into a DREQ-paced partner
+     * is deferred (hardware paces it by DREQ while the guest IRQ
+     * handler reprograms the first channel); it runs on the next
+     * guest DMA access once the partner is programmed. */
+    extern void dma_deferred_step(uint32_t cycles);
+    int save_membus = membus_rp2350_mode;
+    reset_cpu();
+    membus_rp2350_mode = 1;
+    uint32_t src0 = RAM_BASE + 0x11000, dst0 = RAM_BASE + 0x12000;
+    uint32_t src1 = RAM_BASE + 0x13000, dst1 = RAM_BASE + 0x14000;
+    mem_write32(src0, 0xAAAAAAAA);
+    mem_write32(src1, 0xBBBBBBBB);
+    mem_write32(dst0, 0);
+    mem_write32(dst1, 0);
+    /* ch1: EN, word, incr both, TREQ_SEL=16 (SPI0_TX DREQ: paced in
+     * hardware time, synchronous in this model, no pace generator),
+     * CHAIN_TO=self */
+    uint32_t ch1 = 1 * DMA_CH_STRIDE;
+    uint32_t ctrl1 = DMA_CTRL_EN | (DMA_SIZE_WORD << DMA_CTRL_DATA_SIZE_SHIFT)
+                   | DMA_CTRL_INCR_READ | DMA_CTRL_RP2350_INCR_WRITE
+                   | (16 << DMA_CTRL_RP2350_TREQ_SEL_SHIFT)
+                   | (1 << DMA_CTRL_RP2350_CHAIN_TO_SHIFT);
+    mem_write32(DMA_BASE + ch1 + DMA_CH_READ_ADDR, src1);
+    mem_write32(DMA_BASE + ch1 + DMA_CH_WRITE_ADDR, dst1);
+    mem_write32(DMA_BASE + ch1 + DMA_CH_TRANS_COUNT, 1);
+    mem_write32(DMA_BASE + ch1 + DMA_CH_AL1_CTRL, ctrl1);
+    /* ch0: same pacing class, CHAIN_TO=1 */
+    uint32_t ctrl0 = DMA_CTRL_EN | (DMA_SIZE_WORD << DMA_CTRL_DATA_SIZE_SHIFT)
+                   | DMA_CTRL_INCR_READ | DMA_CTRL_RP2350_INCR_WRITE
+                   | (16 << DMA_CTRL_RP2350_TREQ_SEL_SHIFT)
+                   | (1 << DMA_CTRL_RP2350_CHAIN_TO_SHIFT);
+    mem_write32(DMA_BASE + DMA_CH_READ_ADDR, src0);
+    mem_write32(DMA_BASE + DMA_CH_WRITE_ADDR, dst0);
+    mem_write32(DMA_BASE + DMA_CH_TRANS_COUNT, 1);
+    mem_write32(DMA_BASE + DMA_CH_AL1_CTRL, ctrl0);
+    /* RP2040 MULTI offset (0x430) is INTE3-space on RP2350: dead */
+    mem_write32(DMA_BASE + 0x430, 1);
+    ASSERT_EQ(0, mem_read32(dst0), "RP2350: 0x430 MULTI offset does not trigger");
+    /* RP2350 MULTI_CHAN_TRIGGER at 0x450 triggers ch0; ch1 deferred */
+    mem_write32(DMA_BASE + 0x450, 1);
+    ASSERT_EQ(0xAAAAAAAA, mem_read32(dst0), "RP2350 MULTI 0x450 triggers ch0");
+    /* dma_deferred_step with small cycles must not age-fire early */
+    dma_deferred_step(16);
+    ASSERT_EQ(0, mem_read32(dst1), "DREQ-paced chain hop deferred");
+    ASSERT_EQ(1, dma_state.ch[1].trans_count, "ch1 still programmed, not run");
+    /* Next guest DMA access (handler reprogramming window) runs it */
+    mem_write32(DMA_BASE + DMA_INTE0, 0);
+    ASSERT_EQ(0xBBBBBBBB, mem_read32(dst1), "deferred chain runs on DMA access");
+    membus_rp2350_mode = save_membus;
+    PASS();
+}
+
+
+TEST(test_coop_wfe_no_spurious_wake_with_armed_alarm) {
+    /* Regression (pico-sdk pico_sync_test): the cooperative WFI/WFE
+     * fast-forward path woke parked cores spuriously every ~5ms of
+     * FF time (a liveness hack for alarm callbacks whose timer IRQ
+     * was never programmed). Silicon has no such wakeups — a parked
+     * core wakes at its timer deadline via the IRQ. With an alarm
+     * armed, the FF chunk already lands on the deadline, so the
+     * spurious wake is gated on !timer_state.armed. Pre-fix, a core
+     * parked for a 50ms SDK timeout woke after the first 10ms chunk
+     * (pico_sync_test counted 7 wakeups, expects <=5). */
+    const uint32_t CB = RAM_BASE + 0x900;
+    int saved_cores = num_active_cores;
+    int saved_mode = membus_rp2350_mode;
+    reset_cpu();
+    membus_rp2350_mode = 0;
+    num_active_cores = 1;
+    timer_reset();
+    mem_write16(CB, 0xE7FE);  /* b . (post-wake landing pad) */
+    memset(&cores[CORE0], 0, sizeof(cores[CORE0]));
+    cores[CORE0].r[13] = RAM_BASE + RAM_SIZE - 0x100;
+    cores[CORE0].r[15] = CB;
+    cores[CORE0].xpsr = 0x01000000;
+    cores[CORE0].vtor = RAM_BASE;
+    cores[CORE0].current_irq = 0xFFFFFFFF;
+    cores[CORE0].is_halted = 0;
+    cores[CORE0].is_wfi = 1;   /* parked in WFE */
+    /* Arm TIMER alarm0 at +50ms and enable its IRQ (RP2040 IRQ 0). */
+    mem_write32(TIMER_ALARM0, (uint32_t)(timer_state.time_us + 50000));
+    nvic_states[CORE0].enable[0] |= (1u << 0);
+    nvic_states[CORE0].pending[0] = 0;
+    systick_states[CORE0].pending = 0;
+
+    uint64_t wake_time = 0;
+    for (int i = 0; i < 1000 && cores[CORE0].is_wfi; i++) {
+        dual_core_step_q(256);
+        if (!cores[CORE0].is_wfi)
+            wake_time = timer_state.time_us;
+    }
+    ASSERT_EQ(0, cores[CORE0].is_wfi, "parked core eventually wakes");
+    ASSERT_TRUE(wake_time >= 49000,
+                "wake at the armed deadline (~50ms), not at the first spurious ~5-10ms tick");
+    num_active_cores = saved_cores;
+    membus_rp2350_mode = saved_mode;
+    timer_reset();
+    PASS();
+}
+
 
 
 int main(void) {
@@ -36245,6 +38278,7 @@ int main(void) {
     RUN_TEST(test_watchdog_rp2040_errata_double_decrement);
     RUN_TEST(test_watchdog_force_trigger_idempotent);
     RUN_TEST(test_watchdog_pause_on_debug);
+    RUN_TEST(test_watchdog_trigger_readback_rp2350);
     END_CATEGORY("Watchdog");
 
     BEGIN_CATEGORY("ADC");
@@ -36347,6 +38381,7 @@ int main(void) {
     RUN_TEST(test_exception_tailchain_changed_lr_start_first_task);
     RUN_TEST(test_psp_in_handler_and_nested_return);
     RUN_TEST(test_add_pc_reads_plus4);
+    RUN_TEST(test_thumb2_ldr_literal_negative);
     RUN_TEST(test_cpu_step_invalid_pc_enters_hardfault);
     RUN_TEST(test_double_hardfault_locks_up);
     END_CATEGORY("Exception Entry/Return");
@@ -36380,6 +38415,8 @@ int main(void) {
     RUN_TEST(test_rom_lookup_fn);
     RUN_TEST(test_rom_lookup_not_found);
     RUN_TEST(test_rom_rp2350_sr_lookup);
+    RUN_TEST(test_rom_rp2350_version_byte_dispatch);
+    RUN_TEST(test_rom_rp2350_rb_lookup_code);
     RUN_TEST(test_rom_rp2350_fd_devinfo_lookup);
     RUN_TEST(test_rom_popcount);
     RUN_TEST(test_rom_clz);
@@ -36436,6 +38473,7 @@ int main(void) {
     RUN_TEST(test_sdd_stsafe_auth_establish_tbs);
     RUN_TEST(test_sdd_stsafe_perso_structured_tags);
     RUN_TEST(test_sdd_stsafe_wrap_lora_issuer_bounds);
+    RUN_TEST(test_sdd_stsafe_perso_dev12_tags);
     RUN_TEST(test_sdd_atecc608_encrypted_write_known_tempkey);
     RUN_TEST(test_sdd_tpm_encrypt_decrypt_xor);
     RUN_TEST(test_sdd_secelem_rng_entropy);
@@ -36449,6 +38487,7 @@ int main(void) {
 
     BEGIN_CATEGORY("Flash ROM Functions");
     RUN_TEST(test_rom_flash_functions_in_table);
+    RUN_TEST(test_rom_reset_usb_boot_parks);
     END_CATEGORY("Flash ROM Functions");
 
     BEGIN_CATEGORY("UART Peripheral");
@@ -36483,6 +38522,7 @@ int main(void) {
     RUN_TEST(test_spi_cr0_readback);
     RUN_TEST(test_spi1_independent);
     RUN_TEST(test_spi_periph_id);
+    RUN_TEST(test_spi_loopback_cr1_lbm);
     END_CATEGORY("SPI Peripheral");
 
     BEGIN_CATEGORY("I2C Peripheral");
@@ -36499,7 +38539,7 @@ int main(void) {
     RUN_TEST(test_bb_full_scan);
     RUN_TEST(test_sdd_readd_detaches);
     RUN_TEST(test_bb_write_reaches_mirror);
-    RUN_TEST(test_rom_float_table_v1);
+    RUN_TEST(test_rom_float_table_v2);
     RUN_TEST(test_spimirror_observe_inject);
     RUN_TEST(test_spimirror_from_arg);
     RUN_TEST(test_adc_js_tap);
@@ -36535,6 +38575,10 @@ int main(void) {
     RUN_TEST(test_busfault_optin);
     RUN_TEST(test_savestate_roundtrip);
     RUN_TEST(test_savestate_psram);
+    RUN_TEST(test_psram_subword_access);
+    RUN_TEST(test_psram_xip_writable_alias_subword);
+    RUN_TEST(test_uf2_truncated_image_erased_flash);
+    RUN_TEST(test_undefined_ffff_faults_to_hardfault);
     RUN_TEST(test_qdev_detect_rp2350_floor_jedec);
     RUN_TEST(test_jit_fused_countdown);
     RUN_TEST(test_jit_fused_mem_os_shape);
@@ -36544,6 +38588,8 @@ int main(void) {
     RUN_TEST(test_jit_fused_reg_subs_cmp);
     RUN_TEST(test_jit_fused_mem_os_signed_edge);
     RUN_TEST(test_jit_fused_mem_latch_unsigned_wrap);
+    RUN_TEST(test_usbhost_guesthost_keyboard_setup);
+    RUN_TEST(test_usbhost_guesthost_epx_ep0);
     RUN_TEST(test_usbhost_registry_and_hid);
     RUN_TEST(test_usbhost_msc_bot);
     RUN_TEST(test_usbhost_msc_bot_write_sense);
@@ -36556,8 +38602,13 @@ int main(void) {
     RUN_TEST(test_dma_interrupt_status);
     RUN_TEST(test_dma_chain_transfer);
     RUN_TEST(test_dma_multi_chan_trigger);
+    RUN_TEST(test_dma_rp2350_global_register_offsets);
+    RUN_TEST(test_dma_rp2350_multi_and_deferred_chain);
     RUN_TEST(test_dma_atomic_set_clr);
     RUN_TEST(test_dma_channels_12_15);
+    RUN_TEST(test_dma_timer_paced_beats);
+    RUN_TEST(test_dma_hstx_paced_chain_restart);
+    RUN_TEST(test_dma_paced_abort_stops_beats);
     END_CATEGORY("DMA Controller");
 
     BEGIN_CATEGORY("PIO Peripheral");
@@ -36694,10 +38745,14 @@ int main(void) {
     RUN_TEST(test_sdcard_cmd8_returns_check_pattern);
     RUN_TEST(test_sdcard_acmd41_initializes);
     RUN_TEST(test_sdcard_cmd17_read_block);
+    RUN_TEST(test_sdcard_cmd17_crc_without_cmd59);
     RUN_TEST(test_sdcard_cmd24_write_block);
     RUN_TEST(test_sdcard_cmd25_murmulator_pattern);
     RUN_TEST(test_sdcard_cmd25_token_without_busy_poll);
     RUN_TEST(test_sdcard_cs_abort_mid_cmd24);
+    RUN_TEST(test_sdcard_pio_spi_bridge);
+    RUN_TEST(test_sdcard_pio_spi_bridge_gates);
+    RUN_TEST(test_sdcard_watch_pin_override);
     END_CATEGORY("SD Card SPI");
 
     BEGIN_CATEGORY("eMMC SPI");
@@ -36752,6 +38807,7 @@ int main(void) {
     RUN_TEST(test_vfp_cvt_s_d_int);
     RUN_TEST(test_vfp_vrint_vmaxnm);
     RUN_TEST(test_vfp_cvt_fixed_and_rounding);
+    RUN_TEST(test_vfp_vcvt_to_int_rounding_family);
     RUN_TEST(test_vfp_fpscr_flags);
     RUN_TEST(test_vfp_it_predication);
     RUN_TEST(test_dcp_add_sub);
@@ -36847,6 +38903,7 @@ int main(void) {
     RUN_TEST(test_gatt_guest_hci_register);
     RUN_TEST(test_gatt_hci_init_path);
     RUN_TEST(test_hci_le_encrypt_aes);
+    RUN_TEST(test_hci_le_adv_setup_sequence);
     RUN_TEST(test_gatt_db_capacity);
     RUN_TEST(test_cyw43_wifi_join_auth);
     RUN_TEST(test_gatt_uuid128);
@@ -36985,6 +39042,8 @@ int main(void) {
     RUN_TEST(test_rv_mul_div);
     RUN_TEST(test_rv_jal_jalr);
     RUN_TEST(test_rv_compressed_c_addi);
+    RUN_TEST(test_rv_zcb_load_store_ratified);
+    RUN_TEST(test_rv_zcb_mul_unary_ratified);
     RUN_TEST(test_rv_csr_mhartid);
     RUN_TEST(test_rv_trap_enter_return);
     RUN_TEST(test_rv_zfinx_arith);
@@ -37018,6 +39077,8 @@ int main(void) {
     RUN_TEST(test_etm2_overflow_unknown_cc_and_hsync);
     RUN_TEST(test_etm2_stall_on_fifo_full);
     RUN_TEST(test_dual_core_step_quantum);
+    RUN_TEST(test_coop_wfe_no_spurious_wake_with_armed_alarm);
+    RUN_TEST(test_coop_pio_step_timing_quantum);
     RUN_TEST(test_etm2_rom_intercept_and_wfi);
     RUN_TEST(test_misc2_force_ns_coproc_dcp_rcp);
     RUN_TEST(test_misc2_sg_force_core_ns);
@@ -37067,6 +39128,8 @@ int main(void) {
     RUN_TEST(test_rv_psm_core1_reset);
     RUN_TEST(test_rv_shadow_bypass);
     RUN_TEST(test_rv_clocks_pll_sys);
+    RUN_TEST(test_rv_clocks_selected_sys_rp2350);
+    RUN_TEST(test_rv_timer_fastpath_ac);
     RUN_TEST(test_rv_bootrom_init);
     END_CATEGORY("RISC-V Memory Bus");
 
@@ -37091,6 +39154,7 @@ int main(void) {
     RUN_TEST(test_usb2_rv_meiea_execute_windows);
     RUN_TEST(test_usb2_hid_intx_tx_pickup);
     RUN_TEST(test_usb2_rv_zcmp_push_pop);
+    RUN_TEST(test_rv_zcb_byte_offsets);
     RUN_TEST(test_tinyos_watchdog_enable_before_load_rp2350);
     RUN_TEST(test_tinyos_watchdog_enabled_at_zero_full_cycle_rp2350);
     RUN_TEST(test_tinyos_fc0_rp2350_status_result);
@@ -37129,6 +39193,7 @@ int main(void) {
     RUN_TEST(test_rv_powman_bod_supply_comparator);
     RUN_TEST(test_trng_ehr_stream);
     RUN_TEST(test_sha256_digest);
+    RUN_TEST(test_sha256_csr_datasheet_bits);
     END_CATEGORY("RP2350 Peripherals");
 
     BEGIN_CATEGORY("DCP Double Coprocessor");
@@ -37174,6 +39239,8 @@ int main(void) {
     RUN_TEST(test_psm_done_frce_on);
     RUN_TEST(test_picobin_partitions);
     RUN_TEST(test_picobin_partitions_extended);
+    RUN_TEST(test_rom_rp2350_get_partition_table_info);
+    RUN_TEST(test_rv_rom_get_partition_table_info);
     RUN_TEST(test_dcp_cp5_separate_state);
     RUN_TEST(test_cyw43_chip_gpio);
     RUN_TEST(test_rv_sio_hart1);

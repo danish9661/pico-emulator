@@ -53,11 +53,17 @@
 
 /* SIE_CTRL bits */
 #define USB_SIE_CTRL_PULLUP_EN  (1u << 16)
+#define USB_SIE_CTRL_RESET_BUS  (1u << 13) /* host: assert bus reset (SC) */
+#define USB_SIE_CTRL_SEND_SETUP (1u << 1)  /* host: send SETUP packet */
+#define USB_SIE_CTRL_START_TRANS (1u << 0) /* host: start transfer */
+#define USB_SIE_STATUS_SPEED_FULL (2u << 8) /* SIE_STATUS.SPEED[9:8]=2 */
 
 /* MAIN_CTRL bits */
 #define USB_MAIN_CTRL_EN        (1u << 0)
+#define USB_MAIN_CTRL_HOST_NDEVICE (1u << 1) /* host mode (no device pullup assumed) */
 
 /* INTR bits */
+#define USB_INTR_HOST_CONN_DIS  (1u << 0)
 #define USB_INTR_TRANS_COMPLETE (1u << 3)
 #define USB_INTR_BUFF_STATUS    (1u << 4)
 #define USB_INTR_VBUS_DETECT    (1u << 11)

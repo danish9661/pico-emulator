@@ -10,7 +10,9 @@
 
 #include <string.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include "rp2350_rv/rv_bootrom.h"
+#include "rp2350_rv/picobin.h"
 #include "rp2350_rv/rv_membus.h"
 #include "rp2350_rv/rp2350_memmap.h"
 #include "emulator.h"
@@ -20,6 +22,11 @@
 #define RV_ROM_DATA_FLASH_DEVINFO16_WORD        0x0204
 #define RV_ROM_DATA_GIT_REVISION_STRING         0x0210
 #define RV_ROM_DATA_TABLE_BASE                  0x0280
+
+/* load_partition_table ('LP') called since rv_bootrom_init (see the
+ * ARM-side note in rom.c): GP returns NO_DATA on a no-block flash
+ * until LP marks the resident table loaded. */
+static int rv_pt_loaded;
 #define RV_ROM_SYS_INFO_SUPPORTED_FLAGS \
     (RV_SYS_INFO_CHIP_INFO | RV_SYS_INFO_CRITICAL | RV_SYS_INFO_CPU_INFO | \
      RV_SYS_INFO_FLASH_DEV_INFO | RV_SYS_INFO_BOOT_RANDOM | RV_SYS_INFO_NONCE | \
@@ -130,6 +137,10 @@ static uint32_t rv_rom_lookup_address(uint32_t code, uint32_t mask) {
         return RV_ROM_FN_REBOOT;
     case RV_ROM_CODE_SET_BOOTROM_STACK:
         return RV_ROM_FN_SET_STACK;
+    case RV_ROM_CODE_GET_PARTITION_TABLE_INFO:
+        return RV_ROM_FN_GET_PARTITION_TABLE_INFO;
+    case RV_ROM_CODE_LOAD_PARTITION_TABLE:
+        return RV_ROM_FN_LOAD_PARTITION_TABLE;
     default:
         return 0;
     }
@@ -197,6 +208,7 @@ static int rv_rom_get_sys_info(rv_membus_state_t *bus, uint32_t out_addr,
 
 uint32_t rv_bootrom_init(uint8_t *rom, uint32_t rom_size,
                          uint32_t flash_base, uint32_t sram_end) {
+    rv_pt_loaded = 0;
     static const struct { uint32_t code; uint32_t addr; } fn_table[] = {
         { RV_ROM_CODE_FLASH_ENTER_CMD_XIP,   RV_ROM_FN_FLASH_ENTER },
         { RV_ROM_CODE_FLASH_EXIT_XIP,        RV_ROM_FN_FLASH_EXIT },
@@ -208,6 +220,8 @@ uint32_t rv_bootrom_init(uint8_t *rom, uint32_t rom_size,
         { RV_ROM_CODE_GET_SYS_INFO,          RV_ROM_FN_GET_SYS_INFO },
         { RV_ROM_CODE_REBOOT,                RV_ROM_FN_REBOOT },
         { RV_ROM_CODE_SET_BOOTROM_STACK,     RV_ROM_FN_SET_STACK },
+        { RV_ROM_CODE_GET_PARTITION_TABLE_INFO, RV_ROM_FN_GET_PARTITION_TABLE_INFO },
+        { RV_ROM_CODE_LOAD_PARTITION_TABLE,     RV_ROM_FN_LOAD_PARTITION_TABLE },
         { 0, 0 }
     };
     static const struct { uint32_t code; uint32_t addr; } data_table[] = {
@@ -444,6 +458,40 @@ int rv_rom_intercept(rv_cpu_state_t *cpu) {
 
     case RV_ROM_FN_SET_STACK:
         cpu->x[10] = RV_BOOTROM_OK;
+        break;
+
+    case RV_ROM_FN_GET_PARTITION_TABLE_INFO: {
+        /* a0 = out_buffer, a1 = word size, a2 = partition_and_flags.
+         * Same chain-walking helper as the ARM 'GP' (picobin.c). */
+        uint32_t *buf = (uint32_t *)malloc(4096 * sizeof(uint32_t));
+        if (!buf) {
+            cpu->x[10] = (uint32_t)RV_BOOTROM_ERROR_INSUFFICIENT_RESOURCES;
+            break;
+        }
+        int has_block = 0;
+        int rc = picobin_get_partition_table_info(bus->flash, bus->flash_size,
+                                                  buf, a1, a2, &has_block);
+        if (!has_block && !rv_pt_loaded && rc >= 0) {
+            cpu->x[10] = (uint32_t)RV_BOOTROM_ERROR_NO_DATA;
+        } else {
+            if (rc > 0) {
+                for (int i = 0; i < rc; i++)
+                    rv_mem_write32(bus, a0 + (uint32_t)i * 4, buf[i]);
+            }
+            cpu->x[10] = (uint32_t)rc;
+        }
+        free(buf);
+        break;
+    }
+
+    case RV_ROM_FN_LOAD_PARTITION_TABLE:
+        /* a0 = workarea, a1 = size, a2 = force_reload */
+        if (a1 < PICOBIN_PT_LOAD_WORKAREA_REQUIRED) {
+            cpu->x[10] = (uint32_t)RV_BOOTROM_ERROR_INSUFFICIENT_RESOURCES;
+        } else {
+            rv_pt_loaded = 1;
+            cpu->x[10] = RV_BOOTROM_OK;
+        }
         break;
 
     default:

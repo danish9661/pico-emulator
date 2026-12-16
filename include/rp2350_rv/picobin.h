@@ -259,6 +259,57 @@ int picobin_apply_load_map(const picobin_info_t *info, const uint8_t *flash,
                            uint32_t flash_size, uint8_t *sram,
                            uint32_t sram_size);
 
+/* ROM get_partition_table_info ('GP') request flags (bootrom_constants.h
+ * PT_INFO_*): low 16 bits select the returned word groups; SINGLE_PARTITION
+ * narrows the per-partition groups to the partition in bits[31:24].
+ * Word 0 of the output echoes the supported subset of the request;
+ * PT_INFO then yields [count | has_pt<<8, unpartitioned flags word,
+ * unpartitioned flags word] (the resident unpartitioned entry is a single
+ * permissions-and-flags word, returned for both the location and flags
+ * slots — the pico-examples partition_info guest decodes both from it),
+ * followed per partition by LOCATION_AND_FLAGS (w0, w1), ID (lo, hi;
+ * only for partitions with HAS_ID) and, on request, FAMILY_IDS
+ * (the extra family ids only, no count word — the count is already
+ * known from the partition flags; both the partition_info guest and
+ * picotool's get_partition_info decode it that way) and NAME
+ * (len byte + bytes padded to a word). */
+#define PICOBIN_PT_INFO_PT_INFO                        0x0001u
+#define PICOBIN_PT_INFO_PARTITION_LOCATION_AND_FLAGS   0x0010u
+#define PICOBIN_PT_INFO_PARTITION_ID                   0x0020u
+#define PICOBIN_PT_INFO_PARTITION_FAMILY_IDS           0x0040u
+#define PICOBIN_PT_INFO_PARTITION_NAME                 0x0080u
+#define PICOBIN_PT_INFO_SINGLE_PARTITION               0x8000u
+#define PICOBIN_PT_INFO_SUPPORTED_FLAGS \
+    (PICOBIN_PT_INFO_PT_INFO | PICOBIN_PT_INFO_PARTITION_LOCATION_AND_FLAGS | \
+     PICOBIN_PT_INFO_PARTITION_ID | PICOBIN_PT_INFO_PARTITION_FAMILY_IDS | \
+     PICOBIN_PT_INFO_PARTITION_NAME | PICOBIN_PT_INFO_SINGLE_PARTITION)
+#define PICOBIN_PT_MAX_PARTITIONS 16
+/* Bootrom error codes used by GP/LP (bootrom_constants.h) */
+#define PICOBIN_BOOTROM_ERROR_NO_DATA             -3
+#define PICOBIN_BOOTROM_ERROR_INVALID_ARG         -5
+#define PICOBIN_BOOTROM_ERROR_INSUFFICIENT_RESOURCES -9
+#define PICOBIN_BOOTROM_ERROR_BUFFER_TOO_SMALL   -13
+#define PICOBIN_BOOTROM_ERROR_NOT_FOUND          -17
+/* load_partition_table ('LP') workarea requirement (pico-sdk docs) */
+#define PICOBIN_PT_LOAD_WORKAREA_REQUIRED 3264u
+
+/* Build a get_partition_table_info result from the flash block chain:
+ * finds the first block in the first 4 KiB, follows LAST link offsets
+ * (the PT block picotool appends sits past the image, linked from the
+ * IMAGE_DEF block — well beyond the loader's 4 KiB scan window), and
+ * parses the first PARTITION_TABLE item raw (id / extra families /
+ * name included, entries kept even on a permissions-word mismatch:
+ * this is a readout, not boot selection). Writes at most out_words
+ * words and returns the word count, or a negative PICOBIN_BOOTROM_ERROR_*.
+ * *has_picobin_out (nullable) reports whether any block marker was
+ * found, so callers can return NO_DATA for RAM/erased-flash boots
+ * where no bootrom resident table was ever loaded. A flash boot with
+ * blocks but no table yields an empty table (count 0, has_pt 0). */
+int picobin_get_partition_table_info(const uint8_t *flash, uint32_t flash_size,
+                                     uint32_t *out, uint32_t out_words,
+                                     uint32_t partition_and_flags,
+                                     int *has_picobin_out);
+
 /* Scan the whole buffer for picobin blocks (word-aligned marker
  * search, each candidate fully parsed), collecting up to max_blocks
  * parsed blocks into out[]. Returns the number collected. Used by

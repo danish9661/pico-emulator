@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include "clocks.h"
 #include "emulator.h"
+#include "nvic.h"
 
 /* Global clock-domain peripheral state */
 clocks_state_t clocks_state;
@@ -47,6 +48,9 @@ void clocks_reset(void) {
     clocks_state.pll_usb.pwr = 0x0000002D;
     clocks_state.pll_sys.fbdiv = 0;
     clocks_state.pll_usb.fbdiv = 0;
+
+    /* RESUS_CTRL reset value: TIMEOUT=0xFF, ENABLE=0 (datasheet). */
+    clocks_state.resus_ctrl = 0xFFu;
 
     /* Watchdog: CTRL resets to PAUSE bits only (ENABLE=0, TIME=0), as on
      * silicon. TICK generator modelled as disabled (existing behaviour). */
@@ -136,7 +140,10 @@ static uint32_t clocks_domain_read(uint32_t addr) {
                     return 1u << (clocks_state.clk_ctrl[gen] & 0x3u);
                 }
                 if (gen == CLK_SYS) {
-                    return 1u << (clocks_state.clk_ctrl[gen] & 0x1u);
+                    /* RP2350 SRC is 2 bits (ROSC/XOSC/PLL_SYS/PLL_USB);
+                     * RP2040 SRC is 1 bit. SDK spins on 1<<src. */
+                    return 1u << (clocks_state.clk_ctrl[gen] &
+                                  (membus_rp2350_mode ? 0x3u : 0x1u));
                 }
                 /* Other clocks are aux-selected: SELECTED has one bit per
                  * source, set when the glitchless mux locks. Report the
@@ -152,13 +159,23 @@ static uint32_t clocks_domain_read(uint32_t addr) {
 
     /* Additional clocks registers */
     switch (offset) {
-        case 0x78: /* CLK_SYS_RESUS_CTRL */
-            return 0;
-        case 0x7C: /* CLK_SYS_RESUS_STATUS */
-            return 0; /* No resuscitation */
+        case 0x78: /* CLK_SYS_RESUS_CTRL (RP2040) */
+            return membus_rp2350_mode ? 0 : clocks_state.resus_ctrl;
+        case 0x7C: /* CLK_SYS_RESUS_STATUS (RP2040) */
+            return membus_rp2350_mode ? 0 : clocks_state.resus_status;
+        case 0x84: /* CLK_SYS_RESUS_CTRL (RP2350); FC0_MIN_KHZ (RP2040) */
+            return membus_rp2350_mode ? clocks_state.resus_ctrl : 0;
+        case 0x88: /* CLK_SYS_RESUS_STATUS (RP2350); FC0_MAX_KHZ (RP2040) */
+            return membus_rp2350_mode ? clocks_state.resus_status : 0;
+        case 0xBC: /* INTE (RP2040) */
+            return membus_rp2350_mode ? 0 : clocks_state.clocks_inte;
+        case 0xC4: /* INTS (RP2040) */
+            return membus_rp2350_mode ? 0 : clocks_state.resus_status;
+        case 0xC8: /* INTE (RP2350) */
+            return membus_rp2350_mode ? clocks_state.clocks_inte : 0;
+        case 0xD0: /* INTS (RP2350) */
+            return membus_rp2350_mode ? clocks_state.resus_status : 0;
         case 0x80: /* FC0_REF_KHZ */
-        case 0x84: /* FC0_MIN_KHZ */
-        case 0x88: /* FC0_MAX_KHZ */
         case 0x8C: /* FC0_DELAY */
         case 0x90: /* FC0_INTERVAL */
         case 0x94: /* FC0_SRC */
@@ -197,6 +214,72 @@ static uint32_t clocks_domain_read(uint32_t addr) {
     }
 }
 
+/* CLK_SYS resuscitation detector (datasheet CLOCKS_CLK_SYS_RESUS):
+ * with RESUS enabled, if clk_sys is selected from PLL_SYS while
+ * PLL_SYS is powered down, the clk_ref-domain watchdog expires after
+ * TIMEOUT clk_ref cycles (nominal 12MHz XOSC here), forces clk_sys
+ * to clk_ref, sets RESUSSED and raises CLOCKS_IRQ when INTE allows.
+ * Previously RESUS_CTRL writes were dropped and STATUS always read
+ * 0, so pico-examples clocks/hello_resus (pll_deinit under resus)
+ * spun forever waiting for a callback that never fired. */
+static int resus_condition_broken(void) {
+    uint32_t ctrl = clocks_state.clk_ctrl[CLK_SYS];
+    int src_aux = (ctrl & 1u) != 0;                  /* SRC: 1 = clk_sys_aux */
+    uint32_t auxsrc = (ctrl >> 5) & 0x1Fu;           /* AUXSRC: 0 = PLL_SYS */
+    int pll_pd = (clocks_state.pll_sys.pwr & 1u) != 0; /* PLL_PWR.PD */
+    return src_aux && auxsrc == 0 && pll_pd;
+}
+
+static void resus_maybe_schedule(void) {
+    static int tr = -1;
+    if (tr < 0) tr = getenv("PICOEMU_RESUS_TRACE") ? 1 : 0;
+    if (clocks_state.resus_pending)
+        return;
+    if (!(clocks_state.resus_ctrl & (1u << 8))) {   /* ENABLE */
+        if (tr) fprintf(stderr, "[RESUS] schedule blocked: ENABLE=0 ctrl=0x%x\n",
+                        clocks_state.resus_ctrl);
+        return;
+    }
+    if (!resus_condition_broken()) {
+        if (tr) fprintf(stderr, "[RESUS] schedule blocked: condition ok "
+                        "clk_ctrl[sys]=0x%x pll_pwr=0x%x\n",
+                        clocks_state.clk_ctrl[CLK_SYS], clocks_state.pll_sys.pwr);
+        return;
+    }
+    uint32_t timeout_cycles = clocks_state.resus_ctrl & 0xFFu;
+    uint32_t us = timeout_cycles / 12u;             /* clk_ref ~12MHz */
+    clocks_state.resus_countdown_us = us ? us : 1;
+    clocks_state.resus_pending = 1;
+    if (tr) fprintf(stderr, "[RESUS] scheduled in %u us (timeout field %u)\n",
+                    clocks_state.resus_countdown_us, timeout_cycles);
+}
+
+void clocks_resus_tick(uint32_t us) {
+    if (!clocks_state.resus_pending)
+        return;
+    if (us < clocks_state.resus_countdown_us) {
+        clocks_state.resus_countdown_us -= us;
+        return;
+    }
+    clocks_state.resus_pending = 0;
+    clocks_state.resus_countdown_us = 0;
+    if (!(clocks_state.resus_ctrl & (1u << 8)) || !resus_condition_broken())
+        return;                                     /* recovered in time */
+    clocks_state.resus_status = 1;                  /* RESUSSED */
+    /* Hardware forces clk_sys onto clk_ref (SRC=0). */
+    clocks_state.clk_ctrl[CLK_SYS] &= ~1u;
+    {
+        static int tr = -1;
+        if (tr < 0) tr = getenv("PICOEMU_RESUS_TRACE") ? 1 : 0;
+        if (tr) fprintf(stderr, "[RESUS] EVENT fired inte=0x%x\n",
+                        clocks_state.clocks_inte);
+    }
+    if (clocks_state.clocks_inte & 1u) {
+        nvic_signal_rp2350_irq(membus_rp2350_mode ? RP2350_IRQ_CLOCKS_IRQ
+                                                  : IRQ_CLOCKS_IRQ);
+    }
+}
+
 static void clocks_domain_write(uint32_t addr, uint32_t val, uint32_t alias) {
     uint32_t offset = addr & 0xFFF;
 
@@ -208,6 +291,8 @@ static void clocks_domain_write(uint32_t addr, uint32_t val, uint32_t alias) {
             case CLK_CTRL_OFFSET:
                 clocks_state.clk_ctrl[gen] = apply_alias_write(
                     clocks_state.clk_ctrl[gen], val, alias);
+                if (gen == CLK_SYS)
+                    resus_maybe_schedule();
                 break;
             case CLK_DIV_OFFSET:
                 clocks_state.clk_div[gen] = apply_alias_write(
@@ -215,6 +300,30 @@ static void clocks_domain_write(uint32_t addr, uint32_t val, uint32_t alias) {
                 break;
             default:
                 break;
+        }
+    }
+    /* CLK_SYS resuscitation registers (arch-disjoint offsets:
+     * RP2040 CTRL 0x78 / INTE 0xBC; RP2350 CTRL 0x84 / INTE 0xC8). */
+    {
+        uint32_t resus_ctrl_off = membus_rp2350_mode ? 0x84u : 0x78u;
+        uint32_t inte_off = membus_rp2350_mode ? 0xC8u : 0xBCu;
+        if (offset == resus_ctrl_off) {
+            clocks_state.resus_ctrl = apply_alias_write(
+                clocks_state.resus_ctrl, val, alias) & 0x111FFu;
+            if (clocks_state.resus_ctrl & (1u << 16)) {   /* CLEAR */
+                clocks_state.resus_status = 0;
+                clocks_state.resus_pending = 0;
+                clocks_state.resus_countdown_us = 0;
+            }
+            if (clocks_state.resus_ctrl & (1u << 12)) {   /* FRCE */
+                clocks_state.resus_countdown_us = 1;
+                clocks_state.resus_pending = 1;
+            } else {
+                resus_maybe_schedule();
+            }
+        } else if (offset == inte_off) {
+            clocks_state.clocks_inte = apply_alias_write(
+                clocks_state.clocks_inte, val, alias) & 1u;
         }
     }
     /* Other writes silently accepted */
@@ -267,9 +376,18 @@ static void xosc_write(uint32_t addr, uint32_t val, uint32_t alias) {
 
 static uint32_t pll_read(pll_state_t *pll, uint32_t offset) {
     switch (offset) {
-        case PLL_CS_OFFSET:
-            /* Always report LOCK=1 */
-            return pll->cs | PLL_CS_LOCK;
+        case PLL_CS_OFFSET: {
+            /* LOCK reports the PLL actually running: cleared while
+             * PD or VCOPD powers the PLL/VCO down (datasheet PLL_CS).
+             * Hardwiring LOCK=1 made SDK pll_init() take its
+             * "already correctly configured" early return after a
+             * pll_deinit, leaving the PLL powered down forever
+             * (hello_resus callback re-init hung in clock_configure
+             * waiting for a dead PLL). Lock asserts immediately once
+             * PD+VCOPD clear, as SDK pll_init's poll expects. */
+            int locked = !(pll->pwr & 1u) && !(pll->pwr & (1u << 5));
+            return pll->cs | (locked ? PLL_CS_LOCK : 0);
+        }
         case PLL_PWR_OFFSET:
             return pll->pwr;
         case PLL_FBDIV_INT_OFFSET:
@@ -648,8 +766,10 @@ void clocks_write32(uint32_t addr, uint32_t val) {
         clocks_domain_write(canonical, val, alias);
     else if (membus_rp2350_mode && base_aligned == RP2350_XOSC_BASE)
         xosc_write(canonical, val, alias);
-    else if (membus_rp2350_mode && base_aligned == RP2350_PLL_SYS_BASE)
+    else if (membus_rp2350_mode && base_aligned == RP2350_PLL_SYS_BASE) {
         pll_write(&clocks_state.pll_sys, canonical & 0xFFF, val, alias);
+        if ((canonical & 0xFFF) == PLL_PWR_OFFSET) resus_maybe_schedule();
+    }
     else if (membus_rp2350_mode && base_aligned == RP2350_PLL_USB_BASE)
         pll_write(&clocks_state.pll_usb, canonical & 0xFFF, val, alias);
     else if (membus_rp2350_mode && base_aligned == RP2350_WATCHDOG_BASE)
@@ -665,8 +785,10 @@ void clocks_write32(uint32_t addr, uint32_t val) {
         clocks_domain_write(canonical, val, alias);
     else if (base_aligned == XOSC_BASE)
         xosc_write(canonical, val, alias);
-    else if (base_aligned == PLL_SYS_BASE)
+    else if (base_aligned == PLL_SYS_BASE) {
         pll_write(&clocks_state.pll_sys, canonical & 0xFFF, val, alias);
+        if ((canonical & 0xFFF) == PLL_PWR_OFFSET) resus_maybe_schedule();
+    }
     else if (base_aligned == PLL_USB_BASE)
         pll_write(&clocks_state.pll_usb, canonical & 0xFFF, val, alias);
     else if (base_aligned == WATCHDOG_BASE)

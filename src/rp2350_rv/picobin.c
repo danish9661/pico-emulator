@@ -622,6 +622,225 @@ static uint8_t *picobin_resolve(uint32_t addr, uint32_t size,
     return NULL;
 }
 
+/* ========================================================================
+ * ROM get_partition_table_info ('GP') support.
+ *
+ * The bootrom loads a resident copy of the partition table during the
+ * flash boot by following the block chain: the first block is found in
+ * the first 4 KiB, then LAST link offsets are followed wherever they
+ * point (picotool appends the PARTITION_TABLE block after the image —
+ * e.g. the partition_info example's PT block at flash 0x6B70, linked
+ * 0x6A24 from its IMAGE_DEF at 0x138 via an empty intermediate block).
+ * The loader's 4 KiB chain window never sees that block, which is why
+ * guests calling GP previously got garbage/empty tables. This helper
+ * re-walks the chain at call time (the emulator's flash is static
+ * between LP force-reloads; the silicon resident-hash check is not
+ * modelled) and builds the exact GP output words.
+ * ======================================================================== */
+
+typedef struct {
+    uint32_t w0; /* permissions | last_sector<<13 | first_sector */
+    uint32_t w1; /* permissions | flags */
+    uint64_t id;
+    uint32_t extra_family_ids[3];
+    int num_extra_families;
+    char name[128];
+    uint32_t name_len;
+} pt_raw_part_t;
+
+static void picobin_pt_parse_chain(const uint8_t *flash, uint32_t flash_size,
+                                   pt_raw_part_t *parts, int *count_out,
+                                   uint32_t *unpartitioned_out,
+                                   int *has_pt_out, int *has_block_out) {
+    int count = 0, has_pt = 0, has_block = 0;
+    uint32_t unpartitioned = 0;
+    *count_out = 0;
+    *unpartitioned_out = 0;
+    *has_pt_out = 0;
+    *has_block_out = 0;
+    if (!flash || flash_size < 8) return;
+
+    uint32_t window = flash_size < PICOBIN_PARTITION_SECTOR_SIZE
+                          ? flash_size : PICOBIN_PARTITION_SECTOR_SIZE;
+    uint32_t first_pos = window;
+    for (uint32_t p = 0; p + 4 <= window; p += 4) {
+        if (rd32(&flash[p]) == PICOBIN_BLOCK_START) { first_pos = p; break; }
+    }
+    if (first_pos == window) return;
+    has_block = 1;
+
+    uint32_t pos = first_pos;
+    for (int iter = 0; iter < 16; iter++) {
+        uint32_t item_pos = pos + 4;
+        int32_t link = 0;
+        int block_ok = 0;
+        while (item_pos + 4 <= flash_size) {
+            uint32_t item_word = rd32(&flash[item_pos]);
+            uint8_t type = item_word & 0xFF;
+            uint32_t size = (item_word >> 8) & 0xFF;
+            if (type == PICOBIN_ITEM_LAST) {
+                if (item_pos + 12 <= flash_size &&
+                    rd32(&flash[item_pos + 8]) == PICOBIN_BLOCK_END) {
+                    link = (int32_t)rd32(&flash[item_pos + 4]);
+                    block_ok = 1;
+                }
+                break;
+            }
+            if (type == PICOBIN_ITEM_IGNORED) {
+                size = (item_word >> 8) & 0xFFFF;
+                if (size == 0 || item_pos + size * 4 > flash_size) break;
+                item_pos += size * 4;
+                continue;
+            }
+            if (size == 0 || item_pos + size * 4 > flash_size) break;
+            if (type == PICOBIN_ITEM_PARTITION_TABLE && !has_pt) {
+                uint32_t hdr_count = (item_word >> 24) & 0x0F;
+                uint32_t item_end = item_pos + size * 4;
+                uint32_t cur = item_pos + 4;
+                has_pt = 1;
+                if (cur + 4 <= item_end) {
+                    unpartitioned = rd32(&flash[cur]);
+                    cur += 4;
+                }
+                for (uint32_t i = 0; i < hdr_count &&
+                                    count < PICOBIN_PT_MAX_PARTITIONS; i++) {
+                    if (cur + 8 > item_end) break;
+                    pt_raw_part_t part;
+                    memset(&part, 0, sizeof(part));
+                    part.w0 = rd32(&flash[cur]);
+                    part.w1 = rd32(&flash[cur + 4]);
+                    cur += 8;
+                    uint32_t flags = part.w1 & ~PICOBIN_PARTITION_PERMISSIONS_BITS;
+                    if (flags & PICOBIN_PARTITION_FLAGS_HAS_ID) {
+                        if (cur + 8 > item_end) break;
+                        part.id = (uint64_t)rd32(&flash[cur]) |
+                                  ((uint64_t)rd32(&flash[cur + 4]) << 32);
+                        cur += 8;
+                    }
+                    part.num_extra_families = (int)(
+                        (flags & PICOBIN_PARTITION_FLAGS_ACCEPTS_NUM_EXTRA_FAMILIES_MASK)
+                        >> PICOBIN_PARTITION_FLAGS_ACCEPTS_NUM_EXTRA_FAMILIES_SHIFT);
+                    if (part.num_extra_families > 3 ||
+                        cur + (uint32_t)part.num_extra_families * 4 > item_end) break;
+                    for (int e = 0; e < part.num_extra_families; e++)
+                        part.extra_family_ids[e] = rd32(&flash[cur + e * 4]);
+                    cur += (uint32_t)part.num_extra_families * 4;
+                    if (flags & PICOBIN_PARTITION_FLAGS_HAS_NAME) {
+                        if (cur + 4 > item_end) break;
+                        uint32_t name_len = flash[cur] & 0x7F;
+                        uint32_t need = 4 * (1 + name_len / 4);
+                        if (cur + need > item_end) break;
+                        part.name_len = name_len;
+                        memcpy(part.name, &flash[cur + 1], name_len);
+                        part.name[name_len] = '\0';
+                        cur += need;
+                    }
+                    parts[count++] = part;
+                }
+                /* First table in the chain wins (boot selection does
+                 * the same); no need to walk further links. */
+                *count_out = count;
+                *unpartitioned_out = unpartitioned;
+                *has_pt_out = has_pt;
+                *has_block_out = has_block;
+                return;
+            }
+            item_pos += size * 4;
+        }
+        if (!block_ok || link == 0) break;
+        uint32_t next = (uint32_t)((int32_t)pos + link);
+        if (next <= first_pos || next + 4 > flash_size) break;
+        pos = next;
+    }
+    *count_out = count;
+    *unpartitioned_out = unpartitioned;
+    *has_pt_out = has_pt;
+    *has_block_out = has_block;
+}
+
+int picobin_get_partition_table_info(const uint8_t *flash, uint32_t flash_size,
+                                     uint32_t *out, uint32_t out_words,
+                                     uint32_t partition_and_flags,
+                                     int *has_picobin_out) {
+    if (has_picobin_out) *has_picobin_out = 0;
+    if (!out || out_words == 0) return PICOBIN_BOOTROM_ERROR_INVALID_ARG;
+
+    pt_raw_part_t parts[PICOBIN_PT_MAX_PARTITIONS];
+    int count = 0, has_pt = 0, has_block = 0;
+    uint32_t unpartitioned = 0;
+    picobin_pt_parse_chain(flash, flash_size, parts, &count, &unpartitioned,
+                           &has_pt, &has_block);
+    if (has_picobin_out) *has_picobin_out = has_block;
+
+    uint32_t included = partition_and_flags & PICOBIN_PT_INFO_SUPPORTED_FLAGS;
+    int single = (partition_and_flags & PICOBIN_PT_INFO_SINGLE_PARTITION) != 0;
+    uint32_t single_index = (partition_and_flags >> 24) & 0xFF;
+    int range_first = 0, range_count = count;
+    if (single) {
+        if (single_index >= (uint32_t)count)
+            return PICOBIN_BOOTROM_ERROR_NOT_FOUND;
+        range_first = (int)single_index;
+        range_count = 1;
+    }
+
+    /* Needed-word count first: an undersized guest buffer is an error
+     * before anything is written (BUFFER_TOO_SMALL). */
+    uint32_t needed = 1;
+    if (included & PICOBIN_PT_INFO_PT_INFO) needed += 3;
+    for (int i = range_first; i < range_first + range_count; i++) {
+        const pt_raw_part_t *part = &parts[i];
+        uint32_t flags = part->w1 & ~PICOBIN_PARTITION_PERMISSIONS_BITS;
+        if (included & PICOBIN_PT_INFO_PARTITION_LOCATION_AND_FLAGS) needed += 2;
+        if ((included & PICOBIN_PT_INFO_PARTITION_ID) &&
+            (flags & PICOBIN_PARTITION_FLAGS_HAS_ID)) needed += 2;
+        if (included & PICOBIN_PT_INFO_PARTITION_FAMILY_IDS)
+            needed += (uint32_t)part->num_extra_families;
+        if ((included & PICOBIN_PT_INFO_PARTITION_NAME) &&
+            (flags & PICOBIN_PARTITION_FLAGS_HAS_NAME))
+            needed += (part->name_len + 1 + 3) / 4;
+    }
+    if (needed > out_words) return PICOBIN_BOOTROM_ERROR_BUFFER_TOO_SMALL;
+
+    uint32_t n = 0;
+    out[n++] = included;
+    if (included & PICOBIN_PT_INFO_PT_INFO) {
+        out[n++] = (uint32_t)(count & 0xFF) | (has_pt ? 0x100u : 0u);
+        out[n++] = unpartitioned;
+        out[n++] = unpartitioned;
+    }
+    for (int i = range_first; i < range_first + range_count; i++) {
+        const pt_raw_part_t *part = &parts[i];
+        uint32_t flags = part->w1 & ~PICOBIN_PARTITION_PERMISSIONS_BITS;
+        if (included & PICOBIN_PT_INFO_PARTITION_LOCATION_AND_FLAGS) {
+            out[n++] = part->w0;
+            out[n++] = part->w1;
+        }
+        if ((included & PICOBIN_PT_INFO_PARTITION_ID) &&
+            (flags & PICOBIN_PARTITION_FLAGS_HAS_ID)) {
+            out[n++] = (uint32_t)(part->id & 0xFFFFFFFFu);
+            out[n++] = (uint32_t)(part->id >> 32);
+        }
+        if (included & PICOBIN_PT_INFO_PARTITION_FAMILY_IDS) {
+            for (int e = 0; e < part->num_extra_families; e++)
+                out[n++] = part->extra_family_ids[e];
+        }
+        if ((included & PICOBIN_PT_INFO_PARTITION_NAME) &&
+            (flags & PICOBIN_PARTITION_FLAGS_HAS_NAME)) {
+            uint8_t tmp[128];
+            uint32_t words = (part->name_len + 1 + 3) / 4;
+            memset(tmp, 0, sizeof(tmp));
+            tmp[0] = (uint8_t)(part->name_len & 0x7F);
+            memcpy(tmp + 1, part->name, part->name_len);
+            for (uint32_t w = 0; w < words; w++) {
+                uint32_t word;
+                memcpy(&word, tmp + w * 4, 4);
+                out[n++] = word;
+            }
+        }
+    }
+    return (int)n;
+}
+
 int picobin_scan_all(const uint8_t *flash, uint32_t scan_size,
                      picobin_info_t *out, int max_blocks) {
     int n = 0;

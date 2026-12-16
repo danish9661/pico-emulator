@@ -203,9 +203,16 @@ static void queue_data_block(sdcard_t *sd, const uint8_t *data, int len) {
     sd->resp[pos++] = 0xFE;
     memcpy(&sd->resp[pos], data, len);
     pos += len;
-    /* CRC16: real CCITT when CMD59 enabled CRC (SdFat verifies);
-     * dummy 0x0000 otherwise (hosts in no-CRC mode don't read it). */
-    uint16_t crc = sd->crc_on ? sd_crc16(data, len) : 0;
+    /* CRC16: always the real CCITT over the data. Real cards append
+     * it whether or not the host sent CMD59; CMD59 only governs CRC
+     * checking/generation expectations on the host side. Gating on
+     * crc_on (set only by CMD59) sent 0x0000 to frank-sdk's driver,
+     * which verifies CRC16 on every read block but never issues
+     * CMD59 — every CMD17/18 read then failed its CRC check and
+     * FatFs mount saw NOT_READY (frank-c64 OL "mount FAILED (1)").
+     * Hosts that ignore CRCs clock these two bytes and discard them,
+     * so always-real CRC is safe for them too. */
+    uint16_t crc = sd_crc16(data, len);
     sd->resp[pos++] = (uint8_t)(crc >> 8);
     sd->resp[pos++] = (uint8_t)(crc & 0xFF);
     sd->resp_len = pos;
@@ -548,11 +555,75 @@ uint8_t sdcard_spi_xfer(void *ctx, uint8_t mosi) {
 static int sd_cs_pin = -1;
 static int sd_cs_level = 1;
 static sdcard_t *sd_watch_card;
+static int sd_cs_override = -1;
+/* PIO-SPI bridge response rings (per PIO block/SM; bounds mirror
+ * pio.h PIO_NUM_BLOCKS/PIO_NUM_SM). Written by sdcard_pio_bridge_tx
+ * (one response byte per forwarded TX byte, in order) and drained by
+ * sdcard_pio_bridge_rx from the RXF read path in pio.c; the SM's own
+ * pin-clocked RX FIFO words are discarded there to keep it flowing. */
+#define SD_PIO_RING_SIZE 64
+#define SD_PIO_NUM_BLOCKS 3
+#define SD_PIO_NUM_SM 4
+typedef struct {
+    uint8_t buf[SD_PIO_RING_SIZE];
+    uint32_t head;  /* next write */
+    uint32_t tail;  /* next read */
+    uint32_t count;
+} sd_pio_ring_t;
+static sd_pio_ring_t sd_pio_rings[SD_PIO_NUM_BLOCKS][SD_PIO_NUM_SM];
+void sdcard_pio_bridge_reset(void) {
+    memset(sd_pio_rings, 0, sizeof(sd_pio_rings));
+}
+int sdcard_pio_bridge_attached(void) { return sd_watch_card != NULL; }
+static int sd_pio_idx_ok(int pio_num, int sm_num) {
+    return pio_num >= 0 && pio_num < SD_PIO_NUM_BLOCKS &&
+           sm_num >= 0 && sm_num < SD_PIO_NUM_SM;
+}
+int sdcard_pio_bridge_tx(int pio_num, int sm_num, uint8_t byte) {
+    if (!sd_watch_card || !sd_pio_idx_ok(pio_num, sm_num)) return 0;
+    if (!sd_watch_card->cs_active) return 0;
+    uint8_t resp = sdcard_spi_xfer(sd_watch_card, byte);
+    if (sd_trace_on()) fprintf(stderr, "[SD-PIO] tx 0x%02x -> 0x%02x\n", byte, resp);
+    sd_pio_ring_t *r = &sd_pio_rings[pio_num][sm_num];
+    if (r->count >= SD_PIO_RING_SIZE) { /* drop oldest: stream already lost sync */
+        r->tail = (r->tail + 1) % SD_PIO_RING_SIZE;
+        r->count--;
+    }
+    r->buf[r->head] = resp;
+    r->head = (r->head + 1) % SD_PIO_RING_SIZE;
+    r->count++;
+    return 1;
+}
+int sdcard_pio_bridge_rx(int pio_num, int sm_num, uint8_t *out) {
+    if (!sd_watch_card || !out || !sd_pio_idx_ok(pio_num, sm_num)) return 0;
+    sd_pio_ring_t *r = &sd_pio_rings[pio_num][sm_num];
+    if (r->count == 0) return 0;
+    *out = r->buf[r->tail];
+    r->tail = (r->tail + 1) % SD_PIO_RING_SIZE;
+    r->count--;
+    return 1;
+}
+int sdcard_pio_bridge_cs_active(void) {
+    return sd_watch_card && sd_watch_card->cs_active;
+}
+int sdcard_pio_bridge_rx_count(int pio_num, int sm_num) {
+    if (!sd_watch_card || !sd_pio_idx_ok(pio_num, sm_num)) return 0;
+    return (int)sd_pio_rings[pio_num][sm_num].count;
+}
+void sdcard_watch_set_pin(int pin) {
+    sd_cs_override = pin;
+    if (pin >= 0) sd_cs_pin = pin;
+}
 void sdcard_watch_attach(sdcard_t *sd) {
     const char *e = getenv("PICOEMU_SD_CS");
-    sd_cs_pin = e ? atoi(e) : 10;
+    sd_cs_pin = sd_cs_override >= 0 ? sd_cs_override : (e ? atoi(e) : 10);
     sd_cs_level = 1;
     sd_watch_card = sd;
+    sdcard_pio_bridge_reset();
+}
+void sdcard_watch_detach(void) {
+    sd_watch_card = NULL;
+    sdcard_pio_bridge_reset();
 }
 void sdcard_gpio_hook(uint32_t eff_pins) {
     if (!sd_watch_card || sd_cs_pin < 0 || sd_cs_pin > 47) return;
@@ -568,6 +639,10 @@ void sdcard_spi_cs(void *ctx, int cs_active) {
     sdcard_t *sd = (sdcard_t *)ctx;
     if (sd_trace_on()) fprintf(stderr, "[SD-CS] %s state=%d wpos=%d resp=%d/%d cmdpos=%d wr_addr=%u\n", cs_active?"assert":"deassert", sd->state, sd->wr_pos, sd->resp_pos, sd->resp_len, sd->cmd_pos, sd->wr_addr);
     sd->cs_active = cs_active;
+
+    /* PIO-SPI bridge: a CS edge starts/ends a transaction — drop any
+     * queued bridge responses so the next select starts byte-aligned. */
+    sdcard_pio_bridge_reset();
 
     if (!cs_active) {
         /* CS deasserted: reset command state (L24: also drop out of any

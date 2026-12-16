@@ -1426,19 +1426,36 @@ void trng_write(uint32_t offset, uint32_t val) {
 static uint32_t sha256_h[8];
 static uint32_t sha256_w[16];
 static int sha256_nw = 0;
-static uint32_t sha256_csr = SHA256_CSR_WDATA_RDY;
+static uint32_t sha256_csr = SHA256_CSR_RESET_VALUE;
 static int sha256_bswap = 1;
+/* Byte/halfword WDATA assembly (datasheet: WDATA supports word, halfword
+ * and byte writes in little-endian order; transfers must not be mixed
+ * within a block). */
+static uint32_t sha256_partial_word = 0;
+static int sha256_partial_bytes = 0;
 
-void sha256_init(void) {
-    /* Initial hash values (fractional parts of square roots of primes) */
+/* CSR.START (datasheet): initialise SUMx to the IVs, clear counters,
+ * immediately force WDATA_RDY and SUM_VLD high. BSWAP/DMA_SIZE are RW
+ * configuration and retain their values; the START bit itself is
+ * self-clearing (reads 0). */
+static void sha256_pulse_start(void) {
     sha256_h[0] = 0x6a09e667; sha256_h[1] = 0xbb67ae85;
     sha256_h[2] = 0x3c6ef372; sha256_h[3] = 0xa54ff53a;
     sha256_h[4] = 0x510e527f; sha256_h[5] = 0x9b05688c;
     sha256_h[6] = 0x1f83d9ab; sha256_h[7] = 0x5be0cd19;
     sha256_nw = 0;
-    /* START forces WDATA_RDY and SUM_VLD high (silicon behavior). */
-    sha256_csr = SHA256_CSR_WDATA_RDY | SHA256_CSR_SUM_VLD;
+    sha256_partial_word = 0;
+    sha256_partial_bytes = 0;
+    sha256_csr |= SHA256_CSR_WDATA_RDY | SHA256_CSR_SUM_VLD;
+    sha256_csr &= ~SHA256_CSR_START;
+}
+
+void sha256_init(void) {
+    /* Power-on/reset state: full CSR reset value (BSWAP=1, DMA_SIZE=word,
+     * SUM_VLD=1, WDATA_RDY=1), digest state at the IVs. */
     sha256_bswap = 1;
+    sha256_csr = SHA256_CSR_RESET_VALUE;
+    sha256_pulse_start();
 }
 
 static uint32_t sha256_rotr(uint32_t x, int n) {
@@ -1493,31 +1510,65 @@ uint32_t sha256_read(uint32_t offset) {
     return 0;
 }
 
+/* Commit one assembled 32-bit message word (BSWAP applied here, at the
+ * point the word is committed to the message scheduler). The 16th word
+ * runs the block; SUM_VLD goes low on the first word of a block and
+ * high again on completion (datasheet). */
+static void sha256_push_word(uint32_t raw) {
+    if (sha256_nw >= 16) {
+        sha256_csr |= SHA256_CSR_ERR_WDATA_NOT_RDY;
+        return;
+    }
+    uint32_t w = raw;
+    if (sha256_bswap)
+        w = ((w >> 24) & 0xFF) | ((w >> 8) & 0xFF00) |
+            ((w << 8) & 0xFF0000) | ((w << 24) & 0xFF000000);
+    if (sha256_nw == 0) sha256_csr &= ~SHA256_CSR_SUM_VLD;
+    sha256_w[sha256_nw++] = w;
+    if (sha256_nw == 16) {
+        sha256_compress_block();
+        sha256_nw = 0;
+        sha256_csr |= SHA256_CSR_SUM_VLD | SHA256_CSR_WDATA_RDY;
+    }
+}
+
+void sha256_wdata_write_sub(uint32_t val, int nbytes) {
+    if (nbytes <= 0 || nbytes > 4) return;
+    uint32_t mask = (nbytes >= 4) ? 0xFFFFFFFFu : ((1u << (8 * nbytes)) - 1u);
+    sha256_partial_word |= (val & mask) << (8 * sha256_partial_bytes);
+    sha256_partial_bytes += nbytes;
+    if (sha256_partial_bytes >= 4) {
+        uint32_t w = sha256_partial_word;
+        sha256_partial_word = 0;
+        sha256_partial_bytes = 0;
+        sha256_push_word(w);
+    }
+}
+
 void sha256_write(uint32_t offset, uint32_t val) {
     offset &= 0xFFF;
     if (offset == SHA256_CSR) {
-        if (val & SHA256_CSR_START) sha256_init();
-        /* BSWAP/DMA_SIZE accepted; ERR bit is W1C */
+        /* RW configuration fields (BSWAP, DMA_SIZE) take the written
+         * value; RO status bits (WDATA_RDY, SUM_VLD) are hardware
+         * driven; ERR_WDATA_NOT_RDY is write-1-to-clear; START is a
+         * self-clearing pulse. Order matters for read-modify-write
+         * sequences (e.g. CSR |= START): configuration written in the
+         * same access is retained across the START pulse. */
+        sha256_csr = (sha256_csr & ~(SHA256_CSR_BSWAP | SHA256_CSR_DMA_SIZE_MASK)) |
+                     (val & (SHA256_CSR_BSWAP | SHA256_CSR_DMA_SIZE_MASK));
+        sha256_bswap = (val & SHA256_CSR_BSWAP) != 0;
         if (val & SHA256_CSR_ERR_WDATA_NOT_RDY)
             sha256_csr &= ~SHA256_CSR_ERR_WDATA_NOT_RDY;
+        if (val & SHA256_CSR_START)
+            sha256_pulse_start();
         return;
     }
     if (offset == SHA256_WDATA) {
-        if (sha256_nw >= 16) {
-            sha256_csr |= SHA256_CSR_ERR_WDATA_NOT_RDY;
-            return;
-        }
-        uint32_t w = val;
-        if (sha256_bswap)
-            w = ((w >> 24) & 0xFF) | ((w >> 8) & 0xFF00) |
-                ((w << 8) & 0xFF0000) | ((w << 24) & 0xFF000000);
-        if (sha256_nw == 0) sha256_csr &= ~SHA256_CSR_SUM_VLD;
-        sha256_w[sha256_nw++] = w;
-        if (sha256_nw == 16) {
-            sha256_compress_block();
-            sha256_nw = 0;
-            sha256_csr |= SHA256_CSR_SUM_VLD;
-        }
+        /* A word write discards any partial byte/halfword assembly
+         * (transfer sizes must not be mixed within a block). */
+        sha256_partial_word = 0;
+        sha256_partial_bytes = 0;
+        sha256_push_word(val);
         return;
     }
 }

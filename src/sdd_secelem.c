@@ -2303,13 +2303,44 @@ static int stsafe_blob_put(stsafe_state_t *s, uint8_t tag,
  *   0x45 patch update command counter, 0x46 patch parent key
  *       usage limit (stsafea_patch.c is a TODO stub returning
  *       STSE_SERVICE_INVALID_PARAMETER for every patch service;
- *       no framing is defined). */
+ *       no framing is defined),
+ *   0x4F RNG mode (enum-only in STSELib dev/1.2.0
+ *       STSAFEA_SUBJECT_TAG_RNG_MODE; no builder/struct on any
+ *       branch checked 2026-12-15).
+ * Expanded re-check 2026-12-15 (beyond the first pass): STSELib
+ * ALL remote heads fetched (dev/1.2.0 bc50e4c, dev_kriss/1.2.0,
+ * feature/1.2.0/vla_removal, feature/pkcs11, feature/
+ * add_thread_safe_guard, feature/parser_fix_and_doc_update,
+ * fix/*; tags still end at v1.1.11, no v1.2.0 tag) — generic
+ * tags gain no struct/builder on any branch; stsafea_patch.c
+ * stays TODO on every dev branch. Deleted-files log over all
+ * history: docs/examples/.DS_Store/.clang-format only, no
+ * deleted code carrying these formats. CATIE STSELib-fork
+ * (zephyr_st-stsafe-a1xx west dep; branches dev/1.2.0,
+ * dev/v1.2.0-auth-refactor, refactor-key-management,
+ * hotfix-0cd2992, doc-ecc-generate-key): patch TODO and
+ * sender-only wrap on all. stsafe-a-sdk (STSELib v1.1.10
+ * submodule) + stse-linux examples: sender-only. AN5435/
+ * AN5762/AN6053 profile notes: no tag structs. Patch records
+ * therefore stay generic blobs (no [offset][data] definition
+ * exists in any searched source — inventing one would be a
+ * second model on top of the generic store).
+ * Acquisition record 2026-12-16 (full text in FEATURES.md):
+ * STSW-SAFEA1-MW / X-CUBE-SAFEA1 / STSW-STSA110-SSL /
+ * X-CUBE-STSE01 zips all sit behind ST's export-control
+ * Request-Software form (~48h email approval); stmcu.jp
+ * dlid=74422 is an SLA0087 license modal behind member login
+ * (url=""); no ST GitHub repo carries them (STM32CubeU5
+ * omits STSAFE_A1xx), and STSELib @ed995ad still defines
+ * these tags enum-only / patch stub-only. Smallest unblock:
+ * human submits the request form at st.com/en/embedded-
+ * software/stsw-safea1-mw.html. */
 static int stsafe_tag_generic(uint8_t tag) {
     switch (tag) {
     case 0x01: case 0x02: case 0x04: case 0x07: case 0x0C:
     case 0x35: case 0x36: case 0x37: case 0x3C: case 0x3F:
     case 0x40: case 0x41: case 0x42: case 0x43: case 0x44: case 0x45:
-    case 0x46:
+    case 0x46: case 0x4F:
         return 1;
     default:
         return 0;
@@ -3574,7 +3605,11 @@ static uint8_t stsafe_execute(stsafe_state_t *s, int ext, uint8_t cmd,
                                    * Record framing follows this model's
                                    * established QUERY 0x11 wire form. */
             if (plen < 3) return STS_INCONSISTENT;
-            if (pl[1] == 0x01) return STS_AC_NOT_SATISFIED;
+            /* Subtag 0x02 (ST number, 9B per STSELib dev/1.2.0
+             * STSAFEA_ST_NUMBER_SIZE) is factory data in the same
+             * combined query (stsafea_query_mask_id_st_number),
+             * rejected on PUT like mask id (2026-12-15). */
+            if (pl[1] == 0x01 || pl[1] == 0x02) return STS_AC_NOT_SATISFIED;
             if (plen != 3 + pl[2]) return STS_INCONSISTENT;
             return stsafe_blob_put(s, tag, pl + 1, plen - 1) == 0
                        ? STS_OK : STS_INCONSISTENT;
@@ -3668,6 +3703,20 @@ static uint8_t stsafe_execute(stsafe_state_t *s, int ext, uint8_t cmd,
         if (pl[0] == 0x11) {      /* product data: [subtag][size][data] */
             if (plen < 2) return STS_INCONSISTENT;
             static const uint8_t mask_id[8] = {'S','T','A','1','2','0',0,0};
+            /* ST number subtag 0x02 (STSELib dev/1.2.0
+             * stsafea_query_mask_id_st_number): [0x02][9][data];
+             * size 9 from STSAFEA_ST_NUMBER_SIZE (the header's
+             * param doc says 7B — the define sizes the frame
+             * element). Factory value is a model constant, like
+             * mask_id above. */
+            static const uint8_t st_number[9] =
+                {'S','T','S','A','F','E','A','1','2'};
+            if (pl[1] == 0x02) {
+                resp[0] = 0x02; resp[1] = 9;
+                memcpy(resp + 2, st_number, 9);
+                *resp_len = 11;
+                return STS_OK;
+            }
             if (pl[1] != 0x01) {
                 /* structured record stored by PUT 0x11 */
                 int bl = 0;
@@ -4022,73 +4071,54 @@ static uint8_t stsafe_execute(stsafe_state_t *s, int ext, uint8_t cmd,
         return STS_ENTRY_NOT_FOUND;
     }
     case 0x0E: { /* WRAP_LOCAL_ENVELOPE: [slot][payload]
-                  * -> AES-CTR-XOR under the slot key (zero IV,
-                  * BE128 counter from 0) || CMAC8(ciphertext).
-                  * MODEL FORMAT — NOT SILICON-COMPATIBLE. Overhead
-                  * is exactly 8 for every payload size, matching
-                  * STSAFEA_WRAP_OVERHEAD_SIZE, and payloads are
-                  * bounded to the STSELib sender range 1..480
-                  * (stsafea_wrap_payload rejects 0 and >480 and
-                  * requires wrapped == payload+8).
-                  * Search trail (2026-12, re-checked): STSELib
-                  * (STMicroelectronics/STSELib @ed995ad + full
-                  * history, 305 commits, tags v1.0.0..v1.1.11;
-                  * services/stsafea/stsafea_wrap_unwrap.c present
-                  * since initial import 80ca750, only formatting +
-                  * 1948b5e payload-size-type fix since) offers only
-                  * the frame sender — no host-side envelope builder
-                  * in any tag. STSAFE-A110 datasheet DS13039 Rev2
-                  * SS3.2/SS4 and STSAFE-A120 DS14609 Rev3 SS2/SS4.5
-                  * say only "AES key wrap algorithm" and that the
-                  * envelope "also contains the MAC of the encrypted
-                  * key"; UM2646 (X-CUBE-SAFEA1) SS2 table says
-                  * "[AES key wrap] algorithm". No octet-level
-                  * envelope is published; AN4999/UM2399 searches
-                  * found no such public manual. First principles:
-                  * RFC 3394 AES-KW requires multiples of 8 (>=16B in
-                  * the RFC) and RFC 5649 KW-with-padding has
-                  * variable 8..15B overhead, so neither satisfies
-                  * the lib's exact +8 for arbitrary 1..480 payloads
-                  * (including the unwrap sender's 8B-minimum/
-                  * zero-payload allowance). A stream-cipher +
-                  * truncated-MAC shape is the only public-evidence-
-                  * consistent family; CTR+CMAC8 is this model's
-                  * concrete (invented) member. Do not expect
-                  * silicon envelopes to unwrap here or vice versa. */
-        if (plen < 2 || plen - 1 > 480) return STS_INCONSISTENT;
+                  * -> RFC 3394 AES Key Wrap under the slot key
+                  * (default IV A6A6A6A6A6A6A6A6).  The legacy
+                  * STSAFE-A middleware documents local-envelope
+                  * payloads as a non-zero multiple of 8 bytes and
+                  * at most 480 bytes; the wrapped size is always
+                  * plaintext+8 (STSAFEA_WRAP_OVERHEAD_SIZE), which
+                  * excludes RFC 5649's variable padding overhead.
+                  * The datasheets' separate-looking MAC wording
+                  * cannot fit beyond KW's 64-bit integrity value
+                  * at this fixed overhead.  No ST-published KW
+                  * test vector or explicit IV statement was found;
+                  * an alternative-IV form under RFC 3394 section
+                  * 2.2.3.2 therefore remains the one residual
+                  * interoperability uncertainty.  The 8-byte
+                  * legacy lower bound is outside RFC 3394's
+                  * n>=2 input rule, so it stays rejected until a
+                  * hardware vector establishes silicon's n=1 rule.
+                  * The modern STSELib sender accepts some sizes
+                  * outside these legacy silicon bounds; sender
+                  * laxness does not redefine the chip command. */
+        if (plen < 2 || plen - 1 > 480 || ((plen - 1) % 8) != 0)
+            return STS_INCONSISTENT;
         stsafe_sym_t *sy = pl[0] <= 7 ? &s->sym[pl[0]] : NULL;
         if (!sy || !sy->valid) return STS_KEY_NOT_FOUND;
         {
-            aes_ctx_t ac;
-            uint8_t ctr0[16] = {0};
-            uint8_t full[16];
-            if (aes_key_setup(&ac, sy->key, sy->klen) < 0) return STS_WRONG_KEY_TYPE;
-            se_aes_ctr_crypt(&ac, ctr0, pl + 1, plen - 1, resp);
-            aes_cmac(sy->key, sy->klen, resp, plen - 1, full);
-            memcpy(resp + (plen - 1), full, 8);
-            *resp_len = (plen - 1) + 8;
+            int dlen = plen - 1;
+            if (dlen < 16) return STS_INCONSISTENT;
+            if (!se_aes_kw_wrap(sy->key, sy->klen, pl + 1, dlen, resp))
+                return STS_WRONG_KEY_TYPE;
+            *resp_len = dlen + 8;
             return STS_OK;
         }
     }
     case 0x0F: { /* UNWRAP_LOCAL_ENVELOPE: [slot][wrapped]
-                  * Model envelope inverse of WRAP above (see its
-                  * search trail): wrapped length 8..488 per the
-                  * STSELib sender (STSAFEA_WRAP_MAX_WRAPPED_PAYLOAD_
-                  * SIZE = 480+8); CMAC8 mismatch -> STS_INCONSISTENT. */
+                  * Inverse RFC 3394 AES-KW above.  Legacy silicon
+                  * bounds are multiples of 8 from 16 to 488 bytes;
+                  * failure of KW integrity classification uses
+                  * STS_INCONSISTENT because ST publishes no
+                  * command-specific integrity-failure status. */
         if (plen < 2) return STS_INCONSISTENT;
         stsafe_sym_t *sy = pl[0] <= 7 ? &s->sym[pl[0]] : NULL;
         if (!sy || !sy->valid) return STS_KEY_NOT_FOUND;
-        if (plen - 1 < 8 || plen - 1 > 488) return STS_INCONSISTENT;
+        if (plen - 1 < 24 || plen - 1 > 488 || ((plen - 1) % 8) != 0)
+            return STS_INCONSISTENT;
         {
-            int clen = plen - 1 - 8;
-            uint8_t full[16];
-            aes_ctx_t ac;
-            uint8_t ctr0[16] = {0};
-            aes_cmac(sy->key, sy->klen, pl + 1, clen, full);
-            if (memcmp(full, pl + 1 + clen, 8) != 0) return STS_INCONSISTENT;
-            if (aes_key_setup(&ac, sy->key, sy->klen) < 0) return STS_WRONG_KEY_TYPE;
-            se_aes_ctr_crypt(&ac, ctr0, pl + 1, clen, resp);
-            *resp_len = clen;
+            if (!se_aes_kw_unwrap(sy->key, sy->klen, pl + 1, plen - 1, resp))
+                return STS_INCONSISTENT;
+            *resp_len = (plen - 1) - 8;
             return STS_OK;
         }
     }
@@ -4110,7 +4140,21 @@ static uint8_t stsafe_execute(stsafe_state_t *s, int ext, uint8_t cmd,
                   * (ST25DV-I2C energy harvesting). Whether silicon
                   * takes the raw block, the nonces, or derives
                   * 1.0/1.1 keys internally is unpublished; this
-                  * model must not be assumed interoperable. */
+                  * model must not be assumed interoperable.
+                   * Expanded re-check 2026-12-15: pickaxe
+                   * 'DERIVE_LORA' hits only STSELib's initial
+                   * import across all heads/tags; old
+                   * STM32CubeExpansion_STSAFE-A1xx v2.3.5 grep
+                   * (2019 community post) found stsafe_a_lora
+                   * only in the binary .chm + Doxyfile EXCLUDE;
+                   * stsafe-a-sdk/stse-linux/Zephyr/wolfSSL/
+                   * mbed examples contain no LoRa builder.
+                   * Re-verified 2026-12-16 on STSELib @ed995ad
+                   * (enum + timings name only, no builder) and
+                   * against the gated-middleware acquisition
+                   * record in FEATURES.md: the 2019 Wrapper
+                   * tree's stsafe_a_lora.c remains the only
+                   * known host builder and is license-gated. */
         if (plen != 17) return STS_INCONSISTENT;
         stsafe_sym_t *sy = pl[0] <= 7 ? &s->sym[pl[0]] : NULL;
         if (!sy || !sy->valid) return STS_KEY_NOT_FOUND;
@@ -4143,7 +4187,29 @@ static uint8_t stsafe_execute(stsafe_state_t *s, int ext, uint8_t cmd,
                   * its sessions are host-session only). AN4999/
                   * AN4837 provisioning-appnote searches found no
                   * public envelope format. The ECDH framing here is
-                  * retained only as a pinned roundtrip model. */
+                  * retained only as a pinned roundtrip model.
+                   * Symmetry check 2026-12-15: the host-session
+                   * KDF modelled here (host MAC/cipher keys
+                   * direct, counter subject block) is the legacy
+                   * pairing session, not a service-session KDF;
+                   * grep for service-session/base-key derivation
+                   * across STSELib main+dev/1.2.0 finds only
+                   * host/volatile-KEK sessions and DERIVE_KEYS.
+                   * No searched source (STSELib all heads,
+                   * CATIE fork, stsafe-a-sdk, stse-linux,
+                   * Zephyr, wolfSSL, TF-M/PSA UM2851 scope)
+                   * publishes the service-session KDF/MAC/
+                   * cipher/IV, so the silicon path cannot be
+                   * implemented without inventing it; ECDH
+                   * model kept as the documented fallback.
+                   * Re-verified 2026-12-16: STSELib @ed995ad
+                   * still has no envelope-session builder; the
+                   * old A1xx middleware (third-party mirror,
+                   * read-only) exposes only the
+                   * STSAFEA_SESSION_ENVELOPE 0x03 session-type
+                   * constant, no StartEnvelopeSession/KDF.
+                   * Gates/acquisition record: see FEATURES.md
+                   * "Acquisition attempt" (2026-12-16). */
         if (plen < 1 + 2 + 32 + 2 + 32 + 16) return STS_INCONSISTENT;
         {
             int o = 1;      /* repr */

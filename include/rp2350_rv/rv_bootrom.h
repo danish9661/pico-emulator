@@ -56,7 +56,9 @@
 #define RV_ROM_FN_GET_SYS_INFO        0x043C
 #define RV_ROM_FN_REBOOT              0x0440
 #define RV_ROM_FN_SET_STACK           0x0444
-#define RV_ROM_FN_LAST                0x0448
+#define RV_ROM_FN_GET_PARTITION_TABLE_INFO 0x0448
+#define RV_ROM_FN_LOAD_PARTITION_TABLE     0x044C
+#define RV_ROM_FN_LAST                0x0450
 
 /* RP2350 table lookup flags */
 #define RV_ROM_RT_FLAG_FUNC_RISCV      0x0001
@@ -65,8 +67,11 @@
 
 /* RP2350 bootrom error codes */
 #define RV_BOOTROM_OK                     0
+#define RV_BOOTROM_ERROR_NO_DATA         -3
 #define RV_BOOTROM_ERROR_INVALID_ARG     -5
+#define RV_BOOTROM_ERROR_INSUFFICIENT_RESOURCES -9
 #define RV_BOOTROM_ERROR_BUFFER_TOO_SMALL -13
+#define RV_BOOTROM_ERROR_NOT_FOUND       -17
 
 /* ROM function/data table codes (matches Pico SDK bootrom_constants.h) */
 #define RV_ROM_TABLE_CODE(c1, c2)     ((uint32_t)(c1) | ((uint32_t)(c2) << 8))
@@ -80,6 +85,8 @@
 #define RV_ROM_CODE_BOOTROM_STATE_RESET   RV_ROM_TABLE_CODE('S', 'R')
 #define RV_ROM_CODE_SET_BOOTROM_STACK     RV_ROM_TABLE_CODE('S', 'S')
 #define RV_ROM_CODE_GET_SYS_INFO          RV_ROM_TABLE_CODE('G', 'S')
+#define RV_ROM_CODE_GET_PARTITION_TABLE_INFO RV_ROM_TABLE_CODE('G', 'P')
+#define RV_ROM_CODE_LOAD_PARTITION_TABLE     RV_ROM_TABLE_CODE('L', 'P')
 #define RV_ROM_DATA_SOFTWARE_GIT_REVISION RV_ROM_TABLE_CODE('G', 'R')
 #define RV_ROM_DATA_FLASH_DEVINFO16_PTR   RV_ROM_TABLE_CODE('F', 'D')
 

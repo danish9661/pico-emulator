@@ -523,26 +523,37 @@ uint32_t trng_read(uint32_t offset);
 void trng_write(uint32_t offset, uint32_t val);
 void trng_init(void);
 
-/* SHA-256 accelerator (base 0x400F8000):
- *   0x00 CSR (BSWAP[0], DMA_SIZE[2:1], ERR_WDATA_NOT_RDY[4] W1C,
- *            SUM_VLD[1] RO, WDATA_RDY[0] RO, START[31] WO),
- *   0x04 WDATA (16 message words, then digest runs),
- *   0x08-0x24 SUM0-7 (digest, valid when SUM_VLD).
+/* SHA-256 accelerator (base 0x400F8000), RP2350 datasheet §SHA-256 /
+ * SDK hardware/regs/sha256.h (CSR reset value 0x00001206):
+ *   0x00 CSR: START[0] SC (write 1 = new hash; reads 0),
+ *            WDATA_RDY[1] RO, SUM_VLD[2] RO,
+ *            ERR_WDATA_NOT_RDY[4] WC (write 1 to clear),
+ *            DMA_SIZE[9:8] RW (0=byte, 1=half, 2=word; DREQ pacing),
+ *            BSWAP[12] RW (byte-swap committed words; reset 1),
+ *   0x04 WDATA (16 message words, then digest runs; byte/halfword
+ *            writes assemble little-endian into words),
+ *   0x08-0x24 SUM0-7 (digest words, valid when SUM_VLD).
  * Model: real SHA-256 over each 512-bit block (host computed); digest
  * accumulates across blocks until START re-initialises (silicon behavior
- * for multi-block messages via repeated WDATA writes). */
+ * for multi-block messages via repeated WDATA writes). The 57-cycle
+ * WDATA_RDY-low busy window after a block is not modelled (completion
+ * is instantaneous), so RDY/SUM_VLD rise together. */
 #define SHA256_BASE 0x400F8000
 #define SHA256_SIZE 0x28
 #define SHA256_CSR       0x00
 #define SHA256_WDATA     0x04
 #define SHA256_SUM0      0x08
-#define SHA256_CSR_WDATA_RDY (1u << 0)
-#define SHA256_CSR_SUM_VLD   (1u << 1)
+#define SHA256_CSR_START     (1u << 0)
+#define SHA256_CSR_WDATA_RDY (1u << 1)
+#define SHA256_CSR_SUM_VLD   (1u << 2)
 #define SHA256_CSR_ERR_WDATA_NOT_RDY (1u << 4)
-#define SHA256_CSR_START     (1u << 31)
+#define SHA256_CSR_DMA_SIZE_MASK (3u << 8)
+#define SHA256_CSR_BSWAP     (1u << 12)
+#define SHA256_CSR_RESET_VALUE 0x1206u
 int  sha256_match(uint32_t addr);
 uint32_t sha256_read(uint32_t offset);
 void sha256_write(uint32_t offset, uint32_t val);
+void sha256_wdata_write_sub(uint32_t val, int nbytes);
 void sha256_init(void);
 
 /* OTP (One-Time Programmable): erased 0xFF, write-once (AND) bits. */

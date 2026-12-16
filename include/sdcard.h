@@ -83,8 +83,23 @@ typedef struct {
 int sdcard_init(sdcard_t *sd, const char *path, size_t size);
 /* CS GPIO watch (call at attach; hook from gpio effective-pin changes) */
 void sdcard_watch_attach(sdcard_t *sd);
+void sdcard_watch_detach(void);
+void sdcard_watch_set_pin(int pin); /* -sdcard-cs override; -1 clears */
 void sdcard_gpio_hook(uint32_t eff_pins);
 int  sdcard_watch_pin(void);
+
+/* PIO-SPI bridge: pico_shared's tf_card can drive the SD card from a
+ * PIO state machine running the SDK spi_cpha0 program (PIO TX FIFO
+ * bytes out, RX FIFO bytes in) instead of a PL022 bus. pio.c snoops
+ * TXF pushes / RXF reads on SMs whose register+instruction shape
+ * matches that program and forwards bytes here; the card's CS level
+ * still comes from the GPIO watch above. */
+int sdcard_pio_bridge_attached(void);
+int sdcard_pio_bridge_tx(int pio_num, int sm_num, uint8_t byte);
+int sdcard_pio_bridge_rx(int pio_num, int sm_num, uint8_t *out);
+int sdcard_pio_bridge_rx_count(int pio_num, int sm_num);
+int sdcard_pio_bridge_cs_active(void);
+void sdcard_pio_bridge_reset(void);
 
 /* Cleanup and flush to file */
 void sdcard_cleanup(sdcard_t *sd);

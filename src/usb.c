@@ -724,13 +724,93 @@ static void usb_cdc_rx_drain(void) {
  * complete armed buffers from the class backend queues. CDC bulk is
  * handled by usb_handle_cdc/usb_cdc_rx_drain above. EPn buffer addr
  * comes from EP_CTRL (dpram offset, 64B aligned), LEN from BUF_CTRL. */
+/* Guest-as-host async ("interrupt") endpoint address registers
+ * ADDR_ENDP1..15 (offsets 0x04..0x3C): TinyUSB's rp2040/rp2350 HCD
+ * programs one slot per non-control endpoint (device addr [6:0],
+ * endpoint [19:16], INTEP_DIR bit25 = OUT). Pump matching below keys
+ * off these; kept out of usb_state_t (save-state stable). */
+static uint32_t gh_addr_endp[15];
+
+/* Guest-as-host async IN delivery: TinyUSB HCD opens EP1+ as async
+ * endpoints whose control/buffer-control live in the host DPRAM
+ * int_ep areas (int_ep_ctrl @0x008, int_ep_buffer_ctrl @0x088, data
+ * buffers inside epx_data @0x180+), NOT the device-mode EPn slots
+ * the registry loop below scans. For each armed async IN slot
+ * (AVAILABLE set, FULL clear = RX arming), pull a report from the
+ * class backend and complete it RX-style (FULL set, LEN=n,
+ * BUFF_STATUS bit (slot+1)*2 = IEPn IN per hcd_rp2040.c). */
+static void usbhost_pump_guesthost_async(void) {
+    if (!usbhost_guesthost_active()) return;
+    /* Pace deliveries to the endpoint's bInterval (10 ms FS frames
+     * for our keyboard): on hardware the host polls EP1 at that
+     * interval, so a press report remains the latest report for a
+     * whole guest frame and edge detection in the guest app sees it.
+     * Delivering press+release back-to-back inside one guest frame
+     * (possible here because usb_step runs per guest instruction)
+     * coalesces them -- the app only ever observes the release. */
+    {
+        static uint64_t gh_last_deliver;
+        uint64_t iv = 10000ull * (timing_config.cycles_per_us
+                                  ? timing_config.cycles_per_us : 1);
+        if (global_cycle_count - gh_last_deliver < iv) return;
+        gh_last_deliver = global_cycle_count;
+    }
+    for (int slot = 0; slot < 15; slot++) {
+        uint32_t bc_off = 0x088 + slot * 8;
+        uint32_t bc = dpram_read32(bc_off);
+        if (!(bc & USB_BUF_CTRL_AVAILABLE)) continue;
+        if (bc & USB_BUF_CTRL_FULL) continue; /* RX arms FULL=0 */
+        uint32_t ec = dpram_read32(0x008 + slot * 8);
+        if (!(ec & (1u << 31))) continue; /* EP_CTRL_ENABLE */
+        uint32_t reg = gh_addr_endp[slot];
+        int epnum = (int)((reg >> 16) & 0xF);
+        int is_out = (reg >> 25) & 1;
+        if (!epnum || is_out) continue;
+        int cls = -1;
+        int ep_count = usbhost_ep_count_get();
+        for (int i = 0; i < ep_count; i++) {
+            int en, ein, ex, ec2;
+            if (usbhost_ep(i, &en, &ein, &ex, &ec2) && en == epnum && ein) {
+                cls = ec2;
+                break;
+            }
+        }
+        if (cls < 0 || cls == 0x08 || cls == 0x0A) continue;
+        uint32_t buf_addr = ec & 0xFFC0;
+        if (!buf_addr || buf_addr >= USBCTRL_DPRAM_SIZE) continue;
+        int cap = (int)(bc & USB_BUF_CTRL_LEN_MASK);
+        if (cap <= 0) cap = 64;
+        if (buf_addr + (uint32_t)cap > USBCTRL_DPRAM_SIZE)
+            cap = (int)(USBCTRL_DPRAM_SIZE - buf_addr);
+        int n = usbhost_ep_in(epnum, cls, &usb_state.dpram[buf_addr], cap);
+        { static int atr = -1; if (atr < 0) atr = getenv("PICOEMU_USB_TRACE") ? 1 : 0;
+          if (atr) fprintf(stderr, "[USB-GH-EP1] slot=%d ep=%d cls=%02x bc=%08x ec=%08x buf=%03x n=%d\n",
+                           slot, epnum, cls, bc, ec, buf_addr, n); }
+        if (n < 0) continue;
+        bc = (bc & ~(USB_BUF_CTRL_AVAILABLE | USB_BUF_CTRL_FULL |
+                     USB_BUF_CTRL_LEN_MASK)) |
+             USB_BUF_CTRL_FULL | ((uint32_t)n & USB_BUF_CTRL_LEN_MASK);
+        dpram_write32(bc_off, bc);
+        usb_state.buff_status |= (1u << ((slot + 1) * 2));
+        usb_fire_irq();
+    }
+}
+
 static void usbhost_pump(void) {
+    usbhost_pump_guesthost_async();
     int ep_count = usbhost_ep_count_get();
     for (int i = 0; i < ep_count; i++) {
         int epnum, is_in, xfer, cls;
         if (!usbhost_ep(i, &epnum, &is_in, &xfer, &cls)) continue;
         if (epnum == 0) continue;
         if (cls == 0x0A) continue; /* CDC data: stdio bridge owns it */
+        /* Guest-as-host keyboard: the async pump above owns these
+         * endpoints (host int_ep DPRAM layout). The legacy slots
+         * coincide numerically (EPn IN buf_ctrl 0x080+ep*8 == int_ep
+         * slot ep-1), so without this skip both paths would race to
+         * answer the same arming -- and the unpaced legacy path would
+         * coalesce press+release inside one guest frame. */
+        if (usbhost_guesthost_active()) continue;
         uint32_t bc_off = USB_DPRAM_BUF_CTRL + epnum * 8 + (is_in ? 0 : 4);
         uint32_t bc = dpram_read32(bc_off);
         if (cls == 0x08) {
@@ -924,6 +1004,177 @@ static void usbhost_pump(void) {
     }
 }
 
+/* Guest-as-host virtual boot-keyboard device (TinyUSB tuh guests,
+ * driven by -usb-keys): when the guest firmware is the USB host it
+ * never pulls up, so the emulator-as-host enumeration above stays in
+ * WAIT_PULLUP and its EP0 traffic is unanswered -- tuh enumeration
+ * stalled at port reset and scripted keys never reached the guest.
+ * This poller answers guest-written EP0 SETUP packets with the
+ * usbdev.c virtual-keyboard descriptors and completes the
+ * DATA/STATUS stages in the same buffer-completion idiom the pump
+ * uses for guest-host transfers. Gated on -usb-keys being supplied
+ * and on a strict SETUP whitelist so guest-as-device firmware (which
+ * arms EP0 OUT awaiting *our* setup token, buffer contents stale)
+ * is not mistaken for a host. */
+static int gh_ep0_state; /* 0 idle, 1 data_in, 2 status_in, 3 data_out, 4 status_out */
+static uint8_t gh_resp[128];
+static int gh_resp_len;
+static int gh_connected;
+
+static int gh_setup_plausible(const uint8_t *s) {
+    uint8_t bm = s[0], breq = s[1];
+    uint16_t wlen = s[6] | (s[7] << 8);
+    if ((bm & 0x60) == 0x00) {
+        switch (breq) {
+            case 5: case 9: case 11: return !(bm & 0x80);
+            case 6: return (bm & 0x80) && wlen >= 8;
+            case 8: case 10: case 12: return (bm & 0x80);
+            case 0: return (bm & 0x80) && wlen >= 2 && wlen <= 2;
+            default: return 0;
+        }
+    }
+    if ((bm & 0x60) == 0x20) {
+        if (bm & 0x80) return breq == 1 || breq == 2 || breq == 3;
+        return breq == 9 || breq == 10 || breq == 11;
+    }
+    return 0;
+}
+
+static void usb_guesthost_ep0_poll(void) {
+    if (!usbhost_keys_enabled()) return;
+    /* Guest-host attach: TinyUSB hcd enters host mode via
+     * MAIN_CTRL.HOST_NDEVICE (its SIE_CTRL_BASE carries no RESET_BUS;
+     * hcd_port_reset is a no-op in the rp2040 hcd). On HW the attached
+     * device's pullup then raises INTR.HOST_CONN_DIS with
+     * SIE_STATUS.SPEED set; the guest ISR attaches and W1C-clears
+     * SPEED. Present our keyboard as a full-speed device once. */
+    if (!gh_connected && ((usb_state.sie_ctrl & USB_SIE_CTRL_RESET_BUS) ||
+                          (usb_state.main_ctrl & USB_MAIN_CTRL_HOST_NDEVICE))) {
+        gh_connected = 1;
+        gh_ep0_state = 0;
+        usb_state.sie_status |= USB_SIE_CONNECTED | USB_SIE_STATUS_SPEED_FULL;
+        usb_state.intf |= USB_INTR_HOST_CONN_DIS;
+        usb_fire_irq();
+    } else if (gh_connected) {
+        /* SIE_STATUS.SPEED/CONNECTED are RO status on HW (the guest
+         * ISR's W1C of SPEED is a no-op there); keep presenting the
+         * attached full-speed device. The ISR's W1C write is handled
+         * in the SIE_STATUS write path, which drops HOST_CONN_DIS. */
+        usb_state.sie_status |= USB_SIE_CONNECTED | USB_SIE_STATUS_SPEED_FULL;
+    }
+
+    uint32_t out_bc = dpram_read32(USB_DPRAM_BUF_CTRL + 4);
+    uint32_t in_bc = dpram_read32(USB_DPRAM_BUF_CTRL);
+    int out_armed = (out_bc & USB_BUF_CTRL_AVAILABLE) && !(out_bc & USB_BUF_CTRL_FULL);
+    int in_armed = (in_bc & USB_BUF_CTRL_AVAILABLE) != 0;
+
+    switch (gh_ep0_state) {
+    case 0: { /* idle: guest host starts a SETUP stage.
+               * TinyUSB hcd_rp2040 drives it via SIE_CTRL
+               * SEND_SETUP|START_TRANS with the packet at DPRAM[0],
+               * completing via TRANS_COMPLETE; other hcds arm EP0 OUT. */
+        static int gh_prev_combo;
+        int combo = (usb_state.sie_ctrl & USB_SIE_CTRL_SEND_SETUP) &&
+                    (usb_state.sie_ctrl & USB_SIE_CTRL_START_TRANS);
+        if (combo && !gh_prev_combo) {
+            uint8_t setup[8];
+            memcpy(setup, &usb_state.dpram[USB_DPRAM_SETUP], 8);
+            if (gh_setup_plausible(setup)) {
+                { static int gh_tr = -1;
+                  if (gh_tr < 0) gh_tr = getenv("PICOEMU_USB_TRACE") ? 1 : 0;
+                  if (gh_tr) fprintf(stderr, "[USB-GH] setup(sie) bm=%02x req=%02x val=%04x len=%d\n",
+                      setup[0], setup[1], setup[2] | (setup[3] << 8),
+                      setup[6] | (setup[7] << 8)); }
+                int stage = usbhost_guesthost_setup(setup, gh_resp, &gh_resp_len);
+                if (gh_resp_len > 64) gh_resp_len = 64;
+                usb_state.sie_status |= USB_SIE_TRANS_COMPLETE;
+                usb_fire_irq();
+                gh_ep0_state = stage == 1 ? 1 : stage == 2 ? 3 : 2;
+            }
+        }
+        gh_prev_combo = combo;
+        if (gh_ep0_state == 0 && out_armed) {
+            uint8_t setup[8];
+            memcpy(setup, &usb_state.dpram[USB_DPRAM_EP0_BUF], 8);
+            if (!gh_setup_plausible(setup))
+                memcpy(setup, &usb_state.dpram[USB_DPRAM_SETUP], 8);
+            if (gh_setup_plausible(setup)) {
+                { static int gh_tr = -1;
+                  if (gh_tr < 0) gh_tr = getenv("PICOEMU_USB_TRACE") ? 1 : 0;
+                  if (gh_tr) fprintf(stderr, "[USB-GH] setup bm=%02x req=%02x val=%04x len=%d\n",
+                      setup[0], setup[1], setup[2] | (setup[3] << 8),
+                      setup[6] | (setup[7] << 8)); }
+                int stage = usbhost_guesthost_setup(setup, gh_resp, &gh_resp_len);
+                if (gh_resp_len > 64) gh_resp_len = 64;
+                usb_complete_ep0_out(setup, 8); /* consume SETUP stage */
+                gh_ep0_state = stage == 1 ? 1 : stage == 2 ? 3 : 2;
+            }
+        }
+        break;
+    }
+    /* TinyUSB's rp2040 HCD drives EP0 through the single shared EPX
+     * endpoint (epx_ctrl/epx_buf_ctrl in DPRAM, data at epx_data[0]=
+     * USB_DPRAM_EP0_BUF), for BOTH directions -- there is no separate
+     * device-mode EP0 OUT buffer (0x084) on the host path. Completion
+     * semantics are direction-opposite (rp2040_usb.c sync_ep_buffer):
+     * RX (device->host) completes with FULL set; TX (host->device)
+     * completes with FULL clear and LEN = bytes sent. Arming is the
+     * same AVAILABLE bit in the EPX buf_ctrl low halfword either way,
+     * distinguished by SIE_CTRL RECEIVE_DATA/SEND_DATA + our stage. */
+    case 1: /* data IN (RX): guest arms EPX, we stage the response */
+        if (in_armed) {
+            uint32_t bc = in_bc;
+            /* Host EPX data buffer: usb_host_dpram_t epx_data[] starts
+             * at DPRAM+0x180 (device-mode EP0 buf_a at 0x100 is a
+             * different layout). Staging at 0x100 left the guest
+             * copying zeros -- bMaxPacketSize0 read as 0 and every
+             * subsequent EP0 transfer armed with LEN=0. */
+            memcpy(&usb_state.dpram[0x180], gh_resp, gh_resp_len);
+            bc = (bc & ~(USB_BUF_CTRL_AVAILABLE | USB_BUF_CTRL_LEN_MASK)) |
+                 USB_BUF_CTRL_FULL | ((uint32_t)gh_resp_len & USB_BUF_CTRL_LEN_MASK);
+            dpram_write32(USB_DPRAM_BUF_CTRL, bc);
+            usb_state.buff_status |= (1u << 0);
+            usb_fire_irq();
+            gh_ep0_state = 4;
+        }
+        break;
+    case 2: /* status IN (RX zero-length): complete with FULL set */
+        if (in_armed) {
+            uint32_t bc = (in_bc & ~(USB_BUF_CTRL_AVAILABLE |
+                                     USB_BUF_CTRL_LEN_MASK)) |
+                          USB_BUF_CTRL_FULL;
+            dpram_write32(USB_DPRAM_BUF_CTRL, bc);
+            usb_state.buff_status |= (1u << 0);
+            usb_fire_irq();
+            gh_ep0_state = 0;
+        }
+        break;
+    case 3: /* data OUT (TX): consume EPX packet, FULL clears on done */
+        if (in_bc & USB_BUF_CTRL_AVAILABLE) {
+            int len = (int)(in_bc & USB_BUF_CTRL_LEN_MASK);
+            uint32_t bc = (in_bc & ~(USB_BUF_CTRL_AVAILABLE |
+                                     USB_BUF_CTRL_FULL));
+            dpram_write32(USB_DPRAM_BUF_CTRL, bc);
+            usb_state.buff_status |= (1u << 0);
+            usb_fire_irq();
+            gh_ep0_state = 2;
+            (void)len;
+        }
+        break;
+    case 4: /* status OUT (TX zero-length): FULL clear, LEN 0 */
+        if (in_bc & USB_BUF_CTRL_AVAILABLE) {
+            uint32_t bc = (in_bc & ~(USB_BUF_CTRL_AVAILABLE |
+                                     USB_BUF_CTRL_FULL |
+                                     USB_BUF_CTRL_LEN_MASK));
+            dpram_write32(USB_DPRAM_BUF_CTRL, bc);
+            usb_state.buff_status |= (1u << 0);
+            usb_fire_irq();
+            gh_ep0_state = 0;
+        }
+        break;
+    }
+}
+
 void usb_step(void) {
     /* Only active when controller is enabled */
     if (!(usb_state.main_ctrl & USB_MAIN_CTRL_EN)) {
@@ -942,6 +1193,14 @@ void usb_step(void) {
 
     /* Advance enumeration */
     usb_enum_step();
+
+    /* Guest-as-host firmware (TinyUSB tuh + -usb-keys): answer its
+     * EP0 enumeration of our virtual keyboard and pump its endpoint. */
+    if (usb_state.enum_state != USB_ENUM_ACTIVE) {
+        usb_guesthost_ep0_poll();
+        if (usbhost_guesthost_active())
+            usbhost_pump();
+    }
 
     /* Handle CDC data when active */
     if (usb_state.enum_state == USB_ENUM_ACTIVE) {
@@ -970,6 +1229,7 @@ void usb_step(void) {
 void usb_init(void) {
     memset(&usb_state, 0, sizeof(usb_state_t));
     usb_state.ep_abort_done = 0xFFFFFFFF;
+    memset(gh_addr_endp, 0, sizeof(gh_addr_endp));
 }
 
 int usb_match(uint32_t addr) {
@@ -1000,6 +1260,12 @@ uint32_t usb_read32(uint32_t addr) {
     switch (offset) {
     case USB_ADDR_ENDP:
         return usb_state.addr_endp;
+    default:
+        if (offset >= 0x04 && offset <= 0x3C && (offset & 3) == 0)
+            return gh_addr_endp[(offset - 4) / 4]; /* ADDR_ENDP1..15 */
+        break;
+    }
+    switch (offset) {
     case USB_MAIN_CTRL:
         return usb_state.main_ctrl;
     case USB_SOF_RD:
@@ -1117,6 +1383,10 @@ void usb_write32(uint32_t addr, uint32_t val) {
         } \
     } while(0)
 
+    if (offset >= 0x04 && offset <= 0x3C && (offset & 3) == 0) {
+        ALIAS_APPLY(gh_addr_endp[(offset - 4) / 4]); /* ADDR_ENDP1..15 */
+        return;
+    }
     switch (offset) {
     case USB_ADDR_ENDP:
         ALIAS_APPLY(usb_state.addr_endp);
@@ -1131,6 +1401,11 @@ void usb_write32(uint32_t addr, uint32_t val) {
     case USB_SIE_STATUS:
         /* L26 W1C: all aliases clear (XOR/OR must not set bits) */
         usb_state.sie_status &= ~val;
+        /* Guest-host attach ack: the hcd ISR W1C-clears SPEED after
+         * HOST_CONN_DIS; drop that INTF bit (SPEED itself is RO and
+         * re-asserted by the guesthost poll). */
+        if (gh_connected && (val & (3u << 8)))
+            usb_state.intf &= ~USB_INTR_HOST_CONN_DIS;
         break;
     case USB_INT_EP_CTRL:
         ALIAS_APPLY(usb_state.int_ep_ctrl);

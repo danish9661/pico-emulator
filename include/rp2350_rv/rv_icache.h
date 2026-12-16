@@ -179,6 +179,19 @@ static inline void rv_icache_predecode(rv_icache_entry_t *e) {
                 e->cls = RVCLS_C_SB;
             } else if (f3c == 3) {
                 e->cls = RVCLS_C_SH;
+            } else if (f3c == 4) {
+                /* Zcb ratified encoding: funct3=100, op1[12:11]=00 load /
+                 * 01 store, bit10 = halfword, bit6 = byte uimm[0] (and LH
+                 * sign), bit5 = halfword uimm[1]. The legacy f3c==0/nzuimm==0
+                 * classes above are kept for compatibility. */
+                uint32_t op1 = (ci >> 11) & 3;
+                uint32_t b10 = (ci >> 10) & 1;
+                uint32_t b6 = (ci >> 6) & 1;
+                e->imm = b10 ? (int32_t)(((ci >> 5) & 1) << 1) : (int32_t)(b6 | (((ci >> 5) & 1) << 1)); /* byte: uimm[1:0]=bits[6:5] */
+                if (op1 == 0)
+                    e->cls = (uint8_t)(!b10 ? RVCLS_C_LBU : (b6 ? RVCLS_C_LH : RVCLS_C_LHU));
+                else if (op1 == 1)
+                    e->cls = (uint8_t)(b10 ? RVCLS_C_SH : RVCLS_C_SB);
             }
             return;
         }

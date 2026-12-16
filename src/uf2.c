@@ -432,6 +432,7 @@ int load_uf2(const char *filename) {
     int blocks_total = 0;
     uint32_t family_id = 0;
     int family_detected = 0;
+    uint32_t uf2_expected_blocks = 0; /* header numBlocks (non-pad blocks) */
 
     loader_reset_ram_state();
 
@@ -454,6 +455,19 @@ int load_uf2(const char *filename) {
             fprintf(stderr, "[LOADER] WARNING: Block %d has invalid magic numbers\n", blocks_total);
             continue;
         }
+
+        /* Header block total (excludes the RP2350 pad block, whose
+         * numBlocks counts only itself): used after the loop to spot
+         * a truncated image, whose missing flash regions stay erased
+         * and fault where the missing code was copied/executed
+         * (Campaign C pico-galagino: a 1 MiB-truncated UF2 whose crt0
+         * RAM-copy source lay past the loaded blocks, so the RAM
+         * spinlock code was 0xFF-filled and fetch of 0xFFFFFFFF
+         * HardFaulted at step 378074). */
+        if ((block.flags & UF2_FLAG_FAMILY_PRESENT) &&
+            block.target_addr < 0x10FFFF00u &&
+            block.num_blocks > uf2_expected_blocks)
+            uf2_expected_blocks = block.num_blocks;
 
         /* Detect family ID from first valid block that has it */
         if ((block.flags & UF2_FLAG_FAMILY_PRESENT)) {
@@ -586,6 +600,10 @@ int load_uf2(const char *filename) {
 
     fclose(f);
     fprintf(stderr, "[LOADER] Load complete: %d/%d valid blocks processed\n", blocks_loaded, blocks_total);
+    if (uf2_expected_blocks && (uint32_t)blocks_loaded < uf2_expected_blocks)
+        fprintf(stderr, "[LOADER] WARNING: truncated UF2 image: %d of %u header blocks present; "
+                        "missing flash regions remain erased (0xFF) and will fault if executed/copied\n",
+                blocks_loaded, uf2_expected_blocks);
     if (loader_ram_blocks > 0) {
         uint32_t sram_size = 0;
         (void)loader_sram_backing(&sram_size);

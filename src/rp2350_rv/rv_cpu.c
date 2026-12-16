@@ -21,8 +21,11 @@
 #include "rp2350_rv/rv_bootrom.h"
 #include "rp2350_rv/rv_membus.h"
 #include "rp2350_rv/rv_icache.h"
+#include "rp2350_rv/rp2350_memmap.h"
 #include "emulator.h"
 #include "devtools.h"
+#include "timer.h"
+#include "uart.h"
 
 /* ========================================================================
  * Memory access wrappers — route through RP2350 bus when available,
@@ -54,14 +57,73 @@ static inline void rv_bus_set_hart(rv_cpu_state_t *cpu) {
             cpu->privilege;
     }
 }
+/* ACCESSCTRL gate for one endpoint register, inlined mirror of
+ * rp2350_periph_accessctrl_blocked() (rp2350_periph.c) for the hot
+ * 32-bit fast paths below: Machine mode (privilege 3) needs the SP
+ * bit (bit3), or NSP (bit1) on hart1 with FORCE_CORE_NS; User mode
+ * needs NSP+NSU (bits1:0). regidx = endpoint_offset >> 2. Defaults
+ * are 0xFF-filled, so unprogrammed guests never block (unchanged). */
+static inline int rv_ac_blocked_idx(rv_membus_state_t *bus,
+                                    rv_cpu_state_t *cpu, uint32_t regidx) {
+    uint32_t reg = bus->periph.accessctrl_regs[regidx & 0x3Fu];
+    if (cpu->privilege == 3) {
+        int h = cpu->hart_id;
+        h = (h >= 0 && h < 2) ? h : 0;
+        if ((h & 1) && (bus->periph.accessctrl_regs[0x04u >> 2] & 2u))
+            return !(reg & 2u); /* NSP */
+        return !(reg & 8u);     /* SP */
+    }
+    return !((reg & 2u) && (reg & 1u)); /* NSU needs NSP+NSU */
+}
+
+/* Hot peripheral 32-bit fast paths. Profiled on littleOS RP2350 RV32
+ * (native, 30M steps): ~42% of all instructions are non-SRAM 32-bit
+ * reads and >99.9% of those target TIMER0 (0x400B0000, TIMERAWL/H
+ * poll loops in the scheduler idle path). Each such read previously
+ * paid the full rv_mem_read32 chain: rv_ac_blocked() (external call
+ * into rp2350_periph_accessctrl_blocked + accessctrl_endpoint_offset
+ * linear scan), qdev_psram_size(), rv_xip_offset() and ~15 routing
+ * compares before reaching the TIMER0/UART hoists. The blocks below
+ * are exactly the hoists already present in rv_mem_read32/rv_mem_
+ * write32, reached here directly; their address windows are disjoint
+ * from the SRAM/ROM/PSRAM/flash checks that precede the hoists in
+ * rv_membus.c, and the ACCESSCTRL endpoint gate is applied inline
+ * (blocked read = 0, blocked write = dropped, as in rv_membus.c).
+ * Endpoint register indexes: TIMER0 0x98>>2=38, TIMER1 0x9C>>2=39,
+ * UART0 0xA0>>2=40, UART1 0xA4>>2=41 (devtools.c endpoint map). */
 static inline uint32_t rv_read32(rv_cpu_state_t *cpu, uint32_t addr) {
     if (rv_sram_fast(cpu, addr)) {
         uint32_t v;
         memcpy(&v, &((rv_membus_state_t *)cpu->bus)->sram[addr - RV_SRAM_FAST_BASE], 4);
         return v;
     }
-    if (cpu->bus) { rv_bus_set_hart(cpu);
-        return rv_mem_read32((rv_membus_state_t *)cpu->bus, addr); }
+    if (cpu->bus) {
+        rv_membus_state_t *bus = (rv_membus_state_t *)cpu->bus;
+        uint32_t blk = addr & ~0x3FFFu;
+        if (blk == RP2350_TIMER0_BASE || blk == RP2350_TIMER1_BASE ||
+            blk == RP2350_UART0_BASE || blk == RP2350_UART1_BASE) {
+            rv_bus_set_hart(cpu);
+            uint32_t idx = (blk == RP2350_TIMER0_BASE) ? 38u :
+                           (blk == RP2350_TIMER1_BASE) ? 39u :
+                           (blk == RP2350_UART0_BASE) ? 40u : 41u;
+            if (rv_ac_blocked_idx(bus, cpu, idx)) return 0;
+            if (blk == RP2350_TIMER0_BASE) {
+                /* TIMERAWH/TIMERAWL (offsets 0x24/0x28) are pure reads
+                 * of timer_state.time_us in timer_read32() — the SDK
+                 * absolute-time poll — inlined here; every other
+                 * offset (incl. TIMELR/TIMEHR latch pair) still goes
+                 * through timer_read32() unchanged. */
+                uint32_t toff = addr & 0xFFFu;
+                if (toff == 0x24u) return (uint32_t)(timer_state.time_us >> 32);
+                if (toff == 0x28u) return (uint32_t)timer_state.time_us;
+                return timer_read32(0x40054000u | toff);
+            }
+            if (blk == RP2350_TIMER1_BASE)
+                return rp2350_periph_read32(&bus->periph, addr);
+            return uart_read32(blk == RP2350_UART0_BASE ? 0 : 1, addr & 0xFFFu);
+        }
+        rv_bus_set_hart(cpu);
+        return rv_mem_read32(bus, addr); }
     return mem_read32(addr);
 }
 
@@ -70,8 +132,29 @@ static inline void rv_write32(rv_cpu_state_t *cpu, uint32_t addr, uint32_t val) 
         memcpy(&((rv_membus_state_t *)cpu->bus)->sram[addr - RV_SRAM_FAST_BASE], &val, 4);
         return;
     }
-    if (cpu->bus) { rv_bus_set_hart(cpu);
-        rv_mem_write32((rv_membus_state_t *)cpu->bus, addr, val); }
+    if (cpu->bus) {
+        rv_membus_state_t *bus = (rv_membus_state_t *)cpu->bus;
+        uint32_t blk = addr & ~0x3FFFu;
+        if (blk == RP2350_TIMER0_BASE || blk == RP2350_TIMER1_BASE ||
+            blk == RP2350_UART0_BASE || blk == RP2350_UART1_BASE) {
+            rv_bus_set_hart(cpu);
+            uint32_t idx = (blk == RP2350_TIMER0_BASE) ? 38u :
+                           (blk == RP2350_TIMER1_BASE) ? 39u :
+                           (blk == RP2350_UART0_BASE) ? 40u : 41u;
+            if (rv_ac_blocked_idx(bus, cpu, idx)) return;
+            if (blk == RP2350_TIMER0_BASE) {
+                timer_write32(0x40054000u | (addr & 0xFFFu), val);
+                return;
+            }
+            if (blk == RP2350_TIMER1_BASE) {
+                rp2350_periph_write32(&bus->periph, addr, val);
+                return;
+            }
+            uart_write32(blk == RP2350_UART0_BASE ? 0 : 1, addr & 0xFFFu, val);
+            return;
+        }
+        rv_bus_set_hart(cpu);
+        rv_mem_write32(bus, addr, val); }
     else
         mem_write32(addr, val);
 }
@@ -724,25 +807,25 @@ static int rv_cpu_step_inner(rv_cpu_state_t *cpu) {
                         if (rd) cpu->x[rd] = cpu->x[2] + (uint32_t)imm;
                         break;
                     case RVCLS_C_LBU:
-                        if (rd) cpu->x[rd] = rv_read8(cpu, cpu->x[rs1]);
+                        if (rd) cpu->x[rd] = rv_read8(cpu, cpu->x[rs1] + (uint32_t)imm);
                         break;
                     case RVCLS_C_LHU: {
-                        uint32_t addr = cpu->x[rs1];
+                        uint32_t addr = cpu->x[rs1] + (uint32_t)imm;
                         if (addr & 1) { rv_trap_enter(cpu, MCAUSE_LOAD_MISALIGNED, addr); return 0; }
                         if (rd) cpu->x[rd] = rv_read16(cpu, addr);
                         break;
                     }
                     case RVCLS_C_LH: {
-                        uint32_t addr = cpu->x[rs1];
+                        uint32_t addr = cpu->x[rs1] + (uint32_t)imm;
                         if (addr & 1) { rv_trap_enter(cpu, MCAUSE_LOAD_MISALIGNED, addr); return 0; }
                         if (rd) cpu->x[rd] = (uint32_t)(int32_t)(int16_t)rv_read16(cpu, addr);
                         break;
                     }
                     case RVCLS_C_SB:
-                        rv_write8(cpu, cpu->x[rs1], (uint8_t)cpu->x[rs2]);
+                        rv_write8(cpu, cpu->x[rs1] + (uint32_t)imm, (uint8_t)cpu->x[rs2]);
                         break;
                     case RVCLS_C_SH: {
-                        uint32_t addr = cpu->x[rs1];
+                        uint32_t addr = cpu->x[rs1] + (uint32_t)imm;
                         if (addr & 1) { rv_trap_enter(cpu, MCAUSE_STORE_MISALIGNED, addr); return 0; }
                         rv_write16(cpu, addr, (uint16_t)cpu->x[rs2]);
                         break;
@@ -1135,6 +1218,33 @@ decode:
                     uint32_t rs2_p = (ci >> 2) & 0x7;
                     rv_write16(cpu, cpu->x[8 + rs1_p], (uint16_t)cpu->x[8 + rs2_p]);
                     break;
+                } else if (funct3c == 4) { /* Zcb ratified: C.LBU/LHU/LH/SB/SH */
+                    uint32_t rs1_p = (ci >> 7) & 0x7;
+                    uint32_t rs2_p = (ci >> 2) & 0x7;
+                    uint32_t op1 = (ci >> 11) & 3;   /* 00 load, 01 store */
+                    uint32_t b10 = (ci >> 10) & 1;   /* halfword */
+                    uint32_t b6 = (ci >> 6) & 1;     /* byte uimm[0] / LH sign */
+                    uint32_t off = b10 ? (((ci >> 5) & 1) << 1) : (b6 | (((ci >> 5) & 1) << 1)); /* byte: uimm[1:0]=bits[6:5] */
+                    uint32_t addr = cpu->x[8 + rs1_p] + off;
+                    if (op1 == 0) {
+                        if (!b10) {
+                            cpu->x[8 + rs2_p] = rv_read8(cpu, addr);
+                        } else {
+                            if (addr & 1) { rv_trap_enter(cpu, MCAUSE_LOAD_MISALIGNED, addr); return 0; }
+                            uint16_t h = rv_read16(cpu, addr);
+                            cpu->x[8 + rs2_p] = b6 ? (uint32_t)(int32_t)(int16_t)h : h;
+                        }
+                    } else if (op1 == 1) {
+                        if (!b10) {
+                            rv_write8(cpu, addr, (uint8_t)cpu->x[8 + rs2_p]);
+                        } else {
+                            if (addr & 1) { rv_trap_enter(cpu, MCAUSE_STORE_MISALIGNED, addr); return 0; }
+                            rv_write16(cpu, addr, (uint16_t)cpu->x[8 + rs2_p]);
+                        }
+                    } else {
+                        goto c_illegal;
+                    }
+                    break;
                 }
                 goto c_illegal;
             }
@@ -1217,19 +1327,23 @@ decode:
                         case 2: cpu->x[rd] = cpu->x[rd] | cpu->x[rs2]; break; /* C.OR */
                         case 3: cpu->x[rd] = cpu->x[rd] & cpu->x[rs2]; break; /* C.AND */
                         }
-                    } else {
-                        /* Zcb: C.NOT, C.MUL, C.SEXT.B, C.SEXT.H, C.ZEXT.B, C.ZEXT.H */
+                    } else if (funct2b == 2) {
+                        /* Zcb C.MUL: bits[6:5]=10, rs2' in bits[4:2] */
+                        cpu->x[rd] = cpu->x[rd] * cpu->x[rs2];
+                    } else if (funct2b == 3) {
+                        /* Zcb unary: sub-op in bits[4:2] */
                         uint32_t op = (ci >> 2) & 0x7;
                         uint32_t val = cpu->x[rd];
                         switch (op) {
-                        case 0: cpu->x[rd] = ~val; break; /* C.NOT */
+                        case 0: cpu->x[rd] = val & 0xFF; break; /* C.ZEXT.B */
                         case 1: cpu->x[rd] = (uint32_t)(int32_t)(int8_t)val; break; /* C.SEXT.B */
-                        case 2: cpu->x[rd] = (uint32_t)(int32_t)(int16_t)val; break; /* C.SEXT.H */
-                        case 3: cpu->x[rd] = val & 0xFF; break; /* C.ZEXT.B */
-                        case 4: cpu->x[rd] = val & 0xFFFF; break; /* C.ZEXT.H */
-                        case 5: cpu->x[rd] = cpu->x[rd] * cpu->x[rs2]; break; /* C.MUL */
+                        case 2: cpu->x[rd] = val & 0xFFFF; break; /* C.ZEXT.H */
+                        case 3: cpu->x[rd] = (uint32_t)(int32_t)(int16_t)val; break; /* C.SEXT.H */
+                        case 5: cpu->x[rd] = ~val; break; /* C.NOT */
                         default: goto c_illegal;
                         }
+                    } else {
+                        goto c_illegal;
                     }
                     break;
                 }
@@ -2323,8 +2437,13 @@ int rv_run_block(rv_cpu_state_t *cpu, int budget) {
          * between blocks, and executing the stub's RET here would
          * return with result registers untouched (WASM budget>1
          * boots escaped to a ROM sled via the SDK rom_func_lookup
-         * wrapper jr'ing to the lookup code 0x5253). */
-        if (rv_rom_is_stub_pc(pc)) break;
+         * wrapper jr'ing to the lookup code 0x5253). The stub test
+         * is inlined verbatim from rv_rom_is_stub_pc(): this runs
+         * per instruction and the call dominated fetch overhead for
+         * flash/SRAM-resident code (all stub PCs are < 0x448). */
+        if (pc == RV_ROM_FN_TABLE_LOOKUP ||
+            pc == RV_ROM_FN_TABLE_LOOKUP_ENTRY ||
+            (pc >= RV_ROM_FN_MEMCPY && pc < RV_ROM_FN_LAST)) break;
         /* Fused countdown peek (icache or direct SRAM fetch). */
         rv_icache_t *ic = (rv_icache_t *)cpu->icache;
         int have_peek = 0; uint32_t peek_ins = 0; uint8_t peek_sz = 0;
@@ -2507,17 +2626,19 @@ int rv_run_block(rv_cpu_state_t *cpu, int budget) {
                             else if (fb == 2) cpu->x[rp] |= cpu->x[rs2];
                             else cpu->x[rp] &= cpu->x[rs2];
                             fast_done = 1; cpu->pc = pc + 2;
-                        } else { /* Zcb: C.NOT/SEXT/ZEXT/MUL (mirror slow path) */
+                        } else if (((ci >> 5) & 3) == 2) { /* Zcb C.MUL (mirror slow path) */
                             uint32_t rs2 = 8 + ((ci >> 2) & 7);
+                            cpu->x[rp] *= cpu->x[rs2];
+                            fast_done = 1; cpu->pc = pc + 2;
+                        } else if (((ci >> 5) & 3) == 3) { /* Zcb unary (mirror slow path) */
                             uint32_t op = (ci >> 2) & 0x7;
                             uint32_t val = cpu->x[rp];
                             switch (op) {
-                            case 0: cpu->x[rp] = ~val; fast_done = 1; cpu->pc = pc + 2; break;
+                            case 0: cpu->x[rp] = val & 0xFF; fast_done = 1; cpu->pc = pc + 2; break;
                             case 1: cpu->x[rp] = (uint32_t)(int32_t)(int8_t)val; fast_done = 1; cpu->pc = pc + 2; break;
-                            case 2: cpu->x[rp] = (uint32_t)(int32_t)(int16_t)val; fast_done = 1; cpu->pc = pc + 2; break;
-                            case 3: cpu->x[rp] = val & 0xFF; fast_done = 1; cpu->pc = pc + 2; break;
-                            case 4: cpu->x[rp] = val & 0xFFFF; fast_done = 1; cpu->pc = pc + 2; break;
-                            case 5: cpu->x[rp] = val * cpu->x[rs2]; fast_done = 1; cpu->pc = pc + 2; break;
+                            case 2: cpu->x[rp] = val & 0xFFFF; fast_done = 1; cpu->pc = pc + 2; break;
+                            case 3: cpu->x[rp] = (uint32_t)(int32_t)(int16_t)val; fast_done = 1; cpu->pc = pc + 2; break;
+                            case 5: cpu->x[rp] = ~val; fast_done = 1; cpu->pc = pc + 2; break;
                             default: break;
                             }
                         }
@@ -2565,6 +2686,24 @@ int rv_run_block(rv_cpu_state_t *cpu, int budget) {
                         if (!(addr & 3)) {
                             rv_write32(cpu, addr, cpu->x[8 + ((ci >> 2) & 7)]);
                             fast_done = 1; cpu->pc = pc + 2;
+                        }
+                    } else if (quad == 0 && f3c == 4) { /* Zcb C.LBU/LHU/LH/SB/SH (ratified) */
+                        uint32_t op1 = (ci >> 11) & 3;
+                        uint32_t b10 = (ci >> 10) & 1;
+                        uint32_t b6 = (ci >> 6) & 1;
+                        uint32_t off = b10 ? (((ci >> 5) & 1) << 1) : (b6 | (((ci >> 5) & 1) << 1)); /* byte: uimm[1:0]=bits[6:5] */
+                        uint32_t addr = cpu->x[8 + ((ci >> 7) & 7)] + off;
+                        uint32_t rdp = 8 + ((ci >> 2) & 7);
+                        if (op1 == 0) {
+                            if (!b10) { cpu->x[rdp] = rv_read8(cpu, addr); fast_done = 1; cpu->pc = pc + 2; }
+                            else if (!(addr & 1)) {
+                                uint16_t h = rv_read16(cpu, addr);
+                                cpu->x[rdp] = b6 ? (uint32_t)(int32_t)(int16_t)h : h;
+                                fast_done = 1; cpu->pc = pc + 2;
+                            }
+                        } else if (op1 == 1) {
+                            if (!b10) { rv_write8(cpu, addr, (uint8_t)cpu->x[rdp]); fast_done = 1; cpu->pc = pc + 2; }
+                            else if (!(addr & 1)) { rv_write16(cpu, addr, (uint16_t)cpu->x[rdp]); fast_done = 1; cpu->pc = pc + 2; }
                         }
                     } else if (quad == 2 && f3c == 2) { /* C.LWSP */
                         uint32_t rd = (ci >> 7) & 0x1F;

@@ -544,8 +544,15 @@ int cpu_is_halted_core(int core_id);
 /* Synchronized execution */
 void dual_core_step(void);
 /* dual_core_step with an instruction quantum per core per call
- * (one bind/unbind per quantum instead of per instruction). */
-void dual_core_step_q(int quantum);
+ * (one bind/unbind per quantum instead of per instruction).
+ * Returns the guest cycles EXECUTED by the cores during the call
+ * (timing_tick-accounted instruction cycles, excluding any WFI/WFE
+ * fast-forward span): the cooperative main loop services the
+ * cycle-paced peripherals (PIO/UART/USB) by exactly this many cycles
+ * at the quantum boundary (e.g. pio_step_cycles(n)), mirroring the
+ * RV32 batched loop, instead of once per call — once-per-call
+ * stepping dilated those peripherals by the quantum factor. */
+uint64_t dual_core_step_q(int quantum);
 
 /* Host-poll hook run from dual_core_step's WFI/WFE fast-forward path
  * (cooperative mode only). Lets the owner service sockets/TAP during

@@ -617,6 +617,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "\nStorage:\n");
         fprintf(stderr, "  -sdcard <path>              Attach SD card image to SPI1\n");
         fprintf(stderr, "  -sdcard-spi <0|1>           SPI bus for SD card (default: 1)\n");
+        fprintf(stderr, "  -sdcard-cs <pin>             SD card CS GPIO pin (default: PICOEMU_SD_CS env or 10)\n");
         fprintf(stderr, "  -sdcard-size <MB>           SD card size in MB (default: 64)\n");
         fprintf(stderr, "  -emmc <path>                Attach eMMC image to SPI0\n");
         fprintf(stderr, "  -emmc-spi <0|1>             SPI bus for eMMC (default: 0)\n");
@@ -723,6 +724,7 @@ int main(int argc, char **argv) {
     int mount_offset_set = 0;
     char *sdcard_path = NULL;
     int sdcard_spi = 1;
+    int sdcard_cs_pin = -1;
     size_t sdcard_size = SD_DEFAULT_SIZE;
     char *emmc_path = NULL;
     int emmc_spi = 0;
@@ -891,6 +893,10 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "-sdcard-spi") == 0) {
             if (i + 1 < argc) {
                 sdcard_spi = atoi(argv[++i]);
+            }
+        } else if (strcmp(argv[i], "-sdcard-cs") == 0) {
+            if (i + 1 < argc) {
+                sdcard_cs_pin = atoi(argv[++i]);
             }
         } else if (strcmp(argv[i], "-sdcard-size") == 0) {
             if (i + 1 < argc) {
@@ -1390,6 +1396,7 @@ int main(int argc, char **argv) {
     g_pc_sdcard = &sdcard;
     g_pc_sdcard_path = sdcard_path;
     g_pc_sdcard_spi = sdcard_spi;
+    if (sdcard_cs_pin >= 0) sdcard_watch_set_pin(sdcard_cs_pin);
     g_pc_emmc = &emmc_dev;
     g_pc_emmc_path = emmc_path;
     g_pc_emmc_spi = emmc_spi;
@@ -2396,11 +2403,36 @@ skip_fuse:
             /* Batched quantum: one bind/unbind per 256 instructions per
              * core instead of per instruction (see dual_core_step_q in
              * cpu.c). GDB sessions keep quantum=1 so breakpoint checks
-             * at the loop top stay per-instruction. */
-            dual_core_step_q((gdb_enabled && gdb.active) ? 1 : 256);
-            pio_step();
-            usb_step();
-            uart_tick();
+             * at the loop top stay per-instruction.
+             *
+             * Cycle-paced peripheral servicing (audit at quantum 256):
+             * TIMER/RTC/SysTick/TIMER1/SIO-divider already advance
+             * per executed cycle inside timing_tick(), so they need no
+             * catch-up here. PIO, UART RX-timeout and USB do: they were
+             * stepped ONCE per loop iteration, so at quantum 256 the
+             * STEP PIO clock (SliderMC) ran ~512x slow in guest time
+             * (1 system cycle per pio_step() call vs up to 512 guest
+             * cycles executed per call) and USB enumeration/UART
+             * timeouts dilated likewise. Service them by the executed
+             * cycle count dual_core_step_q() returns, exactly like the
+             * RV32 loop above (pio_step_cycles(tick_insns) +
+             * uart_tick_cycles + usb_step per cycle); a fully parked
+             * quantum (executed==0, e.g. both cores in WFI fast-forward)
+             * keeps the old 1-cycle liveness step. Host polls below
+             * (stdin/net/wire/vnet/CYW43/W5500) are wall-paced, not
+             * cycle-paced, and keep their step_count cadence. */
+            {
+                uint64_t coop_cycles =
+                    dual_core_step_q((gdb_enabled && gdb.active) ? 1 : 256);
+                uint32_t svc_cycles = coop_cycles
+                    ? (coop_cycles > 0xFFFFFFFFu ? 0xFFFFFFFFu
+                                                 : (uint32_t)coop_cycles)
+                    : 1;
+                pio_step_cycles(svc_cycles);
+                for (uint32_t usb_i = 0; usb_i < svc_cycles; usb_i++)
+                    usb_step();
+                uart_tick_cycles(svc_cycles);
+            }
             step_count++;
 
             /* Fault injection and scripted I/O */

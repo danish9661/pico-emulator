@@ -51,7 +51,16 @@ keeps byte-identical mirrors in `src/engines/pico-emu/` and
 | GDB monitor harness (`vtime`/`run-for`/`power-cycle`/`flash cut`) | ✅ | ✅ | ✅ |
 | TUI debugger (`--tui`, ARM/RV32 cooperative) | ✅ | ✅ | ✅ |
 | CoreSight ETM trace generation | N/A | ✅ | ✅ |
+| **Speed at 1× throttle — heavy guest** | ~1.23× (MicroPython) | ~0.39× (MicroPython); ~0.44× (LittleOS) | ~0.41× est. (LittleOS RV32; timer-read fast-path, native A/B +13–19%) |
+| **Speed at 2× throttle — heavy guest** | ~2.43× (MicroPython) | ~0.54× (MicroPython); ~0.51× (LittleOS) | ~0.55× est. (LittleOS RV32) |
 <!-- chip-matrix:end -->
+
+- **Speed rows:** guest-time advanced per wall-second in the current WASM
+  build under the worker's 2.5M-request/16 ms pacing cadence (1×), doubled
+  at 2×. Values >1.00× exceed nominal guest-clock realtime because idle
+  fast-forward can advance guest time without executing every cycle; the
+  RP2350 figures are execution-bound on this host. See Performance
+  baselines for the dated measurement set.
 
 - Pico W / Pico 2 W carry the CYW43 Wi-Fi/BLE chip; plain Pico / Pico 2 do
   not. Pico-Eth boards carry a W5500 Ethernet controller on SPI.
@@ -81,12 +90,18 @@ keeps byte-identical mirrors in `src/engines/pico-emu/` and
 |------|-----|-------|
 | RP2040 | Cortex-M0+ ×2 @ up to 200 MHz (sim), 264 KB SRAM | Pico, Pico W, Pico-Eth boards. Dual-core PIO, 8×PWM, 4×ADC (GP26–29). |
 | RP2350 (ARM) | Cortex-M33 ×2 @ up to 150 MHz (sim), 520 KB SRAM | Pico 2, Pico 2 W, Pico 2-Eth. M33 VFP FPU emulated (single-precision DP, loads/stores, VCVT incl. fixed-point, VRINT, VMAXNM/VMINNM, VSEL; F64 DP also executed). SDK softfp doubles run via the RP2350 DCP coprocessor model. |
-| RP2350 (RISC-V) | Hazard3 RV32IMA(Zicsr) ×2, 520 KB SRAM | Alternate personality of the same silicon; `arch=rv32` board attr. |
+| RP2350 (RISC-V) | Hazard3 RV32IMA(Zicsr) ×2, 520 KB SRAM | Alternate personality of the same silicon; `arch=rv32` board attr. Zcb compressed byte/halfword decodes implemented (legacy + ratified encodings). CoreMark-RP2350-RISCV (protik09 v2.2.0) boots, prints its banner and accepts the start keypress (`Run 1 of 3`); a 900 s attempt under heavy host load (~30) did not complete Run 1 — no Iter/Sec validated report yet (partial). |
 
 Every chip starts the way real silicon does: the bootrom image loads from
 flash (UF2/ELF), the vector table from flash[0] is honoured, and app code
 runs from SRAM/flash as linked. Firmware that relies on absolute-address
 RP2350 “pad” blocks is handled by the UF2 loader (skipped, bounds-checked).
+The RP2040 bootrom reports version 2 (B1) at 0x13 with full 32-entry
+V2 soft-float/soft-double tables (including the V2-only slots:
+FCMP_BASIC, FATAN2, int64 conversions, FLOAT2DOUBLE/DOUBLE2FLOAT),
+each preceded by its size-in-words header, all intercepted natively —
+reporting B0 formerly left those slots as the SDK's missing-function
+panic shim (`test_rom_float_table_v2`).
 
 ### RP2350 chip variants
 
@@ -127,7 +142,17 @@ is the normal XIP window (2 MB default).
   subsets, CLINT, picobin LOAD_MAP segment-load emulation in the reset
   path (SDK images boot to crt0/app entry; arch detected from picobin
   IMAGE_TYPE / ELF machine type, not UF2 family), own membus/periph
-  layer for the RP2350 memory map.
+  layer for the RP2350 memory map. Zcb follows the ratified encoding
+  in all three decode paths (slow, icache-classified, block fast
+  path): funct3=100 loads/stores with bits[12:11]=load/store,
+  bit10=halfword, byte uimm[1:0]=bits[6:5] (the pre-ratification
+  offset-less C.SB mis-stored TinyUSB EP0 prep bytes and deadlocked
+  SDK 2.3.1 RV32 firmware in `spin_lock_blocking` — CoreMark-RP2350-RISCV
+  and MicroPython-RV32 class guests), quadrant-1 C.MUL
+  (bits[6:5]=10) / unary ops (bits[6:5]=11), and RP2350 CLK_SYS
+  SELECTED as the 2-bit SRC. Tests: `test_rv_zcb_byte_offsets`,
+  `test_rv_zcb_load_store_ratified`, `test_rv_zcb_mul_unary_ratified`,
+  `test_rv_clocks_selected_sys_rp2350`.
 - **Interrupts**: NVIC models with correct IRQ numbering per chip
   (e.g. IO-BANK0 on IRQ21 for RP2350 vs 13 for RP2040).
 
@@ -175,7 +200,18 @@ is the normal XIP window (2 MB default).
   survive that reboot. The browser runner's legacy WDT poll is now a
   harmless backstop: reads return live `CTRL.TIME`/last `LOAD`,
   repeated `TRIGGER` writes are idempotent, and it stands down while
-  `TRIGGER` is set.
+  `TRIGGER` is set. RP2350 sequencing pinned by
+  `test_watchdog_trigger_readback_rp2350` (datasheet §12.9: TIME is in
+  µs on the TICKS-block 1 MHz tick, §8.5; TRIGGER latches readable at
+  expiry before the runner consumes the reboot). Note the
+  c64-pico2-w reboot loop initially blamed here was not a watchdog
+  fault: its flash-0x10000BD2 poll is PLL_USB `CS.LOCK` (0x40058000 on
+  RP2350), stuck by a Thumb-2 negative-literal `LDR.W` misdecode in
+  `thumb32.c` (now fixed, `test_thumb2_ldr_literal_negative`); the
+  firmware's legitimate ~8 s early watchdog then expired into the
+  loop on schedule. It still needs `-clock 150` — its hardcoded
+  150 MHz-calibrated delays inflate ~150× in guest time under the
+  default 1 cycle/µs fast-forward model.
 
 ## ADC
 
@@ -232,7 +268,51 @@ is the normal XIP window (2 MB default).
   Xh3irq `meinext.update`/`meicontext` preemption and SDK handler-chain
   Zcmp push/popret. The host pump ACK-consumes guest-as-device
   interrupt-IN (HID) reports so device report-complete callbacks fire,
-  instead of overwriting/NAK-ing them.
+  instead of overwriting/NAK-ing them. **Guest-as-host virtual boot
+  keyboard** (`-usb-keys`): when the guest firmware is itself a TinyUSB
+  host (PicoPeanutGB, pico-infonesPlus), the emulator presents a
+  full-speed boot-HID keyboard on the guest's bus — attach IRQ
+  (HOST_CONN_DIS + SPEED=FS), EP0 enumeration answered in the EPX
+  buffer idiom (data staged at host `epx_data` DPRAM+0x180, RX
+  completion FULL=1 / TX completion FULL=0), and EP1 interrupt-IN
+  reports delivered paced to the endpoint interval via the async
+  interrupt-endpoint slots. Verified live: PicoPeanutGB enumerates
+  (GET_DESCRIPTOR → SET_ADDRESS → SET_CONFIGURATION → HID
+  SET_IDLE/SET_PROTOCOL → report descriptor), mounts the keyboard
+  (VID 1209/PID 0001, protocol Keyboard), and scripted keys drive the
+  menu (`z` = A button; Enter is unmapped by this guest). Two
+  underlying model bugs surfaced on the way: RP2350 DMA global
+  registers (MULTI_CHAN_TRIGGER 0x450 etc.) were decoded at RP2040
+  offsets so HSTX ping-pong DMA never triggered, and DREQ-paced
+  DMA chain hops must defer to the guest IRQ handler's reprogramming
+  window instead of completing synchronously inside the trigger.
+- **CoreMark-RP2350-RISCV USB enumeration fixed** (was: stall at
+  GET_CONFIG_DATA `enum=8 ctrl=2`, packet 2 never re-armed — *not* an
+  RV USB routing/IRQ/cadence bug; `rv_membus.c` USB DPRAM/REG routing,
+  the CLINT IRQ bridge and the per-instruction `usb_step()` cadence
+  were all verified correct). Root cause was a ratified-Zcb decode bug
+  in the RV core: C.SB/C.LBU byte offset is `bits[6:5]` (uimm[1:0] =
+  bit6 + 2*bit5, range 0..3); we decoded bit6 alone (offsets 2->0,
+  3->1) at all three decode sites (slow path + icache classifier in
+  `rv_icache.h` + `rv_run_block` fast path). TinyUSB's EP0 prep store
+  `sb a2,3(a0)` (DATA_PID byte3 toggle) landed on byte1 (the is_rx
+  flag), so the EP0 sync memcpy'd DPRAM over SRAM including the tusb
+  spinlock word and the hart deadlocked in `spin_lock_blocking`
+  (AMOOR loop at SRAM 0x20000E44; lock word at 0x20003A1C stuck at
+  0x00008101). The base for this work (e82e101) also predates the
+  Campaign A ratified-Zcb fixes (C.LHU funct3=100, C.MUL bits[6:5]=10,
+  icache imm for C.LBU/LHU/LH/SB/SH), applied here identically.
+  Regression: `test_rv_zcb_byte_offsets` (slow + icache-class + fast
+  paths; suite 921/921 on this base). Live (bounded 120 s,
+  `-arch rv32 -stdin`): enumeration completes (post-fix trace:
+  GET_CONFIG_DATA wLength=84, packet1 LEN=64 picked up, packet2
+  re-armed LEN=20, ctrl->WAIT_STATUS_OUT), CoreMark banner prints and
+  Run 1 of 3 executes (2.0B instructions in 120 s; full 3-run report
+  needs a longer bound than the interpreter's ~17 MIPS here).
+  `docs/FIRMWARE_COVERAGE.md` does not exist on this base — its
+  CoreMark RP2350 RISC-V row (main tree, line 317) should flip to
+  RUNS-PASS (banner + Run 1 in progress under `-stdin -timeout 120`;
+  no more `still waiting` lines) when this merges.
 
 ## Wireless (CYW43) status
 
@@ -449,7 +529,12 @@ modes: `-net-live` (W5500), `-net-live6300` (W6300).
   `-psram <MB>` (native) or `_picoemu_psram_set_size(MB)` (WASM).
   Writes are gated by XIP_CTRL.WRITABLE_M1 (0x400C8000 on RP2350,
   shared model on both paths); reads beyond the configured size
-  return 0. Direct-mode PSRAM identification follows the SDK
+  return 0. All access widths (32/16/8-bit) go through the window —
+  subword STRB/STRH/LDRB/LDRH included (previously dropped/unmapped,
+  which deadlocked pico-lutionX: its TLSF dx_heap Header fields in
+  PSRAM are byte-stored, read back 0xFF, and dx_free recursed into a
+  RefBlock walk that overwrote the malloc spinlock ticket; regression
+  test `test_psram_subword_access`). Direct-mode PSRAM identification follows the SDK
   auto-detect stream (READ_ID 0x9F → KGD 0x5D at rx[5], EID at rx[6]
   by size: 2 MiB/4 MiB/8 MiB/16 MiB encodings), and SPI-mode
   read/write (0x03/0x02) stream against the backing store. Boards
@@ -505,9 +590,21 @@ modes: `-net-live` (W5500), `-net-live6300` (W6300).
 
 - UF2 loader bounds-checks every block (magic, payload ≤256 B page,
   256 B alignment, target inside flash with overflow-safe arithmetic);
-  RP2350 Absolute pad blocks are skipped. ELF loader checks program-header
+  RP2350 Absolute pad blocks are skipped. If fewer blocks arrived than
+  the header total, present blocks still load (missing regions stay
+  erased) and a `truncated UF2 image` warning names the shortfall —
+  a truncated pico-galagino image otherwise HardFaults fetching
+  0xFFFFFFFF copied from erased flash (tests
+  `test_uf2_truncated_image_erased_flash`,
+  `test_undefined_ffff_faults_to_hardfault`). ELF loader checks program-header
   table and segment file ranges against the file size and validates
   destination regions before copying.
+- RP2350 bootrom header models A2 silicon (datasheet Table 464): version
+  byte at ROM 0x13 = 2, and the `rom_table_lookup_val` helper pointer at
+  0x16 selects the implemented 32-bit lookup table (`rom_func_lookup`
+  codes such as `SR`/`GS`/`FD`). SDK inline dispatch that branches on the
+  version byte (==2 → 0x16, else lookup_entry at 0x18) therefore lands on
+  a working helper instead of executing data-table bytes as code.
 
 ## Dual-core + SIO
 
@@ -584,10 +681,39 @@ modes: `-net-live` (W5500), `-net-live6300` (W6300).
 
 - 12 channels used on RP2040, 16 on RP2350 (upper channels unused on
   RP2040): chained transfers, pacing/DREQ sources, byte/half/word
-  widths, ring wrap.
+  widths, ring wrap. RP2350 global-register offsets (TIMER0 at 0x440,
+  MULTI_CHAN_TRIGGER at 0x450, …) are translated back to the internal
+  RP2040 offsets in RP2350 mode so SDK `MULTI_CHAN_TRIG` writes land.
 - **Sniffer** CRC32 / CRC32C / CRC16 calculation over transferred data.
 - Optional timing charges (DMA/XIP) behind the cycle model; streaming
   SPI-RX DMA is byte-paced (see SD limitation note below).
+- **Paced streaming beats** (`dma_service_cycles`, driven from the
+  CPU timing tick): channels whose `TREQ_SEL` selects a rate-based
+  DREQ — HSTX (52, RP2350) or a fractional DMA pacing timer (59–62,
+  `(X/Y)·sys_clk` TREQs per the DMA_TIMERn register text) — advance
+  **one beat per DREQ pulse** instead of completing synchronously
+  inside the trigger write. HSTX words drain at one per `N_SHIFTS`
+  HSTX cycles while `CSR.EN=1` (charged as sys cycles; the model
+  tracks no separate HSTX clock domain, and the 8-deep FIFO burst
+  credit is folded into that rate). Completion asserts the channel
+  IRQ (unless `IRQ_QUIET` — RP2350 has no per-block `BLOCK_IRQ`
+  register; the completion IRQ is the per-block IRQ) and fires
+  `CHAIN_TO` at the sibling, in guest-cycle time. `TRANS_COUNT`
+  follows the datasheet reload model for paced channels: writes set
+  the reload value, each trigger copies reload → live counter, and
+  address registers are snapshotted at arm time — so a handler that
+  reprograms the just-completed channel while its sibling is still
+  transferring (the murm/frank ping-pong shape) takes effect on the
+  next chain trigger exactly as on silicon, even when emulator
+  scheduling runs the handler late. `BUSY` reads high while a paced
+  transfer is in flight; `CHAN_ABORT` and clearing `EN` disarm it.
+  RP2350 `TRANS_COUNT.MODE`: NORMAL and TRIGGER_SELF (re-arm from
+  reload plus chain) and ENDLESS (never completes) are modelled.
+  FIFO-ready DREQ channels (PIO/SPI/UART/PWM/I2C/ADC/XIP) keep the
+  synchronous model (SPI-RX already streams byte-wise). Regression
+  tests: `test_dma_timer_paced_beats`,
+  `test_dma_hstx_paced_chain_restart`,
+  `test_dma_paced_abort_stops_beats`.
 
 ## Security blocks (RP2350) + SYSINFO/OTP
 
@@ -595,7 +721,16 @@ modes: `-net-live` (W5500), `-net-live6300` (W6300).
   EHR registers (xorshift128+ stream in this model), routed on the ARM
   membus and on the RV32 peripheral layer.
 - **SHA-256 accelerator** (`devtools.c`): register-level hash engine
-  with digest readout, routed on both paths.
+  with digest readout, routed on both paths. CSR follows the
+  datasheet bit map (START[0] self-clearing, WDATA_RDY[1], SUM_VLD[2],
+  ERR_WDATA_NOT_RDY[4] W1C, DMA_SIZE[9:8], BSWAP[12]; reset 0x1206):
+  BSWAP/DMA_SIZE writes are retained across START (plain and
+  SET/CLR-alias accesses alike), SUM_VLD drops on the first WDATA
+  word of a block, and WDATA accepts byte/halfword little-endian
+  assembly as well as words. Verified live: ticktrace rp-asm
+  `sha256_demo` (M33) hashes "abc" to completion; SDK-style
+  `hw_set_bits` START and byte-stream DMA feeding are covered by
+  `test_sha256_csr_datasheet_bits`.
 - **SYSINFO**: chip ID / platform / ROM gitref readback on all three
   personalities (RP2040 values in RP2040 mode, RP2350 in RP2350 mode).
 - **OTP**: programmable OTP data window (unprogrammed = all-ones) on
@@ -654,6 +789,29 @@ modes: `-net-live` (W5500), `-net-live6300` (W6300).
   byte-identical. On ARM the selected partition's ENTRY_POINT/VTOR
   override the sector-0 vector table (gated on a partition actually
   being selected).
+  **ROM partition-table API** (`GP` get_partition_table_info / `LP`
+  load_partition_table, ARM + RV32): the bootrom resident-table
+  readout parsed by following the flash block chain (first block in
+  the first 4 KiB, then LAST links anywhere in flash — picotool
+  appends the PARTITION_TABLE block past the image, beyond the
+  loader's 4 KiB window), returning flags-echo / PT_INFO
+  (count|has_pt, unpartitioned word twice) / per-partition
+  location+flags, id, extra family ids (no count word) and name, with
+  BUFFER_TOO_SMALL / NOT_FOUND (single index) / NO_DATA (no picobin
+  block in flash until LP) errors and LP's 3264-byte workarea check
+  (`picobin_get_partition_table_info`, `src/rom.c` + `rv_bootrom.c`
+  intercepts). Verified live against pico-examples `partition_info`
+  (RP2350): prints the embedded table (unpartitioned S(rw) NSBOOT(rw)
+  NS(rw) absolute; Firmware 0x0-0x80000 id 1 with 0x12345678 extra
+  family, Data, Read only Data) instead of the previous
+  NULL-lookup garbage ("the partition table is empty", rp2040
+  family). Tests: `test_rom_rp2350_get_partition_table_info`,
+  `test_rv_rom_get_partition_table_info`. Not modelled: the resident
+  hash-change check (GP re-parses flash at call time), the `PT` data
+  pointer, and A/B `PA` pick_ab / `GB` get_b_partition (the encrypted
+  A/B bootloader example remains BLOCKED on those plus its signed
+  image set; `uart_boot` still waits on its second-chip UART knock
+  handshake, which precedes its GP call).
 - **Coprocessors**: per-core banked **CPACR/NSACR** (there is no
   ACCESSCTRL assignment mechanism on RP2350 — each M33 core's CPACR
   RMW is the whole story, as the bootrom/SDK program it); reset state
@@ -887,13 +1045,29 @@ modes: `-net-live` (W5500), `-net-live6300` (W6300).
   validated: filler/reserved/EdDSA-variant/genkey-AC rules,
   ephemeral-slot restriction; QUERY reflects stored mode),
   host-key provisioning ctrl 0x4A (2B struct, filler validation)
-  and product-data records 0x11 (subtag 0x01 mask id factory
-  QUERY-only; other [subtag][len][data] records structured). The
+  and product-data records 0x11 (subtag 0x01 mask id and, per
+  STSELib `dev/1.2.0` `stsafea_query_mask_id_st_number`, subtag
+  0x02 ST number [9B, `STSAFEA_ST_NUMBER_SIZE`] factory
+  QUERY-only — PUT rejected, QUERY reflects the factory record;
+  other [subtag][len][data] records structured). The
   remaining defined tags stay on a generic blob store (model,
   per-tag reasons at `stsafe_tag_generic` in `sdd_secelem.c`:
   0x01/0x02/0x04/0x07/0x0C/0x35-37/0x3C are enum-name-only in
   STSELib with no struct/builder in any tag; 0x3F-0x46 patch tags
-  have only TODO stubs in `stsafea_patch.c`).
+  have only TODO stubs in `stsafea_patch.c` — re-verified on
+  STSELib main @ed995ad, 2026-12-16: every `stsafea_patch.c`
+  service still returns `STSE_SERVICE_INVALID_PARAMETER` /* TODO */;
+  0x4F RNG mode is
+  enum-only in `dev/1.2.0`). Expanded re-check 2026-12-15:
+  STSELib all remote heads fetched (`dev/1.2.0`, `dev_kriss`,
+  `feature/pkcs11`, `vla_removal`, …; tags still end v1.1.11),
+  CATIE STSELib-fork all branches, stsafe-a-sdk (STSELib v1.1.10)
+  + stse-linux examples, Zephyr CATIE/BenBaratte modules,
+  wolfSSL `stsafe.c`, mbed example (its library repo is
+  404/private), TF-M/PSA scope (UM2851), and profile notes
+  AN5435/AN5762/AN6053 — no new struct for any generic/patch
+  tag on any source; patch services remain TODO stubs
+  everywhere, so no [offset][data] patch record was invented.
   Authenticated-establish signature tails (volatile KEK ext 0x03,
   establish-sym ext 0x04, establish-host-key ext 0x18) now verify
   the real STSELib TBS framing (api layer
@@ -902,35 +1076,103 @@ modes: `-net-live` (W5500), `-net-live6300` (W6300).
   device-ephemeral point, both in `[0x04][len][X][len][Y]` form;
   in-suite host signer via P-256 test hooks, end-to-end through
   wrapped-host-key / CONFIRM / C-MAC-echo flows).
-  STSAFE WRAP/UNWRAP remain a documented CTR+CMAC8 **model**
-  envelope (overhead exactly 8 for payloads 1..480 and wrapped
-  8..488 per the STSELib sender bounds, pinned at boundaries and
-  against python CTR/CMAC + RFC 3394 divergence vectors):
-  deeper search (STSELib full history/tags v1.0.0–v1.1.11 — only
-  the frame sender `stsafea_wrap_payload`, never an envelope
-  builder; DS13039 §3.2/§4 + DS14609 §2/§4.5 say only "AES key
-  wrap algorithm" + envelope MAC, UM2646 likewise; AN4999/UM2399
-  not public) found no octet-level silicon envelope, and exact
-  +8-at-any-size excludes both RFC 3394 (multiple-of-8) and
-  RFC 5649 (variable padding) — **not silicon-interoperable**.
-  DERIVE_LORA_KEY likewise keeps its model framing ([slot][16B
-  block] -> AES-ECB; the ECB primitive is the public LoRaWAN 1.0
-  session-key core, python-oracle vectors for the 0x01/0x02
-  blocks in-suite, but no public chip framing/KDF was found in
-  STSELib history, DS13039/UM2646, or AN5233 (unrelated ST25DV
-  note)). UNWRAP_ISSUER_ENVELOPE keeps its ECDH+SHA256+CTR/CMAC8
-  model framing with the A100 datasheet (DS12911 §3.2.1) search
-  trail recorded at the handler: silicon uses service-session
-  keys (QUERY base-key record + START_SESSION counter; envelope
-  = cryptogram+MAC, no ECDH point) with no published octet-level
-  derivation — **not silicon-interoperable**. (Incidental fix
+  STSAFE WRAP/UNWRAP_LOCAL_ENVELOPE now use RFC 3394 AES-KW
+  under the local-envelope slot key: the legacy STSAFE-A
+  middleware bounds both directions to multiples of 8 bytes
+  (wrap plaintext up to 480; unwrap wrapped up to 488); the
+  RFC n>=2 rule then limits this model's plaintext to at
+  least 16 bytes (wrapped at least 24), and the fixed +8 response
+  overhead excludes RFC 5649's variable padding.  That is the
+  only named standard algorithm consistent with DS13039
+  SS3.2, DS14609 SS2 and DS12911 SS3.2's "AES key wrap
+  algorithm" wording.  The former CTR+CMAC8 model is gone;
+  in-suite KW vectors pin sizes 16 and 480, non-multiple and
+  oversize rejection, and tamper rejection.  Two residuals are
+  not guessed: ST publishes no KW test vector or explicit IV
+  statement (an alternative-IV RFC 3394 form remains logically
+  possible), and silicon's handling of the 8-byte n=1 edge is
+  undefined in public sources, so this model rejects it with
+  INCONSISTENT pending a hardware vector.  KW integrity-failure
+  status is likewise unpublished; INCONSISTENT is the current
+  documented mapping.
+  **Acquisition attempt for the gated ST sources (2026-12-16,
+  legitimate public means only; no account created, no gate
+  bypassed):** all four gated zips remain behind ST's
+  export-control "Request Software" form — STSW-SAFEA1-MW
+  (`st.com/en/embedded-software/stsw-safea1-mw.html`),
+  X-CUBE-SAFEA1 (`.../x-cube-safea1.html`, indexed page text:
+  "Request for software successfully submitted. The approval
+  process may take up to 48 hours... link via email" plus the
+  EU Regulation 2021/821 / US EAR VPN-refusal notice),
+  STSW-STSA110-SSL, and successor X-CUBE-STSE01 (UM3490: based
+  on the public STSELib, so its zip would add no definitions
+  beyond STSELib). Direct curl to st.com/st.com.cn product
+  pages timed out from this host (http=000). The stmcu.jp
+  mirror for X-CUBE-SAFEA1 v1.2.2 (dlid=74422, HTTP 200)
+  embeds `phpDLFileInfo flag=2 msg=0087 url=""` — an
+  SLA0087 license-acceptance modal behind member
+  registration/login, no direct zip URL. ST's GitHub org has
+  no `x-cube-safea1`/`x-cube-stse01`/`stsw-safea1-mw` repo
+  (API 404; repo search total_count=0); the public STM32CubeU5
+  repo omits `Middlewares/ST/STSAFE_A1xx` (contents API 404,
+  README: click-thru licence + st.com login). Code search:
+  GitHub API 401 "Requires authentication" and HTML search
+  sign-in wall; grep.app HTTP 429 / Vercel checkpoint;
+  searchcode global API 404 (per-repo only now); Sourcegraph
+  stream returned matchCount=0 even for the control term
+  `stsafea_wrap_payload` (present in STSELib) — unreliable
+  unauthenticated, not cited as a negative. Third-party
+  mirror read (provenance: unofficial GitHub mirror
+  `xueliu/STSAFE-A_OpenSSL_Engine`, `lib/STSAFE_Axx0` =
+  old A1xx middleware; read-only, not redistributed): only
+  local wrap/unwrap builders ([slot][payload], cmds
+  0x0E/0x0F, +8 overhead) and the `STSAFEA_SESSION_ENVELOPE`
+  0x03 session-type constant — no LoRa/issuer/patch builders
+  and no command-table entries for 0x08/0x0B. wolfSSL's
+  stsafe examples are STSELib ports, no vendored legacy
+  middleware. AN5435 (A110 SPL02) and AN6053 (A120 SPL05)
+  public PDFs text-searched: no base-key/patch/LoRa record
+  formats. STSELib re-cloned @ed995ad confirms the stubs
+  above. **Smallest unblock:** a human submits the Request
+  Software form at the STSW-SAFEA1-MW (or X-CUBE-SAFEA1)
+  product page and accepts the export-control terms; the
+  emailed zip's `Middlewares/ST/STSAFE_A1xx` tree is the
+  only known source for the LoRa framing, service-session
+  KDF, perso base-key records, and patch records. (Incidental fix
   found by oracle testing: `aes_shift_left128` shifted the wrong
   way, so in-tree CMAC differed from SP 800-38B; fixed and the
   two hard-coded CMAC vectors corrected to the standard values,
   complete-block K1 vector added.)
   Fidelity-style unit tests (timing/WFE SysTick accounting, NVIC
   W1C side effects, virtual time monotonicity) live in the native
-  suite alongside the harness/element tests above (920 tests).
+  suite alongside the harness/element tests above (954 tests).
+- **Devtools** (`de
+  DERIVE_LORA_KEY likewise keeps its model framing ([slot][16B
+  block] -> AES-ECB; the ECB primitive is the public LoRaWAN 1.0
+  session-key core, python-oracle vectors for the 0x01/0x02
+  blocks in-suite; pickaxe `DERIVE_LORA` hits only STSELib's
+  initial import, and the old CubeExpansion v2.3.5 LoRa wrapper
+  survives only as a binary-.chm/Doxyfile trace — no public
+  chip framing/KDF in any searched source, incl. DS13039/
+  UM2646/AN5233 (unrelated ST25DV note)).
+  UNWRAP_ISSUER_ENVELOPE keeps its ECDH+SHA256+CTR/CMAC8
+  model framing with the A100 datasheet (DS12911 §3.2.1) search
+  trail recorded at the handler: silicon uses service-session
+  keys (QUERY base-key record + START_SESSION counter; envelope
+  = cryptogram+MAC, no ECDH point) with no published octet-level
+  derivation in any searched source — symmetry check confirms
+  the modelled host-pairing session (host MAC/cipher keys +
+  counter subject block) is not a service-session KDF, and
+  STSELib has no service-session builder on any head, so the
+  ECDH model stays as the documented fallback —
+  **not silicon-interoperable**. (Incidental fix
+  found by oracle testing: `aes_shift_left128` shifted the wrong
+  way, so in-tree CMAC differed from SP 800-38B; fixed and the
+  two hard-coded CMAC vectors corrected to the standard values,
+  complete-block K1 vector added.)
+  Fidelity-style unit tests (timing/WFE SysTick accounting, NVIC
+  W1C side effects, virtual time monotonicity) live in the native
+  suite alongside the harness/element tests above (954 tests).
 - **Devtools** (`devtools.c`): coverage bitmap/heatmap, VCD trace,
   execution tracing — used by the test/tooling flows, not guest-visible.
 - **SWD debug responder** (`swd.c`, `-swd [clk[,dio]]` /
@@ -1080,84 +1322,6 @@ modes: `-net-live` (W5500), `-net-live6300` (W6300).
 
 ## Known limitations
 
-- **NS RCP classifications (evidence-checked)**: Rt/Rt2=13 encodings
-  report UNDEFINSTR in both worlds (datasheet §3.7.4.8.1). NS
-  `rcp_panic` suppression and NS `random_byte` not advancing the
-  PRNG have no explicit datasheet text; both follow the §3.6.3.2
-  invariants (NS must not trigger RCP faults; NS must not mutate
-  shared RCP state) — full evidence trails in `thumb32.c`.
-  CP5-from-Non-secure NOCP is confirmed (DDI0553B B3.33 +
-  §3.7.4.8.1).
-- **M33 FPU rounding is exact**: all finite F32 add/sub/mul/div/sqrt/
-  FMA use an integer soft-float path with a single rounding per FPSCR
-  RMode (no double-rounding edge in directed modes); F64 directed
-  rounding (RP/RM/RZ) uses exact software residuals on every platform,
-  so native and WASM results are bit-identical, with directed-mode
-  overflow yielding max-finite. FP16 conversions/DP, banked-register
-  transfers and non-MVE NEON shapes are **absent on FPv5-SP-D16
-  silicon** (NOP/undefined as on hardware), not missing features.
-  Proven by oracle-vector unit tests (`test_vfp_f32_exact_rounding`,
-  `test_vfp_f64_sw_directed`, `test_vfp_f64_rounding_modes`).
-- **SD over SPI works end-to-end with the SdFat library**: CS is
-  driven from the guest's GPIO (pin-scoped watch), R1 responses carry
-  the spec fill byte, CMD12 stops multi-block streams mid-flight,
-  CMD59-gated real CRC16-CCITT data blocks, and SPI-RX DMA is
-  streaming (byte-paced) rather than snapshot-at-trigger. Diag guest
-  `test-firmware/arduino/sdfatdiag` mounts + reads (MOUNT-OK,
-  READ=23); raw-protocol cells remain green. Note the SdFat sketch
-  clocks **SPI0** — with the native runner use `-sdcard-spi 0` to
-  attach the card to the bus the firmware actually drives. **Writes
-  persist** (CMD24/CMD25): the card skips 0xFF fill bytes while
-  waiting for the data token, blocks land in the image and flush
-  atomically (verified live: PicoNES creates `/SAVES` in a FAT32
-  image that survives the run).
-- **DHT-family timing** works on Pico and Pico 2: OE-release edges are
-  recorded kind=1 in the edge ring on every release path (direct SIO,
-  atomic-alias OE writes, and `gpio_set_direction`), on both chips,
-  including GP32–47 via a companion hi edge ring (same kind encoding,
-  exported `_picoemu_gpio_edge_hi_*`); the runner suppresses kind=1
-  edges only for parallel-HD44780 endpoints, whose init OE toggles
-  otherwise corrupt nibble decode (+ stamp-forwarding + fine slicing).
-  RV32 GP32–47 OE writes route through the same SIO GPIO path
-  (hi-ring edges recorded identically on both cores' buses).
-- **SPI byte order is firmware-driver dependent**: browser-pack firmware
-  arrives bit-reversed in the mirror (pack SPI driver reverses in
-  software). The engine mirror is byte-verbatim by default and exposes
-  an opt-in provenance switch (`_picoemu_spimirror_set_byte_reverse`,
-  cleared on every firmware load) applied once at the mirror boundary;
-  never apply a global reversal. The frontend runner has moved to
-  this API (its local `rev8` compensation removed; provenance called
-  after reset in `loadImage`).
-- **LTDC display is N/A-BY-SILICON** on RP2040/RP2350 (no such peripheral;
-  the model is an STM32F4-runner framebuffer sink with only VCC/GND pins).
-- **TinyOS (both archs)**: boots to its shell prompt and stays up
-  (USB enumeration fixed by gating the first SETUP on the guest's
-  BUS_RESET acknowledgement; RV32 privilege/MPP tracking and the
-  Thumb ADD-high PC-operand (+4) semantics fixed; interactive
-  `help` verified on both archs). The previously reported "one
-  guest soft-reboot after the first prompt on console EOF" does
-  not reproduce as a reset (re-checked 2026-12-14 against the
-  v0.1.0 release UF2s on RP2040 and RP2350-RV32, stdin at EOF,
-  held open, and absent: no watchdog/SYSRESETREQ reboot fires —
-  no `[Watchdog] Reboot triggered` — and a temporary PC-ring
-  trace showed the reset vector is never re-entered). The
-  apparent double boot is the guest mirroring its console to
-  both UART0 and USB CDC (console_sink), which the native runner
-  merges into one stdout stream, interleaving two copies of the
-  banner/shell text. Assessed: not an emulator gap. Interactive
-  `uptime` over `-stdin` verified in the same runs.
-- **Zephyr (CircuitPython-on-Zephyr Pico 2)**: boots through kernel
-  and flash init (FAT format at flash 0x100000) and idles in its stdio
-  poll loop — the SysTick announce stall is fixed (CVR-write reloads
-  silently per ARM spec; RP2350 ROM `FD` devinfo entry added). Banner
-  and USB-CDC REPL now work (`circuitpy_repl_test.py` PASS: banner,
-  `1+1 -> 2`, marker over CDC). Correction to the earlier DWC2
-  hypothesis: traced firmware (Zephyr `udc_rpi_pico`) drives the
-  RP2040-style USBCTRL/DPRAM at 0x50110000, not a DWC2 core — the
-  missing piece was the VBUS path: `USB_PWR` VBUS override now
-  presents `SIE_STATUS.VBUS_DETECTED` and `INTR.VBUS_DETECT` mirrors
-  it (RP2350 mode only), letting Zephyr set the DP pullup and
-  enumerate. No DWC2 register model was needed.
 - **SliderMC (FreeRTOS dual-core)**: banked MSP/PSP exception handling
   is modeled (the original callee-clobber crash is fixed). RP2350 NVIC
   priorities now use the correct 4-bit mask (0xF0; RP2040 keeps 0xC0),
@@ -1206,13 +1370,196 @@ modes: `-net-live` (W5500), `-net-live6300` (W6300).
   stalls (velocity never falls below its 0.01mm/s threshold);
   raising `home_accel_1` to 200 via CS (firmware config, seek at
   home_speed 25mm/s) makes the seek/backoff/finish sequence run
-  to completion as on RP2040. The default-accel crawl is pinned
-  here as a characterised M33 planner/PIO-cadence interaction,
-  not pursued further in this pass. Cooperative guest-time
+  to completion as on RP2040. Root-caused since: an emulator bug,
+  not firmware or PIO cadence — PIO delivered every issued step,
+  and the planner's stuck velocity was the VCVT rounding decode
+  (fixed in `thumb32.c`: plain float→int VCVT is round-toward-
+  zero regardless of FPSCR.RMode, VCVTR nearest-even, VCVTA/N/P/M
+  carry their own RM; regression
+  `test_vfp_vcvt_to_int_rounding_family`). Cooperative guest-time
   dilation (guest runs at emulator MIPS vs its 125/150 MHz clock,
   ~16 guest-ms per wall-second under load) makes all SliderMC
   runs slow: each M33 homing run above took ~4-6 minutes wall
   for ~20 guest-seconds.
+  **Cooperative PIO dilation fixed (wt-pico-coop2):** the coop
+  loop stepped PIO/USB/UART once per `dual_core_step_q(256)` call,
+  so at quantum 256 the STEP PIO clock accrued ~1 system cycle
+  per call while up to 512 guest cycles executed (~512× slow in
+  guest time; seek crawled at ~0.05mm per 14 guest-seconds vs
+  threaded completion). `dual_core_step_q` now returns the guest
+  cycles actually executed (excluding WFI fast-forward spans)
+  and the coop loop services PIO (`pio_step_cycles(n)`), UART
+  (`uart_tick_cycles(n)`) and USB (n × `usb_step()`) by that
+  count, mirroring the RV32 batched loop; TIMER/RTC/SysTick/
+  TIMER1 already advance per-cycle inside `timing_tick` and host
+  polls (stdin/net/CYW43/W5500) keep their wall cadence. The
+  parked-core SysTick peer-delta free-run (port below) rides
+  along. Regression `test_coop_pio_step_timing_quantum` (PIO
+  executions == executed cycles over 1M cycles at quantum 256,
+  identical to a direct `pio_step_cycles` reference). Live:
+  cooperative M33 mode-2 homing at the DEFAULT `home_accel=20`
+  now completes (banner, 25mm/s seek, LIMIT_R pulse, backoff
+  through the <0.01mm/s gate to `#I 600`, no `!E:` errors;
+  1B-instruction cap exit inside the 600s bound).
+- **frank-c64 (OL/M2 HDMI, RP2350B/A)**: SD mount works via the
+  PIO-SPI bridge + always-real CRC16 (ported from main, below).
+  The recorded `video_init` hang at 0x1001469A on
+  `*(0x400E0828)!=0` is a BOOTLOCK7 claim (0x400E0000 is the
+  RP2350 BOOTRAM window; +0x828 = BOOTLOCK7) inside frank's
+  rom_reboot park — downstream debris, not the cause. The
+  launch itself was sound: the SIO FIFO echo handshake
+  (`{0,0,1,vtor,sp,entry}`) completes and core1 runs
+  (trampoline → `frank_video_run`). Root cause: RP2350 DMA
+  global registers TIMER0..N_CHANNELS shift +0x20 vs RP2040
+  (INTE2/3-class regs at 0x420–0x43F), so `MULTI_CHAN_TRIG` is
+  at 0x450, not 0x430 — the emulator decoded the trigger at the
+  RP2040 offset and dropped it, so the TMDS DMA channels never
+  started, `DMA_IRQ_0` (RP2350 IRQ10, core1's row sync) never
+  fired, the palette-applied flag (SRAM 0x200614FC) was never
+  cleared, and core0 spun in `frank_video_set_palette`'s wait
+  (0x1001700E) until the watchdog reboot loop. Fixed by
+  translating the shifted window in `dma_read32`/`dma_write32`
+  (regression `test_dma_rp2350_global_register_offsets`); core1
+  now takes the DMA IRQ and runs its handler. Also fixed: the
+  RP2350 ROM table stored 'RB' byte-swapped (0x5242 vs
+  `ROM_TABLE_CODE('R','B')`=0x4252), so `rom_reboot()` lookup
+  missed (regression `test_rom_rp2350_rb_lookup_code`). Residual:
+  frank still watchdog-loops after the handler's first run —
+  the murm row-pacing state machine expects DREQ-paced DMA
+  completion timing, while this model completes transfers
+  synchronously at trigger time; closing that gap (paced
+  streaming DMA beats) is the remaining work to reach
+  welcome/BASIC on OL/M2.
+### Assessed — not emulator gaps
+
+Fixed during investigation, or absent on silicon by design. Kept here so the evidence is not re-chased; nothing below is an open emulator bug.
+
+- **NS RCP classifications (evidence-checked)**: Rt/Rt2=13 encodings
+  report UNDEFINSTR in both worlds (datasheet §3.7.4.8.1). NS
+  `rcp_panic` suppression and NS `random_byte` not advancing the
+  PRNG have no explicit datasheet text; both follow the §3.6.3.2
+  invariants (NS must not trigger RCP faults; NS must not mutate
+  shared RCP state) — full evidence trails in `thumb32.c`.
+  CP5-from-Non-secure NOCP is confirmed (DDI0553B B3.33 +
+  §3.7.4.8.1).
+- **M33 FPU rounding is exact**: all finite F32 add/sub/mul/div/sqrt/
+  FMA use an integer soft-float path with a single rounding per FPSCR
+  RMode (no double-rounding edge in directed modes); F64 directed
+  rounding (RP/RM/RZ) uses exact software residuals on every platform,
+  so native and WASM results are bit-identical, with directed-mode
+  overflow yielding max-finite. FP16 conversions/DP, banked-register
+  transfers and non-MVE NEON shapes are **absent on FPv5-SP-D16
+  silicon** (NOP/undefined as on hardware), not missing features.
+  Proven by oracle-vector unit tests (`test_vfp_f32_exact_rounding`,
+  `test_vfp_f64_sw_directed`, `test_vfp_f64_rounding_modes`).
+- **SD over SPI works end-to-end with the SdFat library**: CS is
+  driven from the guest's GPIO (pin-scoped watch, `-sdcard-cs <pin>`
+  override), R1 responses carry
+  the spec fill byte, CMD12 stops multi-block streams mid-flight,
+  always-real CRC16-CCITT data blocks (real cards append it whether
+  or not CMD59 was issued), a PIO-SPI bridge for `spi_cpha0`-shaped
+  SMs driving the card from PIO TX/RX FIFOs, and SPI-RX DMA is
+  streaming (byte-paced) rather than snapshot-at-trigger. Diag guest
+  `test-firmware/arduino/sdfatdiag` mounts + reads (MOUNT-OK,
+  READ=23); raw-protocol cells remain green. Note the SdFat sketch
+  clocks **SPI0** — with the native runner use `-sdcard-spi 0` to
+  attach the card to the bus the firmware actually drives. **Writes
+  persist** (CMD24/CMD25): the card skips 0xFF fill bytes while
+  waiting for the data token, blocks land in the image and flush
+  atomically (verified live: PicoNES creates `/SAVES` in a FAT32
+  image that survives the run).
+- **PicoPlus (pico_shared) SD mounts work**: tf_card drives CS as
+  plain GPIO, so `-sdcard-cs <pin>` (or `PICOEMU_SD_CS`) must name
+  the board's CS pin — Adafruit DVI-SD (HW_CONFIG=2: CS GP5, SPI0)
+  for the 18 arcade ports + pico-neogeo, Pimoroni DV (HW_CONFIG=1:
+  CS GP22) for pico-bootLoader. The former GP10-only watch made
+  every PicoPlus firmware fail with `SD card mount error: 3`
+  (FatFs FR_NOT_READY) even on the PL022 path. Boards whose SD pins
+  fit no PL022 instance fall back to a PIO state machine running
+  the SDK `spi_cpha0` program; pio.c bridges such SMs (shape-checked
+  2-instruction OUT/IN wrap, 8-bit auto push/pull) to the card
+  model — TXF pushes forward as MOSI bytes, RXF reads return queued
+  responses, and FSTAT/FLEVEL report bridge state (w6300-style) so
+  guest FIFO polls don't burn its init timeouts. Verified live
+  2026-12-15: pico-bootLoader mounts FAT32 over PIO-SPI
+  (`SD mounted=1`, emulator picker reached); pico-contra /
+  pico-salamander / pico-neogeo mount FAT32 over PL022 SPI0 and
+  reach ROM/BIOS-missing handling. frank-c64 OL mounts**: its
+  frank-sdk driver verifies CRC16 on every read block but never
+  issues CMD59, so the old CMD59-gated dummy CRC (0x0000) failed
+  every CMD17/18 read and FatFs returned NOT_READY(1) — live trace:
+  `sd: read 0+1 failed (crc N, token 0)` ×105, token stream clean,
+  expected CRC16(sector0)=0x5B20 vs sent 0x0000. Data blocks now
+  always carry the real CRC16 (hosts that ignore CRCs discard the
+  two bytes anyway); regression `test_sdcard_cmd17_crc_without_cmd59`.
+  Verified live 2026-12-15 (`-chip rp2350b -sdcard-spi 1 -sdcard-cs 9`):
+  `SD (spi): mount ok (0)` on partitioned FAT32 (fresh sfdisk+mkfs.vfat
+  image with `/c64`), FAT16 superfloppy and 64MB FAT32 superfloppy;
+  subsequent ini reads (CMD17 @2048/2049/4066) also CRC-pass. A 32MB
+  FAT32 superfloppy still returns FR_NO_FILESYSTEM(13) — guest-side
+  FatFs geometry heuristic (64,496 clusters ≤ MAX_FAT16 → classified
+  FAT16 → RootEntCnt=0 rejected), identical on hardware.
+- **frank-c64 (OL/M2 HDMI, RP2350B/A)** boots past `video_init` to
+  `C64 running` on the UART console (OL verified live
+  `-chip rp2350b -sdcard <img> -sdcard-spi 1 -sdcard-cs 9`): SD mount
+  via the PIO-SPI bridge + always-real CRC16 (ported from main:
+  `src/sdcard.c`, `src/pio.c`, `include/sdcard.h`, the `-sdcard-cs`
+  hunks of `src/main.c`), the RP2350 DMA global-window translation
+  (`MULTI_CHAN_TRIG` at 0x450, `src/dma.c`/`include/dma.h` ported
+  from main, regression `test_dma_rp2350_global_register_offsets`),
+  the ROM `'RB'` code fix (`ROM_FUNC_REBOOT`, regression
+  `test_rom_rp2350_rb_lookup_code`), and paced HSTX DMA beats (see
+  DMA section). Live evidence: no watchdog reboot loop; core1's
+  murm row handler cycles both TMDS channels (thousands of paced
+  completions per boot segment) and core0 clears the
+  palette-applied wait (SRAM 0x200614FC) and enters C64 emulation.
+- **DHT-family timing** works on Pico and Pico 2: OE-release edges are
+  recorded kind=1 in the edge ring on every release path (direct SIO,
+  atomic-alias OE writes, and `gpio_set_direction`), on both chips,
+  including GP32–47 via a companion hi edge ring (same kind encoding,
+  exported `_picoemu_gpio_edge_hi_*`); the runner suppresses kind=1
+  edges only for parallel-HD44780 endpoints, whose init OE toggles
+  otherwise corrupt nibble decode (+ stamp-forwarding + fine slicing).
+  RV32 GP32–47 OE writes route through the same SIO GPIO path
+  (hi-ring edges recorded identically on both cores' buses).
+- **SPI byte order is firmware-driver dependent**: browser-pack firmware
+  arrives bit-reversed in the mirror (pack SPI driver reverses in
+  software). The engine mirror is byte-verbatim by default and exposes
+  an opt-in provenance switch (`_picoemu_spimirror_set_byte_reverse`,
+  cleared on every firmware load) applied once at the mirror boundary;
+  never apply a global reversal. The frontend runner has moved to
+  this API (its local `rev8` compensation removed; provenance called
+  after reset in `loadImage`).
+- **LTDC display is N/A-BY-SILICON** on RP2040/RP2350 (no such peripheral;
+  the model is an STM32F4-runner framebuffer sink with only VCC/GND pins).
+- **TinyOS (both archs)**: boots to its shell prompt and stays up
+  (USB enumeration fixed by gating the first SETUP on the guest's
+  BUS_RESET acknowledgement; RV32 privilege/MPP tracking and the
+  Thumb ADD-high PC-operand (+4) semantics fixed; interactive
+  `help` verified on both archs). The previously reported "one
+  guest soft-reboot after the first prompt on console EOF" does
+  not reproduce as a reset (re-checked 2026-12-14 against the
+  v0.1.0 release UF2s on RP2040 and RP2350-RV32, stdin at EOF,
+  held open, and absent: no watchdog/SYSRESETREQ reboot fires —
+  no `[Watchdog] Reboot triggered` — and a temporary PC-ring
+  trace showed the reset vector is never re-entered). The
+  apparent double boot is the guest mirroring its console to
+  both UART0 and USB CDC (console_sink), which the native runner
+  merges into one stdout stream, interleaving two copies of the
+  banner/shell text. Assessed: not an emulator gap. Interactive
+  `uptime` over `-stdin` verified in the same runs.
+- **Zephyr (CircuitPython-on-Zephyr Pico 2)**: boots through kernel
+  and flash init (FAT format at flash 0x100000) and idles in its stdio
+  poll loop — the SysTick announce stall is fixed (CVR-write reloads
+  silently per ARM spec; RP2350 ROM `FD` devinfo entry added). Banner
+  and USB-CDC REPL now work (`circuitpy_repl_test.py` PASS: banner,
+  `1+1 -> 2`, marker over CDC). Correction to the earlier DWC2
+  hypothesis: traced firmware (Zephyr `udc_rpi_pico`) drives the
+  RP2040-style USBCTRL/DPRAM at 0x50110000, not a DWC2 core — the
+  missing piece was the VBUS path: `USB_PWR` VBUS override now
+  presents `SIE_STATUS.VBUS_DETECTED` and `INTR.VBUS_DETECT` mirrors
+  it (RP2350 mode only), letting Zephyr set the DP pullup and
+  enumerate. No DWC2 register model was needed.
 - **No public RP2350 MAXRAM firmware exists** (release asset
   inventories checked; pico2-debug ships gimmecache only): RP2350
   XIP-window execution is verified with a self-built bare-metal
@@ -1225,6 +1572,17 @@ modes: `-net-live` (W5500), `-net-live6300` (W6300).
 
 ## Performance baselines (measured 2026-12-12/13, host node, engine wasm only)
 
+- **Matrix speed-row re-measure (2026-12-16, current WASM build, Node,
+  40 paced worker ticks after 5 warm-up ticks; 1× = 2.5M requested
+  cycles every 16 ms, 2× = same request every 8 ms):**
+  LittleOS RP2040 1.439× at 1× / 2.806× at 2×; MicroPython RP2040
+  1.234× / 2.430×; LittleOS RP2350 M33 0.436× / 0.514×; MicroPython
+  RP2350 0.392× / 0.544×; LittleOS RP2350 RV32 0.428× / 0.475×.
+  The RP2040 values include idle fast-forward guest-time advance and
+  therefore are not raw instruction throughput; the RP2350 values are
+  execution-bound on the measurement host. The matrix's heavy-guest
+  cells use the more demanding MicroPython result where available.
+
 - Browser module (Node, unpaced step throughput): RV32 littleos
   ~144 MIPS; paced realtime at 1x throttle: M0+ littleos ~1.2x,
   M33 littleos ~0.9x, RV32 littleos ~0.98x (simple RV32 loop guests
@@ -1235,6 +1593,33 @@ modes: `-net-live` (W5500), `-net-live6300` (W6300).
   Native bench (`picoemu_bench`):
   interpreter ~75 MIPS, block JIT ~125 MIPS, fused loops ~840
   MIPS on synthetic compute loops.
+- RV32 paced re-measure + TIMER fast path (2026-12-16): paced Node
+  baseline on the current main-tree WASM (2.5M cycles every 16 ms at
+  1x / 8 ms at 2x, 5 warm-up + 40 measured ticks, guest time from
+  `picoemu_cycle_count()`/150 MHz, host load ~7–10): littleOS RV32
+  0.372x at 1x (55.8 delivered MIPS, 87 MIPS step-only) and 0.486x
+  at 2x (72.9 MIPS). Native counter profile of the same guest
+  (30M steps): blocks run budget-full (avg 256 native; 0 fused-loop
+  fires, 0 trap breaks, slow `rv_cpu_step` fallback 0.18%, fetch
+  100% icache) — but 46% of instructions are non-SRAM 32-bit reads
+  and >99.9% of those hit TIMER0 raw-time registers
+  (0x400B0024/28 scheduler poll), each paying the full
+  `rv_mem_read32` chain (`rv_ac_blocked` external call +
+  `accessctrl_endpoint_offset` scan, `qdev_psram_size()`,
+  `rv_xip_offset()`, ~15 routing compares) before the TIMER0 hoist.
+  Landed: TIMER0/TIMER1/UART0/UART1 32-bit read/write fast paths in
+  `rv_read32`/`rv_write32` with the ACCESSCTRL endpoint gate inlined
+  (blocked read = 0 / write dropped, as in `rv_membus.c`),
+  TIMERAWH/L inlined as pure `timer_state.time_us` reads (TIMELR
+  latch pair still via `timer_read32`), and the per-instruction
+  ROM-stub test in `rv_run_block` inlined verbatim. Native
+  interleaved A/B (littleos RV32 `-max-steps 30000000`, stock main
+  loop): median wall 0.87 s -> 0.76 s (~13%), final session
+  0.975 s -> 0.82 s (~16%); suite 920 -> 921/921 (new
+  `test_rv_timer_fastpath_ac`). WASM after-numbers NOT yet measured
+  (no heavy-slot helper on this host; coordinator rebuilds):
+  native-scaled estimate only — step throughput ~100 MIPS, paced
+  ~0.41x at 1x / ~0.55x at 2x under the same load.
 - Native re-measure (2026-12-14, this host under heavy multi-agent
   load ~13–19, same method before/after): `picoemu_bench` raw
   dispatch best 53.3 → 51.0 MIPS, ICache best 61.4 → 63.2 MIPS
@@ -1281,6 +1666,125 @@ modes: `-net-live` (W5500), `-net-live6300` (W6300).
   (watchdog-observed) — within the ≤512 MB engine / ≤2 GB page
   budgets. Fine-slice edge replay caps per-slice work at 512
   instructions; edge ring is fixed 8192 entries with drop-oldest.
+
+## Campaign fw3 — pico-examples/SDK-test differential tranche (2026-12-16)
+
+Worktree `wt-pico-fw3` @ e82e101 (baseline suite 920/920), native
+builds `-j2`, all firmware runs sequential and `timeout`-bounded.
+Verbatim ports taken from the main checkout's uncommitted tree
+(verified byte-identical by diff after applying): ROM GP/LP/RB/
+version-byte + V2 soft-float tables + reset_usb_boot park
+(`src/rom.c`, `include/rom.h`, `src/rp2350_rv/picobin.[ch]`,
+`src/rp2350_rv/rv_bootrom.c`, `include/rp2350_rv/rv_bootrom.h`),
+XIP-stat/cache counters + PSRAM subword + SHA aliases
+(`src/membus.c`), SHA-256 CSR datasheet bits (`src/devtools.c`,
+`include/devtools.h`), Thumb-2 negative-offset literal loads +
+VCVT rounding family (`src/thumb32.c`), PL022 CR1 loopback
+(`src/spi.c`, `include/spi.h`), RP2350 DMA global offsets + paced
+HSTX/DMA-timer beats (`src/dma.c`, `include/dma.h`), cooperative
+PIO/UART/USB cycle pacing + WFE SysTick + `-sdcard-cs`
+(`src/cpu.c`, `include/emulator.h`, `src/main.c`), SD always-real
+CRC16 + CS-pin override + PIO-SPI SD bridge (`src/sdcard.c`,
+`include/sdcard.h`, `src/pio.c` SD parts). Corresponding main-tree
+tests ported (22 net new); excluded with their source ports:
+STSAFE perso + wrap-model test update, USB guest-host keyboard,
+RV Zcb/clocks-selected, truncated-UF2 warning. Suite after ports:
+942/942.
+
+Firmware (pico-examples @0d62f75 + pico-sdk 2.3.1, source builds in
+`~/.tmpbuild/campaignB`; SDK tests via wrapper project): PASS —
+`dma/hello_dma` (RP2040 + RP2350, prints DMA-copied text; also ELF
+path), `dma/sniff_crc` (RP2040 + RP2350, `CRC32 check is good`;
+also `-jit`), `flash/program` (`Programming successful!`),
+`timer/hello_timer` (default clock and `-clock 125`),
+`watchdog/hello_watchdog` (Clean boot → updates → watchdog reboot
+loop), `clocks/hello_48MHz`, `clocks/hello_gpout`,
+`clocks/hello_resus` (after fixes below), `multicore/multicore_fifo_irqs`
+(threaded `-cores 2` and cooperative, 123/321 both),
+`multicore/multicore_runner` (Factorial/Fibonacci via core1 FIFO),
+`pio/hello_pio` (pin-25 toggling in VCD after SM_INSTR fix below),
+`pio/squarewave` (GPIO0 VCD toggles), `pio/ws2812` (pattern loop +
+1.39M pin-2 VCD transitions after SM_INSTR fix),
+`gpio/hello_gpio_irq` (scripted GPIO2 edges via `-script`),
+`uart/hello_uart` (`AB Hello, UART!`), `rtc/hello_rtc` (datetime
+increments correctly at fast-forward clock), RP2350 `sha/sha256`
+(digest matches hard-coded expected; DMA and non-DMA 1MB NIST),
+SDK `pico_stdlib_test` PASSED (after reverse32 fix below),
+`pico_time_test` PASSED at `-clock 125` (fails its ordering check
+at default `-clock 1` — same fast-forward handler-cost artifact
+class as pico-spec/C64), `pico_sync_test` PASSED at `-clock 125`
+(after WFE fix below; waits 3/2/2 per core). RUNS-partial:
+`usb/device/dev_multi_cdc`, `usb/device/dev_hid_composite`
+(enumeration starts, loop runs, no host data observable headless),
+`usb/host/host_cdc_msc_hid` (banner + enumeration; guest-as-host
+device mount never completes — known gap, sibling USB-host work),
+`multicore/multicore_doorbell` (RP2350): IRQ26 handler runs and
+clears bells (env trace), but the guest deadlock is its own -O3
+codegen — `tight_loop_contents` is empty and `exit_core0` is
+non-volatile, so core1's wait compiles to load-once + self-branch
+with no reload; identical on silicon, not an emulator bug.
+BLOCKED-HARDWARE: `i2c/slave_mem_i2c` (needs SDA/SCL jumper wires
+between the two on-board I2C buses; master correctly times out
+with "Couldn't write to slave, please check your wiring!"),
+`spi/spi_master_slave` (two wired RP2040s per README).
+`dma/channel_irq` PASS after reload fix below (handler ×9101,
+pin-25 PWM toggles). No `i2c/i2c_dma` or `pio/usb_hid` exists at
+this pico-examples commit; RP2350 `bootloaders/encrypted` remains
+BLOCKED (signed images / pick-A-B per Campaign A).
+
+Emulator fixes landed by this tranche (each with a regression
+test that fails pre-fix, verified by flipping the fix off):
+1. **PIO SM_INSTR executes immediately** (`src/pio.c`): writes were
+   latched to the next `pio_step`, so SDK `pio_sm_set_pins/pindirs`
+   helpers (temporary PINCTRL → SM_INSTR exec → restore PINCTRL,
+   all in one CPU quantum) ran under the restored PINCTRL
+   (SET_COUNT=0) and silently dropped pin/direction writes —
+   WS2812 pin 2 OE never set (VCD: 1 transition), hello_pio pin 25
+   likewise. Datasheet: "Write to execute an instruction
+   immediately". Stalling forced instructions still latch for
+   stepper retry; OUT EXEC latches untouched. Test:
+   `test_pio_instr_write_immediate_under_temp_pinctrl`.
+2. **DMA TRANS_COUNT reload on trigger** (`src/dma.c`): the
+   synchronous completion path zeroed the live counter and the
+   trigger path never copied reload→live, so channels retriggered
+   by a bare READ_ADDR write (SDK restart idiom) ran exactly once
+   (dma/channel_irq: 1 DMA run in 10s). Now mirrors the paced
+   path's reload model; RP2350 MODE bits survive completion.
+   Test: `test_dma_retrigger_uses_reload_count`.
+3. **ROM reverse32 returns 0 → real bit reversal** (`src/rom.c`):
+   stub at 0x03A0 was `movs r0,#0`; SDK `__rev` dispatched there
+   always returned 0 (pico_stdlib_test checksum 2611007 vs
+   hardware 1475508680). Native intercept now bit-reverses r0
+   (REV alone is only a byte swap). Test: `test_rom_reverse32`.
+4. **CLK_SYS RESUS + PLL LOCK semantics** (`src/clocks.c`,
+   `src/timer.c`, `include/clocks.h`): RESUS_CTRL/STATUS/INTE/INTS
+   were dropped/read-0 and PLL_CS.LOCK was hardwired 1 (SDK
+   pll_init early-returned after pll_deinit, leaving PLL dead).
+   Minimal detector: ENABLE+TIMEOUT stored, PLL_SYS power-down
+   under clk_sys-from-PLL schedules expiry (timeout clk_ref
+   cycles, 1µs floor), on expiry RESUSSED sets, clk_sys forced to
+   clk_ref, CLOCKS_IRQ signalled when INTE allows; CLEAR bit
+   clears STATUS. PLL_CS.LOCK now reads 0 while PD/VCOPD set
+   (three pre-existing tests asserting reset LOCK=1 updated to
+   power the PLL first). Tests: `test_clocks_resus_pll_powerdown`
+   (+ updated `test_pll_sys_lock`, `test_pll_usb_lock`,
+   `test_rv_clocks_pll_sys`).
+5. **No spurious WFE wakeups while a TIMER alarm is armed**
+   (`src/cpu.c`): the cooperative FF path woke parked cores every
+   ~5ms of fast-forwarded time (liveness hack). With an alarm
+   armed the FF chunk already lands on the deadline and the IRQ
+   wakes the core — silicon has no spurious wakes, and
+   pico_sync_test counts them (7 observed, ≤5 expected). Gate
+   added (`!timer_state.armed`); unarmed waits keep the safety
+   wake. Test: `test_coop_wfe_no_spurious_wake_with_armed_alarm`.
+6. Env-gated diagnostics (no behavior change when off):
+   `PICOEMU_SIO_TRACE` doorbell events in `src/membus.c`,
+   `PICOEMU_RESUS_TRACE` in `src/clocks.c`.
+
+Suite: 920 baseline → 942 after ports → **947/947** final
+(5 new tests: SM_INSTR immediacy, DMA reload, ROM reverse32,
+RESUS/PLL-LOCK, WFE gating; 3 PLL-LOCK tests retargeted to
+silicon reset state).
 
 ## Build and test pointers
 

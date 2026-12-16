@@ -35,6 +35,15 @@ int  usbhost_ep_out_pending(int epnum, int iface_class);
 int  usbhost_ep_in(int epnum, int iface_class, uint8_t *buf, int cap);
 int  usbhost_ep_out(int epnum, int iface_class, const uint8_t *buf, int len);
 void usbhost_set_keys(const char *text);
+int  usbhost_keys_enabled(void);
+/* Guest-as-host virtual boot-keyboard device (for TinyUSB-host guests
+ * driven by -usb-keys): usb.c's EP0 responder feeds raw SETUP packets
+ * here; this module owns the descriptors and request semantics.
+ * Returns the transfer stage the responder should run:
+ *   0 = STATUS_IN only, 1 = DATA_IN (*len_out bytes in data[]),
+ *   2 = DATA_OUT (consume one OUT packet, then STATUS_IN). */
+int  usbhost_guesthost_setup(const uint8_t setup[8], uint8_t *data, int *len_out);
+int  usbhost_guesthost_active(void); /* SET_CONFIGURATION received */
 int  usbhost_open_msc(const char *path);
 void usbhost_msc_reset(void);
 
